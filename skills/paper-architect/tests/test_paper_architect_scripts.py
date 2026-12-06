@@ -1441,7 +1441,7 @@ class TestPaperArchitectHardened(unittest.TestCase):
         rd_txt = (run_sub / "REVISION_DIFF.md").read_text(encoding="utf-8")
         self.assertIn("## Final Editorial Improvement Review (Before -> After)", rd_txt)
         self.assertIn("Narrative Arc: 3 -> 5 (IMPROVED)", rd_txt)
-        self.assertIn("Figure inventory matches assembled draft.", rd_txt)
+        self.assertIn("Figure inventory and titles match assembled draft.", rd_txt)
 
         # #9b: apply_staged --force rollback restores pre-existing is_new=True file bytes instead of unlinking!
         rb_dir = self.tmp / "rollback_test"
@@ -1845,6 +1845,74 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertIn("````diff", rd18)
         self.assertNotIn("\ufeff", rd18)
         self.assertIn("`results_01`: IMPROVED", rd18)
+
+    # 12. Live dry-run polish: backticked -fold/% normalization, live Reverse Outline subheadings, FIGURE_SPEC title sync
+    def test_dry_run_polish_fold_outline_and_figspec_sync(self) -> None:
+        # 12a. audit_numbers.py normalizes backticked/styled `-fold`, `×`, `%` (`17.1`-fold <-> 17.1-fold, `3.4–8.6`-fold)
+        f_old = self.tmp / "fold_old.md"
+        f_new = self.tmp / "fold_new.md"
+        f_old.write_text(
+            "# Study\n\n## Results\n\nDepletion reached `17.1`-fold (`3.4–8.6`-fold across strata) with `45.2`% coverage and `2.5`× gain.\n",
+            encoding="utf-8",
+        )
+        f_new.write_text(
+            "# Study\n\n## Results\n\nDepletion reached 17.1-fold (3.4–8.6-fold across strata) with 45.2% coverage and 2.5× gain.\n",
+            encoding="utf-8",
+        )
+        r_fold = run_py(PA_SCRIPTS / "audit_numbers.py", "--strict-architect", "--strict-no-add", "--old", str(f_old), "--new", str(f_new))
+        self.assertEqual(r_fold.returncode, 0, msg=r_fold.stdout + r_fold.stderr)
+
+        # 12b. Live Reverse Outline subheadings + FIGURE_SPEC.md title sync (Main & ED Figs, zero false positives on unchanged)
+        p_dir = self.tmp / "dryrun_sync_proj"
+        p_dir.mkdir()
+        d_p = p_dir / "draft.md"
+        fs_p = p_dir / "FIGURE_SPEC.md"
+        d_p.write_text(
+            "# Original Study Title\n\n## Abstract\n\nSummary text.\n\n"
+            "## Results\n\n### Old topic heading\n\nFinding shown in Fig. 1a and Extended Data Fig. 1a and Extended Data Fig. 2a.\n\n"
+            "## Main Figure Legends\n\n"
+            "**Fig. 1 | Original main figure title.** Panel a.\n\n"
+            "## Extended Data Figure Legends\n\n"
+            "**Extended Data Fig. 1 | Unchanged ED title.** Panel a.\n\n"
+            "**Extended Data Fig. 2 | Original ED two title.** Panel a.\n",
+            encoding="utf-8",
+        )
+        fs_p.write_text(
+            "# Figure Spec — Original Study Title\n\n"
+            "### Fig. 1 | Original main figure title (panels **a–b**)\n- **1a**: Details.\n\n"
+            "## Extended Data Figures\n\n"
+            "- **ED Fig. 1 | Unchanged ED title (`exp1`):** Panel a.\n"
+            "- **ED Fig. 2 | Original ED two title (`exp2`):** Panel a.\n",
+            encoding="utf-8",
+        )
+        run_d = self.tmp / "run_dryrun_sync"
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(d_p), "--figure-spec", str(fs_p), "--out", str(run_d)).returncode,
+            0,
+        )
+        m = json.loads((run_d / "manifest.json").read_text(encoding="utf-8"))
+        r1_p = run_d / next(s["file"] for s in m["sections"] if s["id"] == "results_01")
+        lm1_p = run_d / next(s["file"] for s in m["sections"] if s["id"] == "legend_main_01")
+        le2_p = run_d / next(s["file"] for s in m["sections"] if s["id"] == "legend_ed_02")
+        r1_p.write_text(
+            "### New declarative heading\n\nFinding shown in Fig. 1a and Extended Data Fig. 1a and Extended Data Fig. 2a.\n",
+            encoding="utf-8",
+        )
+        lm1_p.write_text("**Fig. 1 | Improved declarative main title.** Panel a.\n", encoding="utf-8")
+        le2_p.write_text("**Extended Data Fig. 2 | Improved declarative ED two title.** Panel a.\n", encoding="utf-8")
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_d)).returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_d), "--write-revision-diff").returncode, 0)
+        ro_diff = (run_d / "context/reverse_outline_diff.md").read_text(encoding="utf-8")
+        self.assertIn("-## `results_01` — Old topic heading", ro_diff)
+        self.assertIn("+## `results_01` — New declarative heading", ro_diff)
+        rd = (run_d / "REVISION_DIFF.md").read_text(encoding="utf-8")
+        self.assertIn("**`FIGURE_SPEC.md` (ACTION NEEDED):** 2 figure title(s) differ from assembled draft (Fig. 1, Extended Data Fig. 2)", rd)
+        self.assertNotIn("Extended Data Fig. 1)", rd)
+
+        # 12c. Protocol doc polish checks (no stale swarm_narrator; verify_shadow path override documented)
+        ep_txt = (PA_REFS / "editorial_protocol.md").read_text(encoding="utf-8")
+        self.assertNotIn("swarm_narrator", ep_txt)
+        self.assertIn("hard-codes a repo DOCS/data path", ep_txt)
 
 
 if __name__ == "__main__":

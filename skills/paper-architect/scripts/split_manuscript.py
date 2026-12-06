@@ -1040,6 +1040,15 @@ def _extract_h1_title(text: str) -> str | None:
     return None
 
 
+def _extract_first_heading(text: str) -> str | None:
+    """Return the first Markdown heading text (`#`..`######`) outside YAML, fences, and HTML comments."""
+    for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._mask_inline_code, ci._fence_toggle):
+        m = re.match(r"^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$", clean)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
 def extract_reverse_outline(sections: list[dict], run_dir: Path) -> str:
     """
     Build a paragraph-level Reverse Outline across the main narrative sections
@@ -1075,7 +1084,8 @@ def extract_reverse_outline(sections: list[dict], run_dir: Path) -> str:
                 out.append("")
         blocks = _extract_outline_blocks(txt)
         n_paras = sum(1 for k, _ in blocks if k == "para")
-        out.append(f"## `{s['id']}` — {s['heading']} ({n_paras} ¶)")
+        live_heading = s["heading"] if is_full_draft else (_extract_first_heading(txt) or s["heading"])
+        out.append(f"## `{s['id']}` — {live_heading} ({n_paras} ¶)")
         if not blocks:
             out.append("- _(no body prose paragraphs)_")
         else:

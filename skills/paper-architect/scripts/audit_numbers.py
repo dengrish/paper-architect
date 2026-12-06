@@ -244,10 +244,17 @@ def preprocess_for_numbers(text: str) -> str:
     t = SYMBOL_SUP_ASCII_RE.sub("", t)
     t = LATEX_TEN_EXP_RE.sub(r"10^\1", t)
     t = TEN_UNICODE_EXP_RE.sub(lambda m: "10^" + m.group(1).translate(SUP_EXP_TRANS), t)
-    # Keep `%` attached to numerals when placed immediately outside closing math/emphasis (`$45.2$%`, `**45.2**%`, `$10–20$%`, `*10*–*20*%`)
-    t = re.sub(r"(?<=\d)(\$|\*{1,3}|_{1,3}|</(?:b|strong|i|em)>)%", r"%\1", t)
+    # Keep `%`, `×`, and `-fold` attached to numerals when placed immediately outside closing math/emphasis/code
+    # (`$45.2$%`, `**45.2**%`, `` `17.1`-fold ``, `**3.4**-fold`, `` `17.1`× ``, `` `45.2`% ``, `$10–20$%`, `*10*–*20*%`)
+    t = re.sub(r"(?<=\d)(\$|\*{1,3}|_{1,3}|`|</(?:b|strong|i|em|code)>)(%|×)", r"\2\1", t)
     t = re.sub(
-        rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})(\$|\*{{1,3}}|_{{1,3}})\s*[–\-]\s*\2({_SCI_NUM_SIGNED})%",
+        r"(?<=\d)(\$|\*{1,3}|_{1,3}|`|</(?:b|strong|i|em|code)>)-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
+        r"-fold\1",
+        t,
+        flags=re.IGNORECASE,
+    )
+    t = re.sub(
+        rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})(\$|\*{{1,3}}|_{{1,3}}|`)\s*[–\-]\s*\2({_SCI_NUM_SIGNED})%",
         r"\1%\2–\2\3%",
         t,
     )

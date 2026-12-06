@@ -18,7 +18,7 @@ Methods/Supplement/References.)*
      - `abstract`, `intro`, `discussion` → `channels:["narrative"]`.
      - `results` sharded group (`name:"results", tasks:[...], channels:["narrative"]`) → `results-1..K` so `@results` wakes ONLY Results in Wave 1A.
      - `supp-curator` *(if Supplement exists or may be created)* → `channels:["supplement"]` (posts cross-area proposals on `channel:"main"`).
-     - If `swarm_narrator`/`swarm_monitor` are available and `2+` task workers exist, add `narrator` and `monitor` with verbatim standard briefs (**NEVER** brief, reply to, or `kill` them).
+     - Write the Swarm UI Overview plan (`swarm_pane` `plan.json`) instead of adding a `narrator` (only add `narrator` if explicitly requested by the user); if `swarm_monitor` is used on large runs, never brief, reply to, or `kill` it.
    - Print the verbatim `open_board` value on its own line and **end Turn 1** (no `post_message`/`swarm_wait` on Turn 1).
 2. **Board & Barrier Hygiene:**
    - Standard tags: `[DIAGNOSIS]`, `[TRANSFER-PROPOSE]`, `[TRANSFER-ACCEPT]`/`[TRANSFER-DECLINE]`, `[BLUEPRINT]`, `[done]`, `[FIX-REQUEST]`, `[AUDIT-PASS]`/`[AUDIT-FAIL]`.
@@ -27,7 +27,7 @@ Methods/Supplement/References.)*
    - **Post-Gate-2 Legend-Owner Sync:** If `manifest_ops.py reorder` ran at Gate 2, check `manifest.json["figure_pairing"]` and include any changed `owned_legend_sections` in the Wave 1A `@results` wakeup message so workers never race on a flipped legend.
    - **Adaptive Wave-2 Scaling (`W2 = n_methods + n_supp`):** `W2 ≤ 10` → 1 persistent worker per section; `W2 > 10` → keep Wave 1 `waiting` (0 token cost) and spawn bounded `methods-pool` (`min(6, n_methods)`) + `supp-pool` (`min(6, n_supp)`) + `references`. Post `section_id -> worker_name` map on `main` before Phase 3.
    - **Lightweight `passport.py` Checkpoints:** Coordinator runs `passport.py set-phase` at phase barriers; per-worker `passport.py mark-section` is enabled ONLY on large runs (`>15` editable sections, passing comma-separated owned IDs incl. `frontmatter` & `owned_legend_sections`).
-   - Keep posts `≤ 1,500 chars`, cite prior posts by `#seq`, lowercase `[done]`, recover quota errors via `swarm{action:"model"}`, use `swarm_wait{since:<last_seq>}` while running, end turn without `swarm_wait` at Gate 2, and at closeout `kill` task workers (never `narrator`/`monitor`) + post one closing `[done] <summary>` (no `@`).
+   - Keep posts `≤ 1,500 chars`, cite prior posts by `#seq`, lowercase `[done]`, recover quota errors via `swarm{action:"model"}`, use `swarm_wait{since:<last_seq>}` while running, end turn without `swarm_wait` at Gate 2, and at closeout `kill` task workers (never `monitor` or any user-requested `narrator`) + post one closing `[done] <summary>` (no `@`).
 
 ---
 
@@ -108,7 +108,7 @@ Read <run_dir>/manifest.json (for exact baseline/ & assembled/ paths), <run_dir>
    - Draft: python3 <skill_dir>/scripts/audit_numbers.py --show-all --strict-architect --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp <run_dir>/<supp_baseline> ...] [--supp <run_dir>/<supp_assembled> ...]
    - Each pre-existing modified Supplement: python3 <skill_dir>/scripts/audit_numbers.py --show-all --strict-architect --old <run_dir>/<supp_baseline> --new <run_dir>/<supp_assembled> --old-supp <run_dir>/<draft_baseline> --supp <run_dir>/<draft_assembled>
    - Integrity (pass --old-refs if external refs were renumbered): python3 <skill_dir>/scripts/check_integrity.py --show-all --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp ...] [--supp ...] [--old-refs <run_dir>/<refs_baseline>] [--refs <run_dir>/<refs_assembled>]
-   - Local verify_*.py against <run_dir>/verify_shadow/<study_dir>/ (confirm word counts match assembled/, NOT baseline/!).
+   - Local verify_*.py against <run_dir>/verify_shadow/<study_dir>/ (if verify_*.py hard-codes a repo DOCS/data path, import it in a read-only Python snippet overriding that path variable in memory to <run_dir>/verify_shadow — confirm printed word counts match assembled/, NOT baseline/!).
 2. Run Layer B adversarial mistake review (baseline/ vs assembled/):
    (1) Assumed-Correct Findings Lock (0 altered findings/signs/CIs/tests/denominators/claim strength),
    (2) Controls & caveats intact (0 buried negative controls/falsifications/NS flags),

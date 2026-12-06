@@ -202,7 +202,7 @@ sections already in `completed_sections` on resume; enable per-worker
    ```
    *(Pass `--write-revision-diff <custom_path>` to write next to the draft.)*
    Apply any user-approved secondary `verify_*.py` anchor updates, re-run
-   `verify_*.py` live, `kill` task workers (never `narrator`/`monitor`), post
+   `verify_*.py` live, `kill` task workers (never `monitor` or any user-requested `narrator`), post
    one closing `[done] <summary>` (no `@`), and deliver the Final Report.
 
 ## Final Editorial Report Format (Compact — Do Not Re-Print `REVISION_DIFF.md` Tables)

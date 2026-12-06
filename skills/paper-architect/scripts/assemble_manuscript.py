@@ -321,8 +321,70 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
     return True, [f"REVISION DIFF WRITTEN: {dest}"]
 
 
+def _norm_fig_title(title: str) -> str:
+    """Normalize a Figure / Extended Data Figure title for companion sync comparison."""
+    t = re.sub(r"[`*_]", "", title)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t.rstrip(".,:;").strip()
+
+
+def _canon_fig_key(prefix: str | None, num: str) -> str:
+    if prefix and prefix.strip():
+        return f"Extended Data Fig. {int(num)}"
+    return f"Fig. {int(num)}"
+
+
+def _extract_draft_fig_titles(text: str) -> dict[str, str]:
+    """Extract structured Main / Extended Data Figure legend titles from an assembled draft."""
+    import check_integrity as ci
+
+    titles: dict[str, str] = {}
+    bold_re = re.compile(
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.])\s*(.+?)(?:\*\*|__)",
+        re.IGNORECASE,
+    )
+    head_re = re.compile(
+        r"^[ \t]{0,3}#{2,4}[ \t]+(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:)\s*(.+?)[ \t]*#*[ \t]*$",
+        re.IGNORECASE,
+    )
+    for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._mask_inline_code, ci._fence_toggle):
+        m = bold_re.match(clean) or head_re.match(clean)
+        if not m:
+            continue
+        key = _canon_fig_key(m.group(1), m.group(2))
+        title = m.group(3).strip()
+        if key not in titles and title:
+            titles[key] = title
+    return titles
+
+
+def _extract_figspec_titles(text: str) -> dict[str, str]:
+    """Extract structured Main / Extended Data Figure titles from FIGURE_SPEC.md headings or bold bullet headers."""
+    import check_integrity as ci
+
+    titles: dict[str, str] = {}
+    head_re = re.compile(
+        r"^[ \t]{0,3}#{2,4}[ \t]+(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:)\s*(.+?)[ \t]*#*[ \t]*$",
+        re.IGNORECASE,
+    )
+    bullet_re = re.compile(
+        r"^[ \t]{0,3}[-*+][ \t]+(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:)\s*(.+?)(?:\*\*|__)",
+        re.IGNORECASE,
+    )
+    trailing_meta_re = re.compile(r"\s*\((?:panels?\b|`)[^)]*\)\s*:?\s*$", re.IGNORECASE)
+    for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._mask_inline_code, ci._fence_toggle):
+        m = head_re.match(clean) or bullet_re.match(clean)
+        if not m:
+            continue
+        key = _canon_fig_key(m.group(1), m.group(2))
+        raw_t = trailing_meta_re.sub("", m.group(3).strip()).rstrip(":").strip()
+        if key not in titles and raw_t:
+            titles[key] = raw_t
+    return titles
+
+
 def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
-    """Deterministically check sibling COVER_LETTER.md and FIGURE_SPEC.md against assembled draft Title & Figure xrefs."""
+    """Deterministically check sibling COVER_LETTER.md and FIGURE_SPEC.md against assembled draft Title & Figure xrefs/titles."""
     draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
     if not draft_src:
         return []
@@ -364,7 +426,7 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
         else:
             notes.append(f"- **`{cover_p.name}`:** Title and figure references appear synchronized.")
 
-    # 2. FIGURE_SPEC.md check
+    # 2. FIGURE_SPEC.md check (inventory + H1 title + per-figure titles)
     figspec_p = Path(manifest["figure_spec_path"]) if manifest.get("figure_spec_path") else (draft_dir / "FIGURE_SPEC.md")
     if figspec_p.is_file():
         fs_txt = figspec_p.read_bytes().decode("utf-8", errors="replace")
@@ -374,16 +436,34 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
         dropped_figs = sorted(old_figs - new_figs)
         fs_only = sorted(fs_figs - new_figs)
         fs_issues: list[str] = []
+        fs_action_needed = False
+        if new_title and old_title and new_title != old_title and old_title in fs_txt and new_title not in fs_txt:
+            fs_action_needed = True
+            fs_issues.append(f"Manuscript Title updated (`{old_title}` -> `{new_title}`) — update `{figspec_p.name}`.")
         if added_figs:
             fs_issues.append(f"New figure ref(s) in draft: {', '.join(added_figs)}.")
         if dropped_figs:
             fs_issues.append(f"Removed figure ref(s) from draft: {', '.join(dropped_figs)}.")
         if fs_only:
             fs_issues.append(f"`{figspec_p.name}` defines figure(s) uncited in assembled draft: {', '.join(fs_only)}.")
+
+        draft_fig_titles = _extract_draft_fig_titles(asm_txt)
+        fs_fig_titles = _extract_figspec_titles(fs_txt)
+        mismatched_titles: list[str] = []
+        for fkey in sorted(set(draft_fig_titles) & set(fs_fig_titles), key=lambda k: (0 if k.startswith("Fig. ") else 1, int(k.rsplit(" ", 1)[-1]))):
+            if _norm_fig_title(draft_fig_titles[fkey]) != _norm_fig_title(fs_fig_titles[fkey]):
+                mismatched_titles.append(fkey)
+        if mismatched_titles:
+            fs_action_needed = True
+            fs_issues.append(
+                f"{len(mismatched_titles)} figure title(s) differ from assembled draft ({', '.join(mismatched_titles)}) — sync `{figspec_p.name}` titles."
+            )
+
         if fs_issues:
-            notes.append(f"- **`{figspec_p.name}` (REVIEW):** " + " ".join(fs_issues))
+            tag = "ACTION NEEDED" if fs_action_needed else "REVIEW"
+            notes.append(f"- **`{figspec_p.name}` ({tag}):** " + " ".join(fs_issues))
         else:
-            notes.append(f"- **`{figspec_p.name}`:** Figure inventory matches assembled draft.")
+            notes.append(f"- **`{figspec_p.name}`:** Figure inventory and titles match assembled draft.")
     return notes
 
 
