@@ -22,10 +22,15 @@ PP_SCRIPTS = PP_SKILL_DIR / "scripts"
 
 
 def run_py(script: Path, *args: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
     return subprocess.run(
         [sys.executable, str(script), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
         check=False,
     )
 
@@ -298,6 +303,27 @@ class TestPaperArchitectHardened(unittest.TestCase):
         res_sec = next(s for s in m["sections"] if s["role"] == "results")
         self.assertGreater(res_sec["metrics"]["words"], 5)
 
+        # 2c. UTF-8 BOM + YAML frontmatter + no-H2 single-body draft Reverse Outline
+        bom_d = self.tmp / "bom_yaml.md"
+        bom_d.write_bytes(
+            b"\xef\xbb\xbf---\ntitle: BOM Test\n## yaml_h2_must_not_split\n---\n\n"
+            b"# BOM Manuscript Title\n\n## Abstract\n\nSummary 42%.\n\n## Results\n\n### First\n\nData 42%.\n"
+        )
+        run_bom = self.tmp / "run_bom"
+        r_bom = run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(bom_d), "--out", str(run_bom))
+        self.assertEqual(r_bom.returncode, 0, msg=r_bom.stdout + r_bom.stderr)
+        m_bom = json.loads((run_bom / "manifest.json").read_text(encoding="utf-8"))
+        self.assertFalse(any("yaml_h2_must_not_split" in s["heading"] for s in m_bom["sections"]))
+        self.assertIn("**Title:** BOM Manuscript Title", (run_bom / "context/reverse_outline_baseline.md").read_text(encoding="utf-8"))
+
+        no_h2 = self.tmp / "single_body.md"
+        no_h2.write_bytes(b"\xef\xbb\xbf# Single Block Paper\n\nOne concise body paragraph reaching 84.2%.\n")
+        run_nh2 = self.tmp / "run_nh2"
+        self.assertEqual(run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(no_h2), "--out", str(run_nh2)).returncode, 0)
+        ro_nh2 = (run_nh2 / "context/reverse_outline_baseline.md").read_text(encoding="utf-8")
+        self.assertIn("**Title:** Single Block Paper", ro_nh2)
+        self.assertIn("One concise body paragraph reaching 84.2%.", ro_nh2)
+
     # 3. Complex multi-architecture layouts: shared ED legends, unheaded Intro + ED Tables, H3 container Supplements
     def test_complex_multi_architecture_manuscripts(self) -> None:
         # 3a. Multi-section Nature layout: shared Extended Data Fig. 3 (1x in results_02, 2x in results_03) + FIGURE_SPEC divider
@@ -452,6 +478,8 @@ class TestPaperArchitectHardened(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             for i in range(1, 9)
         ]
@@ -526,7 +554,8 @@ class TestPaperArchitectHardened(unittest.TestCase):
     # 5. assemble_manuscript --apply-staged, audit-hash lock, blank lines & manifest_ops
     def test_assemble_staged_apply_blank_lines_and_manifest_ops(self) -> None:
         paths = self._write_synthetic_bundle()
-        os.chmod(paths["draft"], 0o640)
+        if os.name != "nt":
+            os.chmod(paths["draft"], 0o640)
         run_dir = self.tmp / "run_asm"
         # Split WITHOUT supp first so we test manifest_ops add-source creating a brand-new SUPPLEMENTARY.md!
         self.assertEqual(
@@ -632,11 +661,12 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertIn("changed after audit hash", r_tamp.stdout)
         asm_draft.write_bytes(orig_asm)
 
-        # Real --apply-staged preserves exact renumbered bytes, preserves 0o640 mode, and creates new_subdir/SUPPLEMENTARY_NEW.md!
+        # Real --apply-staged preserves exact renumbered bytes, preserves 0o640 mode (POSIX), and creates new_subdir/SUPPLEMENTARY_NEW.md!
         r_app = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--apply-staged")
         self.assertEqual(r_app.returncode, 0, msg=r_app.stdout + r_app.stderr)
         self.assertEqual(sha256(paths["draft"]), renumbered_sha)
-        self.assertEqual(stat.S_IMODE(paths["draft"].stat().st_mode), 0o640)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(paths["draft"].stat().st_mode), 0o640)
         self.assertTrue(new_supp_dest.is_file())
         self.assertIn("Archived content.", new_supp_dest.read_text(encoding="utf-8"))
 
@@ -859,7 +889,7 @@ class TestPaperArchitectHardened(unittest.TestCase):
                     sys.executable, str(PA_SCRIPTS / "passport.py"), "mark-section",
                     "--run-dir", str(run_dir), "--section", sid, "--agent", f"worker-{idx}",
                 ],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
             )
             for idx, sid in enumerate(target_six, start=1)
         ]
@@ -958,7 +988,26 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertEqual(sha256(asm_draft), staged_sha)
         shadow_dir = run_dir / "verify_shadow" / paths["draft"].parent.name
         self.assertTrue((shadow_dir / "COVER_LETTER.md").is_file())
+        self.assertTrue((shadow_dir / ".pa_verify_shadow").is_file())
         self.assertEqual(sha256(shadow_dir / "draft.md"), staged_sha)
+
+        # Safety guard: --stage-verify-shadow MUST refuse to wipe live draft dir or arbitrary non-shadow existing dir!
+        r_sh_live = run_py(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir), "--stage-verify-shadow", str(paths["draft"].parent),
+        )
+        self.assertNotEqual(r_sh_live.returncode, 0)
+        self.assertIn("cannot be the live manuscript directory", r_sh_live.stdout)
+        innocent_dir = self.tmp / "innocent_existing_dir"
+        innocent_dir.mkdir()
+        (innocent_dir / "keep_me.txt").write_text("important", encoding="utf-8")
+        r_sh_inn = run_py(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir), "--stage-verify-shadow", str(innocent_dir),
+        )
+        self.assertNotEqual(r_sh_inn.returncode, 0)
+        self.assertIn("refusing to overwrite pre-existing directory", r_sh_inn.stdout)
+        self.assertTrue((innocent_dir / "keep_me.txt").is_file())
 
         # Combined --apply-staged --write-revision-diff applies exact bytes, auto-updates passport.json, and runs Companion Sync Check!
         r_comb = run_py(

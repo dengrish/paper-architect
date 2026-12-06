@@ -28,7 +28,7 @@
 ## Core Guarantees
 
 - **Assumed-Correct Findings Contract:** Never critiques statistical validity, reruns analyses, invents missing parameters/citations, or alters empirical numbers, signs, tests, or claim strength. Genuine cross-section numeric conflicts are left untouched and logged as `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`.
-- **Zero-Dependency Deterministic Python Tooling:** All 8 scripts in `skills/paper-architect/scripts/` use only the Python 3.10+ standard library (`fcntl.flock` concurrency locks, atomic `os.replace()` writes, raw-byte CRLF/LF preservation).
+- **Zero-Dependency Cross-Platform Python Tooling:** All 8 scripts in `skills/paper-architect/scripts/` use only the Python 3.10+ standard library (POSIX `fcntl` / Windows `msvcrt` concurrency locks, atomic `os.replace()` writes, raw-byte CRLF/LF & UTF-8 BOM preservation). Tested on Linux, macOS, and Windows.
 - **100% Lossless Transfer Ledger & Conservation:** Every `move`, `demote_to_supp`, `promote_to_main`, or `copy_promote` is tracked by `T-ID` (`SENT` + `RECEIVED`) with exact target-section numeric & `{{placeholder}}` multiplicity verification.
 - **Template-Generated Manuscript Support:** Detects sibling `*.template.md` sources and enforces 100% `{{placeholder}}` conservation (zero dropped, typo'd, fabricated, or unclosed tokens).
 - **Resumable Multi-Session Runs:** Interrupt and resume large 20–50+ section manuscripts via `passport.py verify-resume` + `passport.py status`, detecting any external edits to live files or `MASTER_BLUEPRINT.md`.

@@ -3,6 +3,12 @@
   "displayName": "Paper Architect",
   "version": "1.0.0",
   "description": "Multi-agent computational biology manuscript architect: splits manuscripts by section, applies gold-standard section rubrics and lossless scidedense density control, coordinates cross-section result placement via a Transfer Ledger, and verifies 100% numeric and structural conservation.",
+  "author": {
+    "name": "Dennis Grishin",
+    "url": "https://github.com/dengrish"
+  },
+  "homepage": "https://github.com/dengrish/paper-architect",
+  "repository": "https://github.com/dengrish/paper-architect",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Restructure and optimize the presentation of my manuscript draft and supplement",

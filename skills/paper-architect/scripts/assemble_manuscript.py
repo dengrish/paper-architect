@@ -186,9 +186,11 @@ def _word_or_unified_diff(old_path: Path, new_path: Path) -> str:
     """Produce a readable word-diff via `git diff --no-index --word-diff=plain -U2` (fallback: difflib)."""
     if shutil.which("git"):
         cp = subprocess.run(
-            ["git", "diff", "--no-index", "-U2", "--word-diff=plain", str(old_path), str(new_path)],
+            ["git", "diff", "--no-index", "-U2", "--word-diff=plain", "--", str(old_path), str(new_path)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if cp.returncode in (0, 1):
@@ -378,11 +380,26 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
     draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
     if not draft_src:
         return False, ["ERROR: draft source missing in manifest.json"]
-    draft_parent = Path(draft_src["original_path"]).parent
-    dest_dir = shadow_dir if shadow_dir is not None else (run_dir / "verify_shadow" / draft_parent.name)
+    draft_parent = Path(draft_src["original_path"]).parent.resolve()
+    dest_dir = (shadow_dir if shadow_dir is not None else (run_dir / "verify_shadow" / draft_parent.name)).resolve()
+    sentinel = dest_dir / ".pa_verify_shadow"
+
+    if dest_dir == draft_parent:
+        return False, [f"ABORT: --stage-verify-shadow destination cannot be the live manuscript directory: {dest_dir}"]
     if dest_dir.exists():
+        inside_run = False
+        try:
+            dest_dir.relative_to(run_dir.resolve())
+            inside_run = True
+        except ValueError:
+            inside_run = False
+        if not inside_run and not sentinel.is_file():
+            return False, [
+                f"ABORT: refusing to overwrite pre-existing directory outside run_dir without .pa_verify_shadow marker: {dest_dir}"
+            ]
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    sentinel.write_bytes(b"paper-architect verify_shadow directory\n")
 
     # Copy top-level sibling companion files (e.g. COVER_LETTER.md, FIGURE_SPEC.md, numbers.json)
     copied_companions = 0

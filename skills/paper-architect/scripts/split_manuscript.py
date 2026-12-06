@@ -106,7 +106,7 @@ def _yaml_frontmatter_end_line(lines: list[str]) -> int:
     """Return 0-based line index immediately AFTER leading YAML frontmatter, or 0 if none."""
     if not lines:
         return 0
-    if not re.match(r"^---[ \t]*\r?$", lines[0]):
+    if not re.match(r"^---[ \t]*\r?$", lines[0].lstrip("\ufeff")):
         return 0
     for idx in range(1, len(lines)):
         if re.match(r"^(?:---|\.\.\.)[ \t]*\r?$", lines[idx]):
@@ -197,6 +197,8 @@ def scan_headings(lines: list[str], level: int, skip_yaml: bool = False) -> list
 
     for idx in range(start_idx, len(lines)):
         s = lines[idx].rstrip("\r\n")
+        if idx == 0:
+            s = s.lstrip("\ufeff")
         if in_comment:
             _, in_comment = _update_html_comment_state(s, True)
             continue
@@ -336,6 +338,8 @@ def _strip_blockquotes_and_fences(text: str) -> str:
     kept: list[str] = []
     for idx in range(start_idx, len(lines)):
         raw = lines[idx]
+        if idx == 0:
+            raw = raw.lstrip("\ufeff")
         s = raw.strip()
         if in_comment:
             _, in_comment = _update_html_comment_state(raw, True)
@@ -597,7 +601,11 @@ def split_draft_file(draft_path: Path, sec_dir: Path, alloc: _UniqueAllocator) -
     if h2s[0][0] > 0:
         yaml_end = _yaml_frontmatter_end_line(lines)
         first_h1 = next(
-            (l.lstrip("#").strip() for l in lines[yaml_end : h2s[0][0]] if l.startswith("# ")),
+            (
+                l.lstrip("\ufeff").lstrip("#").strip()
+                for l in lines[yaml_end : h2s[0][0]]
+                if l.lstrip("\ufeff").startswith("# ")
+            ),
             "Frontmatter",
         )
         add_sec("frontmatter", "00_frontmatter.md", "frontmatter", first_h1, 0, h2s[0][0], True)
@@ -1135,6 +1143,8 @@ def _extract_outline_blocks(text: str) -> list[tuple[str, str]]:
 
     for idx in range(start_idx, len(lines)):
         raw = lines[idx]
+        if idx == 0:
+            raw = raw.lstrip("\ufeff")
         s = raw.strip()
         if in_comment:
             _, in_comment = _update_html_comment_state(raw, True)
@@ -1189,6 +1199,8 @@ def _extract_h1_title(text: str) -> str | None:
     in_comment = False
     for idx in range(start_idx, len(lines)):
         raw = lines[idx]
+        if idx == 0:
+            raw = raw.lstrip("\ufeff")
         if in_comment:
             _, in_comment = _update_html_comment_state(raw, True)
             continue
@@ -1219,7 +1231,8 @@ def extract_reverse_outline(sections: list[dict], run_dir: Path) -> str:
     ]
     for s in sections:
         role = s.get("role", "")
-        if role not in ("frontmatter", "abstract", "intro", "results", "discussion"):
+        is_full_draft = s.get("id") == "draft_full"
+        if role not in ("frontmatter", "abstract", "intro", "results", "discussion") and not is_full_draft:
             continue
         sec_path = run_dir / s["file"]
         if not sec_path.is_file():
@@ -1231,6 +1244,11 @@ def extract_reverse_outline(sections: list[dict], run_dir: Path) -> str:
                 out.append(f"**Title:** {title}")
                 out.append("")
             continue
+        if is_full_draft:
+            title = _extract_h1_title(txt)
+            if title:
+                out.append(f"**Title:** {title}")
+                out.append("")
         blocks = _extract_outline_blocks(txt)
         n_paras = sum(1 for k, _ in blocks if k == "para")
         out.append(f"## `{s['id']}` — {s['heading']} ({n_paras} ¶)")
