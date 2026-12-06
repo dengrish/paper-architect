@@ -21,7 +21,7 @@
    - **Venue Altitude & Anti-Defensive Calibration** + **Transfer Ledger** (`transfer_ledger.json`)
 3. **Phase 2 — Phased Restructuring & Integrated `scidedense`:** Executes approved edits in strict narrative dependency waves (`Wave 1A: Results` → `Wave 1B: Abstract / Intro / Discussion` → `Wave 2: Methods / Supplement / References`), pulling cross-section transfers strictly from immutable verbatim excerpts and checkpointing every completed section in `passport.json`.
 4. **Phase 3 — Staged Assembly, Overseer Coherence & Approved Renumbering:** Reassembles into staged `assembled/` files (never touching live files yet), generates `reverse_outline_diff.md`, runs `chief-editor` global coherence + read-only `COVER_LETTER.md` / `FIGURE_SPEC.md` Companion Sync checks, runs optional bijection-verified sequential citation & Supplementary Note renumbering (`renumber_manuscript.py`), and locks staged audit hashes + `verify_shadow/`.
-5. **Phase 4 — Independent Integrity Audit & Safe Staged Apply:** A fresh read-only `integrity-auditor` runs Layer A deterministic gates (`audit_numbers.py --strict-architect`, `check_integrity.py` including `{{placeholder}}` template conservation, `transfer_ledger.py verify --assembled`, local `verify_*.py`) plus a Layer B adversarial diff audit. Only after `AUDIT-PASS` does `assemble_manuscript.py --apply-staged --write-revision-diff` atomically apply the exact audited bytes and export a coauthor-friendly **`REVISION_DIFF.md`**.
+5. **Phase 4 — Independent Audit, Editorial Improvement Review & Safe Staged Apply:** A fresh read-only `integrity-auditor` runs **Layer A** deterministic gates (`audit_numbers.py --strict-architect`, `check_integrity.py` including `{{placeholder}}` template conservation, `transfer_ledger.py verify --assembled`, local `verify_*.py`), **Layer B** adversarial mistake audit, and **Layer C** Before → After Editorial Improvement & Anti-Churn Review (1–5 presentation ratings across 5 axes, per-section `IMPROVED` / `NEUTRAL` / `REGRESSED` verdicts with a net-regression revert trigger, and top concrete wins saved to `FINAL_REVIEW.md`). Only after `AUDIT-PASS` does `assemble_manuscript.py --apply-staged --write-revision-diff` atomically apply the exact audited bytes and export a coauthor-friendly **`REVISION_DIFF.md`** with `FINAL_REVIEW.md` embedded at the top.
 
 ---
 
@@ -90,7 +90,7 @@ paper-architect/
     │   ├── audit_numbers.py                   # Numeric conservation & --strict-architect mutation blocker
     │   └── check_integrity.py                 # Citations, xrefs, markup, tables, {{placeholders}} & hygiene
     └── tests/
-        └── test_paper_architect_scripts.py    # 9-suite automated regression test suite
+        └── test_paper_architect_scripts.py    # 10-suite automated regression test suite
 ```
 
 ---

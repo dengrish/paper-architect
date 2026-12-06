@@ -53,9 +53,8 @@ REF_ENTRY_LINE_RE = re.compile(
 
 SUPP_NOTE_HEADING_RE = re.compile(
     r"^(?P<hashes>#{2,3}\s+)(?P<emph>(?:\*{1,2}|_{1,2})?)"
-    r"(?P<prefix>(?:Supplementary|Supporting|Supp\.?)\s+Note\s+)"
-    r"(?P<sflag>S?)(?P<num>\d+)\b(?P<rest>.*)$",
-    re.IGNORECASE,
+    r"(?P<prefix>(?i:(?:Supplementary|Supporting|Supp\.?)\s+Note\s+))"
+    r"(?P<sflag>S?)(?P<num>\d+)\b(?P<rest>.*)$"
 )
 
 
@@ -160,7 +159,7 @@ def _find_embedded_refs_span(text: str) -> tuple[int, int] | None:
         cur += len(ln)
 
     start_idx = 0
-    if lines and re.match(r"^---[ \t]*\r?$", lines[0]):
+    if lines and re.match(r"^---[ \t]*\r?$", lines[0].lstrip("\ufeff")):
         for i in range(1, len(lines)):
             if re.match(r"^(?:---|\.\.\.)[ \t]*\r?$", lines[i]):
                 start_idx = i + 1
@@ -173,6 +172,8 @@ def _find_embedded_refs_span(text: str) -> tuple[int, int] | None:
 
     for idx in range(start_idx, len(lines)):
         s = lines[idx].rstrip("\r\n")
+        if idx == 0:
+            s = s.lstrip("\ufeff")
         if in_comment:
             if "-->" in ci._mask_inline_code(s):
                 in_comment = False
@@ -293,12 +294,15 @@ def _parse_reference_entries(
     where entries[num] = (prefix_before_num, suffix_after_num, stripped_body_text).
     """
     lines = refs_text.splitlines(keepends=True)
+    bom = "\ufeff" if (lines and lines[0].startswith("\ufeff")) else ""
     entry_starts: list[tuple[int, int, str, str, str]] = []  # (line_idx, num, pre_num, post_num, first_body)
     fence_char: str | None = None
     in_comment = False
 
     for idx, raw in enumerate(lines):
         s = raw.rstrip("\r\n")
+        if idx == 0 and bom:
+            s = s[1:]
         if in_comment:
             if "-->" in ci._mask_inline_code(s):
                 in_comment = False
@@ -323,7 +327,7 @@ def _parse_reference_entries(
         return refs_text, "", {}, [], [], []
 
     first_line = entry_starts[0][0]
-    preamble = "".join(lines[:first_line])
+    preamble = bom if first_line == 0 else "".join(lines[:first_line])
     entries: dict[int, tuple[str, str, str]] = {}
     orig_order: list[int] = []
     duplicates: list[int] = []
@@ -562,7 +566,13 @@ def renumber_citations(
     for cp in sync_targets:
         c_txt = read_utf8_exact(cp)
         c_emb = _find_embedded_refs_span(c_txt)
-        c_new, _ = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=c_emb)
+        if c_emb is not None:
+            msgs.append(
+                f"  SKIPPED citation sync for {cp.name}: independent ## References detected "
+                f"(preventing Main-Text bibliography cross-contamination)."
+            )
+            continue
+        c_new, _ = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=None)
         if c_new != c_txt:
             pending_writes.append((cp, c_new))
             msgs.append(f"  Companion synced: {cp.name}")
@@ -605,8 +615,9 @@ def _iter_supp_note_xref_matches(
             # Avoid double-matching singular inside an already-matched plural span
             if any(st <= m.start() < en for st, en in occupied):
                 continue
-            # Expand `(s_flag, num)` pairs preserving optional `S` prefix
+            # Expand `(s_flag, num)` pairs preserving optional `S` prefix (sticky across `S1, 2, and 3`)
             pairs: list[tuple[str, int]] = []
+            sticky_s = ""
             for part in re.split(r"(?:,\s*(?:and\s+)?|\s+and\s+)", nums_spec):
                 part = part.strip()
                 if not part:
@@ -614,14 +625,18 @@ def _iter_supp_note_xref_matches(
                 m_rng = re.match(r"^(S?)(\d+)\s*[–\-]\s*(S?)(\d+)$", part)
                 if m_rng:
                     sf1, a, sf2, b = m_rng.group(1), int(m_rng.group(2)), m_rng.group(3), int(m_rng.group(4))
+                    if sf1 or sf2:
+                        sticky_s = sf1 or sf2
                     if a <= b:
-                        sf = sf1 or sf2
+                        sf = sf1 or sf2 or sticky_s
                         for n in range(a, b + 1):
                             pairs.append((sf, n))
                 else:
                     m_one = re.match(r"^(S?)(\d+)$", part)
                     if m_one:
-                        pairs.append((m_one.group(1), int(m_one.group(2))))
+                        if m_one.group(1):
+                            sticky_s = m_one.group(1)
+                        pairs.append((m_one.group(1) or sticky_s, int(m_one.group(2))))
             if pairs:
                 occupied.append((m.start(), m.end()))
                 raw_hits.append((m.start(), m.end(), prefix, nums_spec, pairs))
@@ -636,9 +651,12 @@ def _extract_supp_note_headings(supp_text: str) -> dict[tuple[str, int], str]:
     fence_char: str | None = None
     in_comment = False
     blocks: list[tuple[int, int, str, int, str]] = []  # (line_idx, level, s_flag, num, rest)
+    all_headings: list[tuple[int, int]] = []  # (line_idx, level) outside fences/HTML comments
 
     for idx, raw in enumerate(lines):
         s = raw.rstrip("\r\n")
+        if idx == 0:
+            s = s.lstrip("\ufeff")
         if in_comment:
             if "-->" in ci._mask_inline_code(s):
                 in_comment = False
@@ -650,19 +668,21 @@ def _extract_supp_note_headings(supp_text: str) -> dict[tuple[str, int], str]:
         if "<!--" in masked and "-->" not in masked:
             in_comment = True
             continue
+        mh = re.match(r"^(#{1,6})\s+", s)
+        if mh:
+            all_headings.append((idx, len(mh.group(1))))
         m_n = SUPP_NOTE_HEADING_RE.match(s)
         if m_n:
             lvl = len(m_n.group("hashes").strip())
             blocks.append((idx, lvl, m_n.group("sflag"), int(m_n.group("num")), m_n.group("rest").strip()))
 
     out: dict[tuple[str, int], str] = {}
-    for i, (st, lvl, sf, num, rest) in enumerate(blocks):
-        # End at next heading of level <= lvl
+    for st, lvl, sf, num, rest in blocks:
+        # End at next real Markdown heading of level <= lvl (skipping fenced code & HTML comments)
         en = len(lines)
-        for j in range(st + 1, len(lines)):
-            mh = re.match(r"^(#{1,6})\s+", lines[j])
-            if mh and len(mh.group(1)) <= lvl:
-                en = j
+        for h_idx, h_lvl in all_headings:
+            if h_idx > st and h_lvl <= lvl:
+                en = h_idx
                 break
         body_tail = "".join(lines[st + 1 : en]).strip()
         out[(sf, num)] = f"{rest}\n{body_tail}".strip()
@@ -747,13 +767,72 @@ def _rewrite_and_reorder_supp_note_blocks(
     eol = _detect_eol(supp_text)
     double_eol = eol + eol
 
-    # First rewrite inline mentions and headings cleanly
-    # Note: XREF_SINGULAR_RE matches `Supplementary Note N` inside headings too!
-    rewritten = _rewrite_supp_notes_in_text(supp_text, perm)
+    # First rewrite Supplementary Note headings (including Supporting Note / case variants)
+    # AND inline mentions in a single non-overlapping offset pass.
+    raw_lines = supp_text.splitlines(keepends=True)
+    heading_repls: list[tuple[int, int, str]] = []
+    heading_spans: list[tuple[int, int]] = []
+    offset = 0
+    fence_char: str | None = None
+    in_comment = False
+    for idx, raw in enumerate(raw_lines):
+        line_eol = raw[len(raw.rstrip("\r\n")) :]
+        s = raw[: len(raw) - len(line_eol)]
+        bom_pfx = ""
+        if idx == 0 and s.startswith("\ufeff"):
+            bom_pfx = "\ufeff"
+            s = s[1:]
+        if in_comment:
+            if "-->" in ci._mask_inline_code(s):
+                in_comment = False
+        else:
+            toggled, fence_char = ci._fence_toggle(s, fence_char)
+            if not toggled and fence_char is None:
+                masked = ci._mask_inline_code(s)
+                if "<!--" in masked and "-->" not in masked:
+                    in_comment = True
+                else:
+                    m_n = SUPP_NOTE_HEADING_RE.match(s)
+                    if m_n:
+                        old_k = (m_n.group("sflag"), int(m_n.group("num")))
+                        new_sf, new_num = perm.get(old_k, old_k)
+                        new_rest = _rewrite_supp_notes_in_text(m_n.group("rest"), perm)
+                        new_line = (
+                            f"{bom_pfx}{m_n.group('hashes')}{m_n.group('emph')}"
+                            f"{m_n.group('prefix')}{new_sf}{new_num}{new_rest}{line_eol}"
+                        )
+                        heading_spans.append((offset, offset + len(raw)))
+                        heading_repls.append((offset, offset + len(raw), new_line))
+        offset += len(raw)
+
+    body_hits = _iter_supp_note_xref_matches(supp_text)
+    all_repls: list[tuple[int, int, str]] = list(heading_repls)
+    for st, en, _prefix, spec, pairs in body_hits:
+        if any(hst <= st < hen for hst, hen in heading_spans):
+            continue
+        orig_full = supp_text[st:en]
+        mapped = [perm.get(p, p) for p in pairs]
+        new_spec = _format_note_list(mapped, spec)
+        spec_pos = orig_full.rfind(spec)
+        replacement = orig_full if spec_pos == -1 else (orig_full[:spec_pos] + new_spec + orig_full[spec_pos + len(spec) :])
+        all_repls.append((st, en, replacement))
+
+    all_repls.sort(key=lambda x: x[0])
+    if all_repls:
+        parts: list[str] = []
+        last = 0
+        for st, en, repl in all_repls:
+            parts.append(supp_text[last:st])
+            parts.append(repl)
+            last = en
+        parts.append(supp_text[last:])
+        rewritten = "".join(parts)
+    else:
+        rewritten = supp_text
 
     # Now reorder Note blocks at each heading level (H2 or H3) while preserving clean `\n\n` boundaries
     lines = rewritten.splitlines(keepends=True)
-    fence_char: str | None = None
+    fence_char = None
     in_comment = False
 
     for target_lvl in (2, 3):
@@ -762,6 +841,8 @@ def _rewrite_and_reorder_supp_note_blocks(
         in_comment = False
         for idx, raw in enumerate(lines):
             s = raw.rstrip("\r\n")
+            if idx == 0:
+                s = s.lstrip("\ufeff")
             if in_comment:
                 if "-->" in ci._mask_inline_code(s):
                     in_comment = False
@@ -933,6 +1014,12 @@ def renumber_supp_notes(
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Deterministic, bijection-verified sequential renumberer for paper-architect.")
     ap.add_argument("--draft", required=True, help="Main manuscript draft path")
     ap.add_argument("--refs", default=None, help="External REFERENCES.md path (omit if references are embedded in draft)")

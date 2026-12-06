@@ -63,24 +63,29 @@ def _detect_eol(chunks: list[bytes]) -> bytes:
 def _join_sections_clean(chunks: list[bytes], eol: bytes) -> bytes:
     """Concatenate non-empty chunks ensuring clean blank-line Markdown boundaries (no glued headings/legends)."""
     out: list[bytes] = []
-    double_eol = eol + eol
     for chunk in chunks:
         if not chunk:
             continue
         if out:
             prev = out[-1]
-            # Check whether boundary needs a single EOL or blank-line double EOL
-            needs_blank = bool(BLOCK_START_RE.match(chunk.lstrip(b" \t")))
-            if needs_blank:
-                if prev.endswith(double_eol) or chunk.startswith(eol):
-                    pass
-                elif prev.endswith(eol):
-                    out.append(eol)
-                else:
-                    out.append(double_eol)
-            else:
-                if not prev.endswith(eol) and not chunk.startswith(eol):
-                    out.append(eol)
+            # Count trailing line breaks in prev (handling mixed CRLF/LF cleanly)
+            prev_nl = 0
+            p_check = prev
+            while p_check.endswith(b"\r\n") or p_check.endswith(b"\n"):
+                prev_nl += 1
+                p_check = p_check[:-2] if p_check.endswith(b"\r\n") else p_check[:-1]
+            # Count leading line breaks in chunk (handling mixed CRLF/LF cleanly)
+            lead_nl = 0
+            c_check = chunk
+            while c_check.startswith(b"\r\n") or c_check.startswith(b"\n"):
+                lead_nl += 1
+                c_check = c_check[2:] if c_check.startswith(b"\r\n") else c_check[1:]
+
+            total_nl = prev_nl + lead_nl
+            needs_blank = bool(BLOCK_START_RE.match(c_check.lstrip(b" \t")))
+            required_nl = 2 if needs_blank else 1
+            if total_nl < required_nl:
+                out.append(eol * (required_nl - total_nl))
         out.append(chunk)
     return b"".join(out)
 
@@ -214,11 +219,19 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
     lines: list[str] = [
         "# Paper Architect — Coauthor Revision Diff",
         "",
+    ]
+    final_rev_p = run_dir / "FINAL_REVIEW.md"
+    if final_rev_p.is_file():
+        fr_body = final_rev_p.read_bytes().decode("utf-8").strip()
+        fr_body = re.sub(r"^#\s+[^\n]+\n+", "", fr_body)
+        if fr_body:
+            lines.extend(["## Final Editorial Improvement Review (Before -> After)", "", fr_body, ""])
+    lines.extend([
         "## File Summary (Baseline -> Assembled)",
         "",
         "| Source | File | Status | Baseline Words | Assembled Words | Delta |",
         "|---|---|---|---:|---:|---:|",
-    ]
+    ])
     file_diffs: list[tuple[str, str]] = []
 
     for src in manifest.get("sources", []):
@@ -339,7 +352,8 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
                 issues.append(f"Title updated (`{old_title}` -> `{new_title}`) — update `COVER_LETTER.md`.")
             else:
                 issues.append(f"Current Title (`{new_title}`) not found verbatim in `COVER_LETTER.md`.")
-        cover_figs = {x for x in ci.extract_xref_bases(cover_txt) if x.startswith(("Fig. ", "Extended Data Fig. "))}
+        cover_norm = re.sub(r"\bED\s+(Fig(?:ure)?s?\.?|Tables?)\b", r"Extended Data \1", cover_txt, flags=re.IGNORECASE)
+        cover_figs = {x for x in ci.extract_xref_bases(cover_norm) if x.startswith(("Fig. ", "Extended Data Fig. "))}
         missing_in_draft = sorted(cover_figs - new_figs)
         if missing_in_draft:
             issues.append(f"Cover letter cites figure(s) absent from assembled draft: {', '.join(missing_in_draft)}.")
@@ -352,7 +366,8 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     figspec_p = Path(manifest["figure_spec_path"]) if manifest.get("figure_spec_path") else (draft_dir / "FIGURE_SPEC.md")
     if figspec_p.is_file():
         fs_txt = figspec_p.read_bytes().decode("utf-8", errors="replace")
-        fs_figs = {x for x in ci.extract_xref_bases(fs_txt) if x.startswith(("Fig. ", "Extended Data Fig. "))}
+        fs_norm = re.sub(r"\bED\s+(Fig(?:ure)?s?\.?|Tables?)\b", r"Extended Data \1", fs_txt, flags=re.IGNORECASE)
+        fs_figs = {x for x in ci.extract_xref_bases(fs_norm) if x.startswith(("Fig. ", "Extended Data Fig. "))}
         added_figs = sorted(new_figs - old_figs)
         dropped_figs = sorted(old_figs - new_figs)
         fs_only = sorted(fs_figs - new_figs)
@@ -370,32 +385,53 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     return notes
 
 
+def _is_rel_path(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
 def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[bool, list[str]]:
     """
     Stage a self-contained `verify_shadow/<study_dir>/` directory containing untouched sibling
     companion files from `draft`'s folder overlaid with the exact staged `assembled/*` files
-    under their original basenames so local `verify_*.py` scripts check staged outputs safely.
+    preserving relative paths under `draft`'s directory so local `verify_*.py` scripts check
+    staged outputs safely.
     """
     manifest = json.loads((run_dir / "manifest.json").read_bytes().decode("utf-8"))
     draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
     if not draft_src:
         return False, ["ERROR: draft source missing in manifest.json"]
+    run_root = run_dir.resolve()
+    shadow_root = (run_root / "verify_shadow").resolve()
     draft_parent = Path(draft_src["original_path"]).parent.resolve()
-    dest_dir = (shadow_dir if shadow_dir is not None else (run_dir / "verify_shadow" / draft_parent.name)).resolve()
+    dest_dir = (shadow_dir if shadow_dir is not None else (shadow_root / draft_parent.name)).resolve()
     sentinel = dest_dir / ".pa_verify_shadow"
 
-    if dest_dir == draft_parent:
-        return False, [f"ABORT: --stage-verify-shadow destination cannot be the live manuscript directory: {dest_dir}"]
+    if dest_dir == draft_parent or _is_rel_path(draft_parent, dest_dir):
+        return False, [
+            f"ABORT: --stage-verify-shadow destination cannot be the live manuscript directory or an ancestor of it: {dest_dir}"
+        ]
+    if dest_dir == run_root or _is_rel_path(run_root, dest_dir):
+        return False, [
+            f"ABORT: --stage-verify-shadow destination cannot be run_dir or an ancestor of it: {dest_dir}"
+        ]
+    if dest_dir == shadow_root:
+        return False, [
+            f"ABORT: --stage-verify-shadow destination must be a subdirectory under verify_shadow, not verify_shadow root: {dest_dir}"
+        ]
+    if _is_rel_path(dest_dir, run_root) and not _is_rel_path(dest_dir, shadow_root):
+        return False, [
+            f"ABORT: refusing to stage verify_shadow inside run_dir outside verify_shadow/: {dest_dir}"
+        ]
+
     if dest_dir.exists():
-        inside_run = False
-        try:
-            dest_dir.relative_to(run_dir.resolve())
-            inside_run = True
-        except ValueError:
-            inside_run = False
-        if not inside_run and not sentinel.is_file():
+        in_shadow_subdir = _is_rel_path(dest_dir, shadow_root) and dest_dir != shadow_root
+        if not in_shadow_subdir and not sentinel.is_file():
             return False, [
-                f"ABORT: refusing to overwrite pre-existing directory outside run_dir without .pa_verify_shadow marker: {dest_dir}"
+                f"ABORT: refusing to overwrite pre-existing directory outside verify_shadow/ without .pa_verify_shadow marker: {dest_dir}"
             ]
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -409,15 +445,43 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
                 shutil.copy2(entry, dest_dir / entry.name)
                 copied_companions += 1
 
-    # Overlay every staged assembled file under its original basename
-    overlaid: list[str] = []
+    # Overlay every staged assembled file: preserve relative paths inside draft_parent first,
+    # then place external sources without clobbering existing targets.
+    in_tree_srcs: list[tuple[dict, Path]] = []
+    ext_srcs: list[tuple[dict, Path]] = []
     for src in manifest.get("sources", []):
+        orig_p = Path(src["original_path"]).resolve()
+        if _is_rel_path(orig_p, draft_parent):
+            in_tree_srcs.append((src, orig_p))
+        else:
+            ext_srcs.append((src, orig_p))
+
+    overlaid: list[str] = []
+    claimed: set[Path] = set()
+    for src, orig_p in in_tree_srcs:
         asm_p = run_dir / src["assembled_file"]
         if not asm_p.is_file():
             return False, [f"ERROR: staged assembled file missing for verify_shadow: {asm_p}"]
-        target_name = Path(src["original_path"]).name
-        shutil.copy2(asm_p, dest_dir / target_name)
-        overlaid.append(target_name)
+        rel_p = orig_p.relative_to(draft_parent)
+        target_p = (dest_dir / rel_p).resolve()
+        target_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(asm_p, target_p)
+        claimed.add(target_p)
+        overlaid.append(rel_p.as_posix())
+
+    for src, orig_p in ext_srcs:
+        asm_p = run_dir / src["assembled_file"]
+        if not asm_p.is_file():
+            return False, [f"ERROR: staged assembled file missing for verify_shadow: {asm_p}"]
+        cand = (dest_dir / orig_p.name).resolve()
+        if cand in claimed:
+            out_name = f"{src['id']}_{orig_p.name}"
+            cand = (dest_dir / out_name).resolve()
+        else:
+            out_name = orig_p.name
+        shutil.copy2(asm_p, cand)
+        claimed.add(cand)
+        overlaid.append(out_name)
 
     return True, [
         f"VERIFY SHADOW STAGED: {dest_dir} ({copied_companions} companion(s), overlaid: {', '.join(overlaid)})"
@@ -448,8 +512,13 @@ def _verify_audit_hashes_if_present(run_dir: Path, manifest: dict, force: bool) 
         if not asm_path.is_file():
             return False, f"ERROR: staged file missing: {asm_path}"
         expected = rec.get(sid)
+        if not expected:
+            return False, (
+                f"ABORT: source '{sid}' ('{src['assembled_file']}') is missing from {AUDIT_HASH_FILENAME}. "
+                f"Re-run --write-audit-hashes and Phase 4 audit or pass --force."
+            )
         actual = sha256_file(asm_path)
-        if expected and actual != expected:
+        if actual != expected:
             return False, (
                 f"ABORT: staged file '{src['assembled_file']}' changed after audit hash was recorded "
                 f"(audited {expected[:12]}..., current {actual[:12]}...). Re-run Phase 4 audit or pass --force."
@@ -485,14 +554,15 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
                     f"Refusing to overwrite; pass --force only after manually reconciling."
                 ]
 
-    applied_backups: list[tuple[Path, Path | None]] = []
+    applied_backups: list[tuple[Path, bytes | None, int | None]] = []
     try:
         for src in manifest["sources"]:
             target = Path(src["original_path"])
             asm_path = run_dir / src["assembled_file"]
             target.parent.mkdir(parents=True, exist_ok=True)
             existed = target.exists()
-            base_backup = (run_dir / src["baseline_file"]) if (not src.get("is_new") and src.get("baseline_file")) else None
+            old_bytes = target.read_bytes() if existed else None
+            old_mode = target.stat().st_mode if existed else None
 
             fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.pa_", suffix=".tmp")
             os.close(fd)
@@ -506,15 +576,17 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
                 if tmp_path.exists():
                     tmp_path.unlink(missing_ok=True)
                 raise
-            applied_backups.append((target, base_backup if existed else None))
+            applied_backups.append((target, old_bytes, old_mode))
             msgs.append(f"APPLIED [{src['id']}]: {target}")
     except Exception as exc:
-        # Rollback previously replaced targets
-        for tgt, bkp in reversed(applied_backups):
+        # Rollback previously replaced targets to their exact pre-apply bytes & permissions
+        for tgt, old_bytes, old_mode in reversed(applied_backups):
             try:
-                if bkp is not None and bkp.is_file():
-                    shutil.copy2(bkp, tgt)
-                elif bkp is None and tgt.exists():
+                if old_bytes is not None:
+                    tgt.write_bytes(old_bytes)
+                    if old_mode is not None:
+                        os.chmod(tgt, old_mode)
+                elif tgt.exists():
                     tgt.unlink()
             except Exception:
                 pass
@@ -560,25 +632,17 @@ def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple
         dest = export_dir / out_name
         shutil.copy2(asm_path, dest)
         msgs.append(f"EXPORTED [{src['id']}]: {dest}")
-    # Automatically synchronize passport.json on clean apply
-    if (run_dir / "passport.json").is_file():
-        try:
-            import passport as pp
-            with pp._passport_lock(run_dir, exclusive=True):
-                pdata = pp.load_passport(run_dir)
-                pdata["phase"] = "applied"
-                pdata["applied"] = True
-                if not pdata.get("audit_verdict"):
-                    pdata["audit_verdict"] = "PASS"
-                pp.save_passport(run_dir, pdata)
-            msgs.append("PASSPORT UPDATED: phase=applied (applied=True)")
-        except Exception as exc:
-            msgs.append(f"WARNING: failed to auto-update passport.json: {exc}")
 
     return True, msgs
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Assemble and safely apply split manuscript sections for paper-architect.")
     ap.add_argument("--run-dir", required=True, help="Run directory created by split_manuscript.py")
     ap.add_argument("--verify-roundtrip", action="store_true", help="Verify byte-exact SHA-256 identity with baseline")
@@ -602,7 +666,6 @@ def main() -> int:
         or (
             (args.write_revision_diff is not None or args.write_audit_hashes or args.stage_verify_shadow is not None)
             and not args.verify_roundtrip
-            and not args.check_ledger
             and not args.apply
             and not args.export_dir
         )

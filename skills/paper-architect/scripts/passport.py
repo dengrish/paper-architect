@@ -234,6 +234,12 @@ def cmd_verify_resume(run_dir: Path) -> int:
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Resumable checkpoint passport CLI for paper-architect.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 

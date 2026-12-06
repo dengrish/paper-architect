@@ -172,6 +172,20 @@ def cmd_add_section(
             print(f"ERROR: section ID '{sec_id}' already exists.", file=sys.stderr)
             return 1
 
+        if after_id:
+            idx = next((i for i, s in enumerate(secs) if s["id"] == after_id), None)
+            if idx is None:
+                print(f"ERROR: --after section '{after_id}' not found.", file=sys.stderr)
+                return 1
+            if secs[idx]["source_id"] != source_id:
+                print(f"ERROR: --after section '{after_id}' belongs to a different source.", file=sys.stderr)
+                return 1
+            insert_idx = idx + 1
+        else:
+            # Insert after last section of source_id (or at end)
+            last_idx = max((i for i, s in enumerate(secs) if s["source_id"] == source_id), default=len(secs) - 1)
+            insert_idx = last_idx + 1
+
         existing_files = {Path(s["file"]).name for s in secs}
         base_fname = f"08_{sec_id}_{sm.slugify(heading, 28)}.md" if role == "supplement" else f"06_{sec_id}_{sm.slugify(heading, 28)}.md"
         fname = base_fname
@@ -203,20 +217,7 @@ def cmd_add_section(
         if supp_label:
             rec["supp_label"] = supp_label
 
-        if after_id:
-            idx = next((i for i, s in enumerate(secs) if s["id"] == after_id), None)
-            if idx is None:
-                print(f"ERROR: --after section '{after_id}' not found.", file=sys.stderr)
-                return 1
-            if secs[idx]["source_id"] != source_id:
-                print(f"ERROR: --after section '{after_id}' belongs to a different source.", file=sys.stderr)
-                return 1
-            secs.insert(idx + 1, rec)
-        else:
-            # Insert after last section of source_id (or at end)
-            last_idx = max((i for i, s in enumerate(secs) if s["source_id"] == source_id), default=len(secs) - 1)
-            secs.insert(last_idx + 1, rec)
-
+        secs.insert(insert_idx, rec)
         manifest["sections"] = secs
         _save_manifest(run_dir, manifest)
         print(f"ADDED SECTION [{source_id}]: {sec_id} -> sections/{fname}")
@@ -229,6 +230,13 @@ def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str) -> i
         resolved = target_path.resolve()
         if any(Path(s["original_path"]).resolve() == resolved for s in manifest["sources"]):
             print(f"ERROR: source already registered for path: {resolved}", file=sys.stderr)
+            return 1
+        if resolved.exists():
+            print(
+                f"ERROR: target path already exists on disk: {resolved}. "
+                f"Pass existing companion files to split_manuscript.py (--supp / --refs) instead of add-source.",
+                file=sys.stderr,
+            )
             return 1
 
         existing_ids = {s["id"] for s in manifest["sources"]}
@@ -301,6 +309,12 @@ def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str) -> i
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Safe atomic manifest.json mutations for paper-architect.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 

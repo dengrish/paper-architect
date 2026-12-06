@@ -249,6 +249,8 @@ def split_legend_block(
 
     for idx, raw in enumerate(lines):
         s = raw.rstrip("\r\n")
+        if idx == 0:
+            s = s.lstrip("\ufeff")
         if in_comment:
             _, in_comment = _update_html_comment_state(s, True)
             continue
@@ -480,6 +482,8 @@ def slice_figure_spec(spec_path: Path, ctx_dir: Path) -> dict[str, str]:
     in_comment = False
     for idx, raw in enumerate(lines):
         s = raw.rstrip("\r\n")
+        if idx == 0:
+            s = s.lstrip("\ufeff")
         if in_comment:
             _, in_comment = _update_html_comment_state(s, True)
             continue
@@ -1285,6 +1289,12 @@ def extract_reverse_outline(sections: list[dict], run_dir: Path) -> str:
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Deterministic Markdown manuscript splitter for paper-architect.")
     ap.add_argument("--draft", required=True, help="Path to main manuscript Markdown file")
     ap.add_argument("--supp", action="append", default=[], help="Companion supplementary Markdown file(s)")

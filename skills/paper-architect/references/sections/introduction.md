@@ -29,7 +29,7 @@ Target length: **3–5 crisp paragraphs (~400–700 words for *Nature*/*Science*
 ## Computational Biology Specifics
 - **Bridge wet-lab & quantitative audiences:** Define key computational abstractions (representation learning, phylogenetic generalized least squares, zero-shot generalization) in one crisp biological clause on first use.
 - **Gopen & Swan Meso-Cohesion (Topic/Stress & Given–New Chain):** Place familiar linking context in the left-hand **Topic Position** of each sentence/paragraph and land the core biological tension or gap in the right-hand **Stress Position**, forming a smooth backward-linking chain from Move 1 → Move 2 → Move 3. Keep biological/computational entities as active subjects.
-- **No Results or Methods leakage:** Keep granular *P*-values, figure walkthroughs, data-filtering thresholds, and architecture hyperparameters out of Introduction (propose moving unique details via Transfer Ledger in Phase 1A).
+- **No Results or Methods leakage:** Keep granular *P*-values, figure walkthroughs, data-filtering thresholds, and architecture hyperparameters out of Introduction (propose moving unique details via Transfer Ledger in Phase 1).
 - **Terminology, Acronym Budget & Word Budget:** Obey `MASTER_BLUEPRINT.md`'s **Author-Locked Canonical Glossary**, **Section Word-Budget Allocation**, and **Venue Altitude** (`venue_profiles.md` §3). Avoid defining one-off acronyms used `< 3` times across Main Text (see `manuscript_map.md`'s one-off acronym advisory).
 - **Shared Invariants:** Obey `references/scidedense_rules.md` Hard Invariants (Assumed-Correct Findings, Internal Contradiction Protocol, zero prose em dashes).
 

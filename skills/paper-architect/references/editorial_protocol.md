@@ -42,7 +42,7 @@ Methods/Supplement/References.)*
 | `methods-1..M` / `methods-pool-1..6` | `sections/methods.md`, `sections/tables_backmatter.md` | Strictly 1 assigned `05_methods_XX_*.md` at a time | `MASTER_BLUEPRINT.md`, `transfer_ledger.json`, finalized Results |
 | `supp-1..S` / `supp-pool-1..6` | `sections/supplement.md`, `scidedense_rules.md` | Strictly 1 assigned `08_supp_*.md` at a time (`00_preamble.md` TOC assigned **last**) | `MASTER_BLUEPRINT.md`, `transfer_ledger.json`, `baseline/` |
 | `references` | `sections/references.md` | `09_references*.md` (advisory/hygiene; no manual renumbering) | `manuscript_map.md`, finalized `sections/*` |
-| `integrity-auditor` *(Phase 4)* | All rubrics (read-only) | **NONE** (strictly read-only) | `baseline/*`, `assembled/*`, `verify_shadow/*`, `transfer_ledger.json` |
+| `integrity-auditor` *(Phase 4)* | All rubrics (read-only) | **NONE** (strictly read-only) | `baseline/*`, `assembled/*`, `reverse_outline_diff.md`, `verify_shadow/*`, `transfer_ledger.json` |
 
 **Adaptive Wave-2 Scaling (`W2 = n_methods + n_supp`):** `W2 ≤ 10` → 1 persistent worker per section; `W2 > 10` → keep Wave 1 workers `waiting` (0 token cost) and spawn bounded `methods-pool` (`min(6, n_methods)`) + `supp-pool` (`min(6, n_supp)`) + `references`. Coordinator dispatches 1 section per free worker and posts the `section_id -> worker_name` map on `main` before Phase 3.
 
@@ -62,7 +62,7 @@ Standard tags: `[DIAGNOSIS]`, `[TRANSFER-PROPOSE]`, `[TRANSFER-ACCEPT]`/`[TRANSF
 | **Wave 2 → Ph 3** | All Wave 2 post `@coordinator [done]` | Set `phase_2_wave2_done`; run `assemble_manuscript.py --check-ledger`; post `section_id -> worker_name` map; page `@chief-editor` on `main` |
 | **Ph 3 Coherence** | `chief-editor` posts `[done] coherence verified` (≤2 fix rounds) | Re-run `assemble_manuscript.py --check-ledger`; set `phase_3_coherence_done` |
 | **Ph 3 Lock** | Approved `renumber_manuscript.py` done on `assembled/` | Run `assemble_manuscript.py --write-audit-hashes --stage-verify-shadow`; set `phase_3_staged_locked [--renumbered]` |
-| **Phase 4** | Fresh `integrity-auditor` posts `[AUDIT-PASS]` (≤2 rounds) | Run `assemble_manuscript.py --apply-staged --write-revision-diff` (auto-marks `passport.json` `applied=True`), `kill` task workers, post `[done] <summary>` |
+| **Phase 4** | Fresh `integrity-auditor` posts `[AUDIT-PASS]` + Layer C scorecard (≤2 rounds) | Save Layer C review to `FINAL_REVIEW.md`, run `assemble_manuscript.py --apply-staged --write-revision-diff` (embeds `FINAL_REVIEW.md`, auto-marks `applied=True`), `kill` task workers, post `[done] <summary>` |
 
 ---
 
@@ -84,8 +84,8 @@ Write <run_dir>/MASTER_BLUEPRINT.md with these 6 sections:
   4. Author-Locked Canonical Glossary & Claim-Strength Boundaries: `Term/Model/Cohort/Metric | Canonical Spelling | Forbidden Variants | Claim-Strength Ceiling`.
   5. Claim <-> Figure Panel <-> Core Control/Caveat <-> Supplement Coverage Matrix.
   6. Structural Action Plan: subheading spine, Reverse Outline fixes (splitting `MONOLITH >200w`/`1-SENT WALL` paragraphs, trimming one-off `<3`-use acronyms, resolving `unassigned_legends`), density/panel targets, approved reorders/new Notes, Figure Revision Advisories, and Transfer Ledger.
-Register every proposed transfer with exact verbatim excerpts from untouched sections/ via:
-  python3 <skill_dir>/scripts/transfer_ledger.py propose --run-dir <run_dir> --id T01 --kind <kind> --from <src_id> --to <dst_id> --summary "..." --excerpt-file <tmp_excerpt>
+Register every proposed transfer with exact verbatim excerpts from untouched sections/ via (pass `--allow-new-target` if `--to` names a planned new Supplement/Note section to be created via `manifest_ops.py` at Gate 2):
+  python3 <skill_dir>/scripts/transfer_ledger.py propose --run-dir <run_dir> --id T01 --kind <kind> --from <src_id> --to <dst_id> --summary "..." --excerpt-file <tmp_excerpt> [--allow-new-target]
 Post on channel:"main": "@coordinator [BLUEPRINT] ready at <run_dir>/MASTER_BLUEPRINT.md".
 
 PHASE 3 (Coherence Audit — when paged by @coordinator after assembly):
@@ -137,14 +137,19 @@ Run Layer A deterministic gates:
   4. Structural, template-token & hygiene gate (pass --old-refs if citations were renumbered!):
      python3 <skill_dir>/scripts/check_integrity.py --show-all --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp ...] [--supp ...] [--old-refs <run_dir>/<refs_baseline>] [--refs <run_dir>/<refs_assembled>]
   5. Local verify_*.py against <run_dir>/verify_shadow/<study_dir>/ (confirm printed word counts match assembled/, NOT baseline/!).
-Then run Layer B adversarial diff review (baseline/ vs assembled/):
+Then run Layer B adversarial mistake review (baseline/ vs assembled/):
   (1) Assumed-Correct Findings Lock (0 altered findings/signs/CIs/tests/denominators/claim strength),
   (2) Controls & caveats intact (0 buried negative controls/falsifications/NS flags),
   (3) Transfer Ledger fidelity (exact stats & context preserved),
   (4) Figure panel anchors, inline images/captions, Table immutability & Supplement pointers intact,
   (5) Zero fabricated methods/citations/numbers (genuine gaps logged as [AUTHOR ADVISORY]),
   (6) Rubric compliance & zero prose em-dash / AI-staging regressions.
-Post on channel:"main": "@coordinator [AUDIT-PASS]" ONLY if 0 BLOCKER and 0 MAJOR; otherwise "@coordinator [AUDIT-FAIL]" routing exact BLOCKER/MAJOR findings by @name via Coordinator's section->worker map.
+Then run Layer C Before -> After Editorial Improvement & Anti-Churn Review (strictly presentation-focused; NEVER critique scientific/statistical validity) using baseline/, assembled/, and <run_dir>/context/reverse_outline_diff.md:
+  - Overall 1-5 Before -> After ratings on 5 axes: (a) Narrative Arc & Skim-Read Spine, (b) Paragraph Flow & Monolith Control, (c) Result Prioritization & Statistical Pacing (`scidedense`), (d) Figure-Text-Supplement Alignment, (e) Venue Altitude & Desk-Reject Readiness.
+  - Per-Section Verdict Table (`Section | Verdict: IMPROVED / NEUTRAL / REGRESSED | Key Delta`) for all edited sections.
+  - ANTI-CHURN / NET-REGRESSION GATE: Grade any section that became choppier, flatter, over-compressed, or less clear than baseline as `REGRESSED`, and flag `REGRESSED` (or `NEUTRAL` after heavy unnecessary rewrite churn) as a `MAJOR` finding recommending either targeted repair OR reverting that section back to `baseline/`.
+  - Top 2-4 Concrete Before -> After Wins + Remaining Presentation Caveats (formatted as a clean Markdown block that Coordinator saves verbatim to `<run_dir>/FINAL_REVIEW.md`).
+Post on channel:"main": "@coordinator [AUDIT-PASS]" ONLY if 0 BLOCKER and 0 MAJOR (including 0 REGRESSED sections), attaching the Layer C Markdown review block; otherwise "@coordinator [AUDIT-FAIL]" routing exact BLOCKER/MAJOR findings by @name via Coordinator's section->worker map (including any revert-to-baseline recommendations).
 ```
 
 ### E. Pooled Wave-2 Worker Brief (`methods-pool` / `supp-pool` when `methods + supp > 10`)
@@ -169,4 +174,4 @@ Use when `swarm` is unavailable or non-swarm execution is requested (Coordinator
 2. Replace Swarm `@mentions` / `post_message` / `read_board` in Section 4 briefs with: *"Report directly to your parent coordinator; do not call `post_message` or `read_board`."*
 3. **Phase 1 → Gate 2:** Launch Wave 1 `section-architect` subagents (incl. read-only `supp-curator`) in parallel, broker at most 1 Coordinator-mediated transfer check if needed, invoke `editorial-overseer` to build `MASTER_BLUEPRINT.md` + `transfer_ledger.json`, pause at Gate 2, then `kill` `supp-curator`.
 4. **Phase 2:** Run `manifest_ops.py` & `transfer_ledger.py decide`, send Gate-2 instructions via `send_message` to warm `results-1..K` (Wave 1A), then `abstract`/`intro`/`discussion` (Wave 1B), then launch Wave 2 (`methods`, `supp` TOC last, `references`) in batches of `≤ 6`.
-5. **Phase 3–4:** Assemble (`--check-ledger`), wake `editorial-overseer` via `send_message` (max 2 fix rounds), run approved `renumber_manuscript.py` on `assembled/`, run `assemble_manuscript.py --write-audit-hashes --stage-verify-shadow` + pre-generate diffs (for read-only `research` subagent `integrity-auditor`). On `AUDIT-PASS`, run `assemble_manuscript.py --apply-staged --write-revision-diff` and `manage_subagents{Action:"kill", ConversationIds:[...]}` on ONLY your paper-architect roster IDs (never blind `kill_all`).
+5. **Phase 3–4:** Assemble (`--check-ledger`), wake `editorial-overseer` via `send_message` (max 2 fix rounds), run approved `renumber_manuscript.py` on `assembled/`, run `assemble_manuscript.py --write-audit-hashes --stage-verify-shadow` + pre-generate diffs (for read-only `research` subagent `integrity-auditor` running Layers A/B/C). On `AUDIT-PASS`, save `integrity-auditor`'s Layer C review to `FINAL_REVIEW.md`, run `assemble_manuscript.py --apply-staged --write-revision-diff`, and `manage_subagents{Action:"kill", ConversationIds:[...]}` on ONLY your paper-architect roster IDs (never blind `kill_all`).

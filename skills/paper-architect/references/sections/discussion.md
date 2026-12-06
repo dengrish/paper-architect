@@ -40,12 +40,12 @@ Target length (matching `references/venue_profiles.md` and local `verify_*.py`):
 - End on a sharp conceptual takeaway or the concrete next scientific question unlocked—never a generic future-work wishlist or hyped sales closer (`"exciting times lie ahead"`).
 
 ## Computational Biology Specifics
-- **Pre-Trim Conservation (`scidedense_rules.md` §4):** Refer to findings qualitatively or anchor with at most 1–2 headline magnitudes already in Results; never delete a Discussion-unique number in Wave 1B unless already present elsewhere or registered as an approved Phase 1A `move`.
-- **No brand-new results:** Every empirical finding interpreted in Discussion must already appear in Results (or Supplement); propose moving Discussion-only findings to `results-i` in Phase 1A via `[TRANSFER-PROPOSE]`.
+- **Pre-Trim Conservation (`scidedense_rules.md` §4):** Refer to findings qualitatively or anchor with at most 1–2 headline magnitudes already in Results; never delete a Discussion-unique number in Wave 1B unless already present elsewhere or registered as an approved Phase 1 `move`.
+- **No brand-new results:** Every empirical finding interpreted in Discussion must already appear in Results (or Supplement); propose moving Discussion-only findings to `results-i` in Phase 1 via `[TRANSFER-PROPOSE]`.
 - **Gopen & Swan Meso-Cohesion & Schimel Resolution:** Anchor each sentence/paragraph on known linking context (left Topic Position) and land each conceptual insight in the right-hand Stress Position; keep a backward-linking thematic chain across paragraphs, split `MONOLITH >200w` walls, and stay within `MASTER_BLUEPRINT.md`'s **Section Word-Budget Allocation**.
 - **Glossary Lock, Altitude Directness & Invariants:** Obey `MASTER_BLUEPRINT.md`'s **Author-Locked Canonical Glossary & Claim-Strength Boundaries**, `venue_profiles.md` §3 (strip stacked apologetic/defensive hedging while preserving exact epistemic strength), and `scidedense_rules.md` Hard Invariants.
 
-## Cross-Section Transfer Triggers (Proposed in Phase 1A!)
+## Cross-Section Transfer Triggers (Proposed in Phase 1!)
 - **Push OUT → `results-*` (`move`):** Newly introduced empirical findings or quantitative comparisons appearing for the first time in Discussion.
 - **Push OUT → `intro` (`move`):** Foundational background definitions the reader needed *before* Results §1.
 - **Pull IN ← `results-*` or `methods-*` (`move`):** Extended literature comparisons, speculative mechanistic models, or scope-boundary discussions that leaked into Results or Methods.
@@ -54,5 +54,5 @@ Target length (matching `references/venue_profiles.md` and local `verify_*.py`):
 - [ ] Opens with the conceptual answer to Introduction's gap (zero method-recap or number-dump opening).
 - [ ] Organized thematically across finalized Wave 1A Results (reflecting approved promotions/demotions).
 - [ ] Includes concrete Limitations matching the draft's verified scope bounds (`### Limitations of the study` for *Cell*).
-- [ ] Zero Discussion-unique numbers dropped without an approved Phase 1A Transfer Ledger `move`; zero altered claim strength; exact Banana Rule terminology.
+- [ ] Zero Discussion-unique numbers dropped without an approved Phase 1 Transfer Ledger `move`; zero altered claim strength; exact Banana Rule terminology.
 - [ ] Meets venue word & paragraph budget; zero prose em dashes (`—`), zero spaced en dashes (` – `), zero AI inflation.

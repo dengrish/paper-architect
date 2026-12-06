@@ -82,7 +82,7 @@ CODE_FENCE_RE = re.compile(
     r"^[ \t]*(`{3,})[^`\n]*\r?\n.*?(?:^[ \t]*\1`*[ \t]*\r?$|\Z)|^[ \t]*(~{3,})[^\n]*\r?\n.*?(?:^[ \t]*\2~*[ \t]*\r?$|\Z)",
     re.DOTALL | re.MULTILINE,
 )
-YAML_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+YAML_FRONTMATTER_RE = re.compile(r"\A\ufeff?---[ \t]*\r?\n.*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 MD_LINK_TARGET_RE = re.compile(r"\[([^\[\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)")
 MD_REF_DEF_RE = re.compile(
@@ -318,16 +318,31 @@ def load_text(spec: str) -> str:
         if not rev or rev.startswith("-"):
             raise ValueError(f"Invalid git revision {rev!r} in {spec!r}")
         try:
-            return subprocess.check_output(["git", "show", f"{rev}:{path}"], text=True, stderr=subprocess.DEVNULL)
+            txt = subprocess.check_output(
+                ["git", "show", f"{rev}:{path}"],
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stderr=subprocess.DEVNULL,
+            )
         except subprocess.CalledProcessError:
             if not path.startswith("./") and not path.startswith("/"):
-                return subprocess.check_output(["git", "show", f"{rev}:./{path}"], text=True)
-            raise
-    return Path(spec).read_text(encoding="utf-8")
+                txt = subprocess.check_output(
+                    ["git", "show", f"{rev}:./{path}"],
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            else:
+                raise
+    else:
+        txt = Path(spec).read_text(encoding="utf-8")
+    return txt[1:] if txt.startswith("\ufeff") else txt
 
 
 def strip_yaml_and_comments(text: str) -> str:
-    t = YAML_FRONTMATTER_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text, count=1)
+    t = text[1:] if text.startswith("\ufeff") else text
+    t = YAML_FRONTMATTER_RE.sub(lambda m: "\n" * m.group(0).count("\n"), t, count=1)
     return HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), t)
 
 
@@ -1278,6 +1293,12 @@ def prose_metrics(text: str, body_only: bool = False) -> dict:
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Audit prose density and numeric conservation.")
     ap.add_argument("--old", required=True, help="Before file path or git:<rev>:<path>")
     ap.add_argument("--new", required=True, help="After file path or git:<rev>:<path>")

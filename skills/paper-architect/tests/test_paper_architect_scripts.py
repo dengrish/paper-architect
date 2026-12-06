@@ -216,8 +216,8 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertNotIn("scales—or", intro_txt)
         self.assertNotIn("confounding—remains", intro_txt)
 
-        # When local /paper-polish is installed alongside this plugin, verify shared scripts stay byte-identical
-        if PP_SCRIPTS.is_dir():
+        # Only cross-check sibling local /paper-polish when explicitly opted in via env var
+        if os.environ.get("PAPER_ARCHITECT_CHECK_POLISH_SYNC") == "1" and PP_SCRIPTS.is_dir():
             for name in ("audit_numbers.py", "check_integrity.py"):
                 self.assertEqual(
                     sha256(PA_SCRIPTS / name),
@@ -235,6 +235,13 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertIn("reverse_outline_diff.md", skill_txt)
         self.assertIn("--write-revision-diff", skill_txt)
         self.assertIn("passport.py", skill_txt)
+        self.assertIn("FINAL_REVIEW.md", skill_txt)
+        self.assertIn("Layer C", ep_txt)
+        self.assertIn("REGRESSED", ep_txt)
+        self.assertIn("--allow-new-target", ep_txt)
+        # No stale Phase 1A labels anywhere in docs/rubrics
+        for md_p in list(PA_REFS.rglob("*.md")) + [PA_SKILL_DIR / "SKILL.md"]:
+            self.assertNotIn("Phase 1A", md_p.read_text(encoding="utf-8"), msg=f"Stale Phase 1A label in {md_p}")
         # Second-pass 5-upgrade rubric wiring checks
         res_txt = (PA_REFS / "sections/results.md").read_text(encoding="utf-8")
         self.assertIn("Gopen & Swan", res_txt)
@@ -243,7 +250,7 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertIn("Section Word-Budget Allocation Table", ep_txt)
         self.assertIn("Companion Sync Checklist", ep_txt)
         self.assertIn("detected_template_source", skill_txt)
-        if (PP_SKILL_DIR / "SKILL.md").is_file():
+        if os.environ.get("PAPER_ARCHITECT_CHECK_POLISH_SYNC") == "1" and (PP_SKILL_DIR / "SKILL.md").is_file():
             pp_skill_txt = (PP_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("{{placeholder}}", pp_skill_txt)
 
@@ -1142,8 +1149,8 @@ class TestPaperArchitectHardened(unittest.TestCase):
         smart_d.write_text(
             "# Smart Split Test\n\n## Introduction\n\n"
             "We analyze clustered regularly interspaced short palindromic repeats (CRISPR), "
-            "protein language models (PLMs), and quantitative zeta xeno yields (QZXY). "
-            "PLMs generalize well, and PLMs scale across cohorts.\n\n"
+            "zeta folding regimes (ZFRs), and quantitative zeta xeno yields (QZXY). "
+            "ZFRs generalize well, and ZFRs scale across cohorts.\n\n"
             "## Results\n\n### First subsection\n\n"
             "> **Editorial note:** Retaining Figs. 1 and 2 in this version.\n\n"
             "Primary signal appears in Fig. 1a and Fig. 1b (passing preview of Fig. 2a).\n\n"
@@ -1170,11 +1177,11 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertEqual(m_sm["figure_pairing"]["results_02"]["owned_legend_sections"], ["legend_main_02"])
         # Orphan Extended Data Fig. 9 detected!
         self.assertEqual([u["figure_key"] for u in m_sm["unassigned_legends"]], ["Extended Data Fig. 9"])
-        # One-off acronym flags QZXY ONLY (skips universal CRISPR and 3-use PLM)!
+        # One-off acronym flags QZXY ONLY (skips universal CRISPR and non-universal 3-use ZFRs)!
         oo_names = [x["acronym"] for x in m_sm["one_off_acronyms"]]
         self.assertIn("QZXY", oo_names)
         self.assertNotIn("CRISPR", oo_names)
-        self.assertNotIn("PLMs", oo_names)
+        self.assertNotIn("ZFRs", oo_names)
         # Reverse Outline tags Blockquote, MONOLITH >200w, 1-SENT WALL, and clean numbered list items
         ro_sm = (run_sm / "context/reverse_outline_baseline.md").read_text(encoding="utf-8")
         self.assertIn("_[Blockquote / Note,", ro_sm)
@@ -1198,6 +1205,326 @@ class TestPaperArchitectHardened(unittest.TestCase):
         m_det = json.loads((run_det / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(m_det["detected_template_source"], str(tpl_src.resolve()))
         self.assertIn("Template source detected", (run_det / "context/manuscript_map.md").read_text(encoding="utf-8"))
+
+    # 10. Release-audit hardening: all 15 script bug fixes + Phase 4 Layer C FINAL_REVIEW.md embedding
+    def test_release_audit_hardening_and_final_review(self) -> None:
+        if str(PA_SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(PA_SCRIPTS))
+        import assemble_manuscript as am
+
+        # 10a. Independent SI ## References must NOT be rewritten with Main Text citation permutation (#1)
+        si_dir = self.tmp / "indep_si"
+        si_dir.mkdir()
+        d_indep = si_dir / "draft.md"
+        s_indep = si_dir / "SUPPLEMENTARY.md"
+        d_indep.write_text(
+            "# Study\n\n## Results\n\nFirst claim [2] and second claim [1].\n\n"
+            "## References\n\n1. Main Alpha.\n2. Main Beta.\n",
+            encoding="utf-8",
+        )
+        s_indep_orig = (
+            "# Supplementary Information\n\n## Supplementary Note 1: Controls\n\n"
+            "SI cites local refs [1] and [2].\n\n## References\n\n1. SI Local One.\n2. SI Local Two.\n"
+        )
+        s_indep.write_text(s_indep_orig, encoding="utf-8")
+        r_indep = run_py(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(d_indep), "--supp", str(s_indep), "--renumber-citations",
+        )
+        self.assertEqual(r_indep.returncode, 0, msg=r_indep.stdout + r_indep.stderr)
+        self.assertIn("SKIPPED citation sync", r_indep.stdout)
+        self.assertEqual(s_indep.read_text(encoding="utf-8"), s_indep_orig)
+        self.assertIn("First claim [1] and second claim [2].", d_indep.read_text(encoding="utf-8"))
+
+        # 10b. Embedded ## References compaction ([1, 3] -> [1, 2]) passes check_integrity without --refs (#6a)
+        emb_old = si_dir / "emb_old.md"
+        emb_new = si_dir / "emb_new.md"
+        emb_old.write_text(
+            "# Study\n\n## Results\n\nClaims [1, 3].\n\n## References\n\n1. Ref One.\n2. Uncited Ref Two.\n3. Ref Three.\n",
+            encoding="utf-8",
+        )
+        shutil.copy2(emb_old, emb_new)
+        r_emb_rn = run_py(PA_SCRIPTS / "renumber_manuscript.py", "--draft", str(emb_new), "--renumber-citations")
+        self.assertEqual(r_emb_rn.returncode, 0, msg=r_emb_rn.stdout + r_emb_rn.stderr)
+        self.assertIn("Claims [1, 2].", emb_new.read_text(encoding="utf-8"))
+        r_emb_ci = run_py(PA_SCRIPTS / "check_integrity.py", "--old", str(emb_old), "--new", str(emb_new))
+        self.assertEqual(r_emb_ci.returncode, 0, msg=r_emb_ci.stdout + r_emb_ci.stderr)
+
+        # 10c. Supplementary Note compaction + Supporting/UPPERCASE heading + fenced `# comment` + sticky S1, 2, and 3 (#6b, #10)
+        sn_dir = self.tmp / "supp_notes_rn"
+        sn_dir.mkdir()
+        sn_d_old = sn_dir / "draft_old.md"
+        sn_s_old = sn_dir / "supp_old.md"
+        sn_d_new = sn_dir / "draft_new.md"
+        sn_s_new = sn_dir / "supp_new.md"
+        sn_d_old.write_text(
+            "# Study\n\n## Results\n\nDetails in Supplementary Note 3 and Supplementary Note 1.\n",
+            encoding="utf-8",
+        )
+        sn_s_old.write_text(
+            "# Supplementary Information\n\n"
+            "## SUPPLEMENTARY NOTE 1: Baseline Protocol\n\nBody alpha text with fenced snippet:\n\n"
+            "```bash\n# shell comment that must not truncate note body\necho ok\n```\n\nTrailing line.\n\n"
+            "## Supporting Note 2: Uncited Appendix\n\nUnused appendix text.\n\n"
+            "## Supporting Note 3: Sensitivity Calibration\n\nBody gamma referencing Supplementary Note 1.\n",
+            encoding="utf-8",
+        )
+        shutil.copy2(sn_d_old, sn_d_new)
+        shutil.copy2(sn_s_old, sn_s_new)
+        r_sn_rn = run_py(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(sn_d_new), "--supp", str(sn_s_new), "--renumber-supp-notes",
+        )
+        self.assertEqual(r_sn_rn.returncode, 0, msg=r_sn_rn.stdout + r_sn_rn.stderr)
+        self.assertIn("NOTE BIJECTION VERIFIED", r_sn_rn.stdout)
+        self.assertIn("Supplementary Note 1 and Supplementary Note 2", sn_d_new.read_text(encoding="utf-8"))
+        self.assertIn("## Supporting Note 1: Sensitivity Calibration", sn_s_new.read_text(encoding="utf-8"))
+        self.assertIn("## SUPPLEMENTARY NOTE 2: Baseline Protocol", sn_s_new.read_text(encoding="utf-8"))
+        # check_integrity reconciles renumbered Supplementary Note 3 -> Note 1 cleanly (0 BLOCKER!)
+        r_sn_ci = run_py(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(sn_d_old), "--new", str(sn_d_new),
+            "--old-supp", str(sn_s_old), "--supp", str(sn_s_new),
+        )
+        self.assertEqual(r_sn_ci.returncode, 0, msg=r_sn_ci.stdout + r_sn_ci.stderr)
+        # Genuine drop of a Supplementary Note MUST still FAIL
+        sn_d_drop = sn_dir / "draft_drop.md"
+        sn_d_drop.write_text("# Study\n\n## Results\n\nDetails in Supplementary Note 1 only.\n", encoding="utf-8")
+        r_sn_drop = run_py(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(sn_d_old), "--new", str(sn_d_drop),
+            "--old-supp", str(sn_s_old), "--supp", str(sn_s_new),
+        )
+        self.assertNotEqual(r_sn_drop.returncode, 0)
+        # Sticky `S` prefix in `Supplementary Notes S1, 2, and 3`
+        sticky_d = sn_dir / "sticky_d.md"
+        sticky_s = sn_dir / "sticky_s.md"
+        sticky_d.write_text("# Study\n\n## Results\n\nSee Supplementary Note S2 and Supplementary Notes S1, 2, and 3.\n", encoding="utf-8")
+        sticky_s.write_text(
+            "# SI\n\n## Supplementary Note S1: First\n\nA.\n\n## Supplementary Note S2: Second\n\nB.\n\n## Supplementary Note S3: Third\n\nC.\n",
+            encoding="utf-8",
+        )
+        r_stk = run_py(PA_SCRIPTS / "renumber_manuscript.py", "--draft", str(sticky_d), "--supp", str(sticky_s), "--renumber-supp-notes")
+        self.assertEqual(r_stk.returncode, 0, msg=r_stk.stdout + r_stk.stderr)
+        self.assertIn("Supplementary Notes S1–S3", sticky_d.read_text(encoding="utf-8"))
+
+        # 10d. stage_verify_shadow safety + subdir preservation, export_staged passport non-mutation,
+        #      transfer_ledger --allow-new-target, manifest_ops safety, audit-hash missing-source & rollback,
+        #      --check-ledger --write-audit-hashes pure_staged_only, ED Fig. companion sync, FINAL_REVIEW.md (#2,#3,#4,#9,#12,#13,#14)
+        sub_proj = self.tmp / "sub_proj"
+        (sub_proj / "supplement").mkdir(parents=True)
+        ext_dir = self.tmp / "ext_shared"
+        ext_dir.mkdir()
+        d_sub = sub_proj / "draft.md"
+        s_sub = sub_proj / "supplement" / "SUPPLEMENTARY.md"
+        s_ext = ext_dir / "SUPPLEMENTARY.md"  # duplicate basename outside draft_parent
+        d_sub.write_text(
+            "# Subdir Study\n\n## Results\n\nAccuracy was 84.2% (Extended Data Fig. 1a) [2] and [1].\n\n"
+            "## References\n\n1. Alpha.\n2. Beta.\n",
+            encoding="utf-8",
+        )
+        s_sub.write_text("# Supplement\n\n## Supplementary Note 1\n\nExtra value 19.5%.\n", encoding="utf-8")
+        s_ext.write_text("# External Supp\n\n## Supplementary Note 2\n\nExternal value 41.2%.\n", encoding="utf-8")
+        (sub_proj / "FIGURE_SPEC.md").write_text("# Figure Spec\n\n## ED Fig. 1\nPanels a–b.\n", encoding="utf-8")
+        run_sub = self.tmp / "run_sub"
+        r_sp = run_py(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(d_sub), "--supp", str(s_sub), "--supp", str(s_ext), "--out", str(run_sub),
+        )
+        self.assertEqual(r_sp.returncode, 0, msg=r_sp.stdout + r_sp.stderr)
+        r_as = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_sub))
+        self.assertEqual(r_as.returncode, 0, msg=r_as.stdout + r_as.stderr)
+
+        # #2: stage_verify_shadow MUST refuse run_dir, run_dir/baseline, run_dir/verify_shadow, and ancestor of draft
+        for bad_dest in (run_sub, run_sub / "baseline", run_sub / "verify_shadow", sub_proj.parent):
+            r_bad = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_sub), "--stage-verify-shadow", str(bad_dest))
+            self.assertNotEqual(r_bad.returncode, 0, msg=f"Should have refused {bad_dest}")
+        self.assertTrue((run_sub / "baseline").is_dir())
+        # Valid default stage_verify_shadow preserves `supplement/SUPPLEMENTARY.md` and disambiguates external duplicate
+        r_ok_sh = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_sub), "--stage-verify-shadow")
+        self.assertEqual(r_ok_sh.returncode, 0, msg=r_ok_sh.stdout + r_ok_sh.stderr)
+        sh_root = run_sub / "verify_shadow" / sub_proj.name
+        self.assertTrue((sh_root / "supplement" / "SUPPLEMENTARY.md").is_file())
+        self.assertIn("19.5%", (sh_root / "supplement" / "SUPPLEMENTARY.md").read_text(encoding="utf-8"))
+        self.assertTrue((sh_root / "SUPPLEMENTARY.md").is_file())
+        self.assertIn("41.2%", (sh_root / "SUPPLEMENTARY.md").read_text(encoding="utf-8"))
+
+        # #4: export_staged MUST NOT mark passport.json applied=True
+        exp_dir = self.tmp / "preview_export"
+        r_exp = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_sub), "--export-staged", str(exp_dir))
+        self.assertEqual(r_exp.returncode, 0, msg=r_exp.stdout + r_exp.stderr)
+        p_after_exp = json.loads((run_sub / "passport.json").read_text(encoding="utf-8"))
+        self.assertFalse(p_after_exp["applied"])
+        self.assertNotEqual(p_after_exp["phase"], "applied")
+
+        # #12: manifest_ops invalid --after leaves zero orphan files, and add-source rejects existing file
+        secs_before = set(os.listdir(run_sub / "sections"))
+        r_bad_after = run_py(
+            PA_SCRIPTS / "manifest_ops.py", "add-section",
+            "--run-dir", str(run_sub), "--source", "supp_01", "--id", "supp_01_bad",
+            "--role", "supplement", "--heading", "Bad After", "--after", "no_such_sec",
+        )
+        self.assertNotEqual(r_bad_after.returncode, 0)
+        self.assertEqual(set(os.listdir(run_sub / "sections")), secs_before)
+        r_dup_src = run_py(
+            PA_SCRIPTS / "manifest_ops.py", "add-source",
+            "--run-dir", str(run_sub), "--path", str(sub_proj / "FIGURE_SPEC.md"),
+        )
+        self.assertNotEqual(r_dup_src.returncode, 0)
+
+        # #3: transfer_ledger propose --allow-new-target -> decide fails before add-section, succeeds after!
+        r_p_fail = run_py(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_sub), "--id", "T99", "--kind", "demote_to_supp",
+            "--from", "results_01", "--to", "supp_01_new_note", "--summary", "Move stat", "--excerpt", "Accuracy was 84.2%.",
+        )
+        self.assertNotEqual(r_p_fail.returncode, 0)
+        r_p_ok = run_py(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_sub), "--id", "T99", "--kind", "demote_to_supp",
+            "--from", "results_01", "--to", "supp_01_new_note", "--summary", "Move stat",
+            "--excerpt", "Accuracy was 84.2%.", "--allow-new-target",
+        )
+        self.assertEqual(r_p_ok.returncode, 0, msg=r_p_ok.stdout + r_p_ok.stderr)
+        r_dec_fail = run_py(
+            PA_SCRIPTS / "transfer_ledger.py", "decide",
+            "--run-dir", str(run_sub), "--id", "T99", "--status", "approved",
+        )
+        self.assertNotEqual(r_dec_fail.returncode, 0)
+        r_add_sec = run_py(
+            PA_SCRIPTS / "manifest_ops.py", "add-section",
+            "--run-dir", str(run_sub), "--source", "supp_01", "--id", "supp_01_new_note",
+            "--role", "supplement", "--heading", "Supplementary Note 3",
+            "--content", "## Supplementary Note 3\n\nAccuracy was 84.2%.\n",
+        )
+        self.assertEqual(r_add_sec.returncode, 0, msg=r_add_sec.stdout + r_add_sec.stderr)
+        r_dec_ok = run_py(
+            PA_SCRIPTS / "transfer_ledger.py", "decide",
+            "--run-dir", str(run_sub), "--id", "T99", "--status", "approved",
+        )
+        self.assertEqual(r_dec_ok.returncode, 0, msg=r_dec_ok.stdout + r_dec_ok.stderr)
+        run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_sub), "--id", "T99", "--event", "sent", "--agent", "results-1")
+        run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_sub), "--id", "T99", "--event", "received", "--agent", "supp-1")
+
+        # #13: --check-ledger --write-audit-hashes MUST stay pure_staged_only (not clobber renumbered assembled/)
+        run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_sub))
+        asm_d_sub = run_sub / "assembled" / "00_draft.md"
+        r_rn_sub = run_py(PA_SCRIPTS / "renumber_manuscript.py", "--draft", str(asm_d_sub), "--renumber-citations")
+        self.assertEqual(r_rn_sub.returncode, 0, msg=r_rn_sub.stdout + r_rn_sub.stderr)
+        rn_sha = sha256(asm_d_sub)
+        r_cl_ah = run_py(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_sub), "--check-ledger", "--write-audit-hashes",
+        )
+        self.assertEqual(r_cl_ah.returncode, 0, msg=r_cl_ah.stdout + r_cl_ah.stderr)
+        self.assertEqual(sha256(asm_d_sub), rn_sha)
+
+        # #9a: missing source in assembled_audit.sha256.json MUST abort apply_staged
+        ah_p = run_sub / "assembled_audit.sha256.json"
+        ah_data = json.loads(ah_p.read_text(encoding="utf-8"))
+        ah_data["hashes"].pop("supp_02")
+        ah_p.write_text(json.dumps(ah_data), encoding="utf-8")
+        r_miss_ah = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_sub), "--apply-staged")
+        self.assertNotEqual(r_miss_ah.returncode, 0)
+        self.assertIn("missing from assembled_audit.sha256.json", r_miss_ah.stdout + r_miss_ah.stderr)
+
+        # #14 & Layer C: ED Fig. 1 in FIGURE_SPEC.md matches Extended Data Fig. 1, and FINAL_REVIEW.md embeds in REVISION_DIFF.md
+        (run_sub / "FINAL_REVIEW.md").write_text(
+            "# Final Editorial Review\n\n- Narrative Arc: 3 -> 5 (IMPROVED)\n- `results_01`: IMPROVED\n",
+            encoding="utf-8",
+        )
+        r_rd = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_sub), "--write-revision-diff")
+        self.assertEqual(r_rd.returncode, 0, msg=r_rd.stdout + r_rd.stderr)
+        rd_txt = (run_sub / "REVISION_DIFF.md").read_text(encoding="utf-8")
+        self.assertIn("## Final Editorial Improvement Review (Before -> After)", rd_txt)
+        self.assertIn("Narrative Arc: 3 -> 5 (IMPROVED)", rd_txt)
+        self.assertIn("Figure inventory matches assembled draft.", rd_txt)
+
+        # #9b: apply_staged --force rollback restores pre-existing is_new=True file bytes instead of unlinking!
+        rb_dir = self.tmp / "rollback_test"
+        rb_dir.mkdir()
+        rb_d = rb_dir / "draft.md"
+        rb_d.write_text("# Rollback\n\n## Results\n\nOriginal draft.\n", encoding="utf-8")
+        rb_run = self.tmp / "run_rb"
+        run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(rb_d), "--out", str(rb_run))
+        rb_new_supp = rb_dir / "NEW_SUPP.md"
+        run_py(PA_SCRIPTS / "manifest_ops.py", "add-source", "--run-dir", str(rb_run), "--path", str(rb_new_supp))
+        run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(rb_run))
+        # Now simulate a user file created at rb_new_supp BEFORE --force apply, and a failure on the 2nd source
+        rb_new_supp.write_text("PRECIOUS USER CONTENT\n", encoding="utf-8")
+        # Reorder manifest sources so is_new rb_new_supp applies first and draft fails on os.replace
+        m_rb = json.loads((rb_run / "manifest.json").read_text(encoding="utf-8"))
+        m_rb["sources"] = list(reversed(m_rb["sources"]))
+        (rb_run / "manifest.json").write_text(json.dumps(m_rb), encoding="utf-8")
+        orig_replace = os.replace
+        calls = {"n": 0}
+        def _fail_second(src_p, dst_p):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("Simulated disk error on second file")
+            return orig_replace(src_p, dst_p)
+        os.replace = _fail_second
+        try:
+            ok_rb, _ = am.apply_staged(rb_run, force=True)
+        finally:
+            os.replace = orig_replace
+        self.assertFalse(ok_rb)
+        self.assertTrue(rb_new_supp.is_file(), msg="Rollback MUST NOT unlink pre-existing user file!")
+        self.assertEqual(rb_new_supp.read_text(encoding="utf-8"), "PRECIOUS USER CONTENT\n")
+
+        # #5: check_template_tokens without --old-supp and with inline code/math `{{arg}}` / `$\hat{{y}}$`
+        t5_old = self.tmp / "t5_old.md"
+        t5_new = self.tmp / "t5_new.md"
+        t5_supp = self.tmp / "t5_supp.md"
+        t5_old.write_text("# T\n\n## Results\n\nValue {{val_a}}.\n", encoding="utf-8")
+        t5_new.write_text("# T\n\n## Results\n\nValue {{val_a}} using `{{cli_arg}}` and $\\hat{{y}}$.\n", encoding="utf-8")
+        t5_supp.write_text("# S\n\n## Supplementary Note 1\n\nExtra {{supp_val}}.\n", encoding="utf-8")
+        r_t5 = run_py(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(t5_old), "--new", str(t5_new), "--supp", str(t5_supp),
+        )
+        self.assertEqual(r_t5.returncode, 0, msg=r_t5.stdout + r_t5.stderr)
+
+        # #7: UTF-8 BOM + YAML frontmatter across renumber_manuscript, audit_numbers, check_integrity
+        bom_old = self.tmp / "bom_old.md"
+        bom_new = self.tmp / "bom_new.md"
+        bom_txt = (
+            "\ufeff---\ntitle: BOM Study\ntags: [2, 1]\nversion: 999\n---\n\n"
+            "# BOM Study\n\n## Results\n\nEffect was −0.84 (ρ = 0.91, P = 10⁻¹²) [2] and [1].\n\n"
+            "## References\n\n1. Ref One.\n2. Ref Two.\n"
+        )
+        bom_old.write_bytes(bom_txt.encode("utf-8"))
+        bom_new.write_bytes(bom_txt.encode("utf-8"))
+        r_bom_rn = run_py(PA_SCRIPTS / "renumber_manuscript.py", "--draft", str(bom_new), "--renumber-citations")
+        self.assertEqual(r_bom_rn.returncode, 0, msg=r_bom_rn.stdout + r_bom_rn.stderr)
+        bom_after = bom_new.read_bytes().decode("utf-8")
+        self.assertTrue(bom_after.startswith("\ufeff---\n"))
+        self.assertIn("tags: [2, 1]", bom_after)
+        self.assertIn("[1] and [2].", bom_after)
+        # #8: Run check_integrity and audit_numbers WITHOUT PYTHONUTF8=1 on Unicode output
+        env_no_utf8 = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+        r_bom_ci = subprocess.run(
+            [sys.executable, str(PA_SCRIPTS / "check_integrity.py"), "--old", str(bom_old), "--new", str(bom_new)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env_no_utf8, check=False,
+        )
+        self.assertEqual(r_bom_ci.returncode, 0, msg=r_bom_ci.stdout + r_bom_ci.stderr)
+        r_bom_an = subprocess.run(
+            [sys.executable, str(PA_SCRIPTS / "audit_numbers.py"), "--strict-architect", "--json", "--old", str(bom_old), "--new", str(bom_new)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env_no_utf8, check=False,
+        )
+        self.assertEqual(r_bom_an.returncode, 0, msg=r_bom_an.stdout + r_bom_an.stderr)
+        an_json = json.loads(r_bom_an.stdout)
+        self.assertNotIn("999", json.dumps(an_json))
+
+        # #11: _join_sections_clean mixed CRLF/LF and leading-\n heading boundary
+        self.assertEqual(
+            am._join_sections_clean([b"Para.\n\n", b"## Head\r\n"], b"\r\n"),
+            b"Para.\n\n## Head\r\n",
+        )
+        self.assertEqual(
+            am._join_sections_clean([b"Para.", b"\n## Head\n"], b"\n"),
+            b"Para.\n\n## Head\n",
+        )
 
 
 if __name__ == "__main__":

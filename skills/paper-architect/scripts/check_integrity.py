@@ -47,7 +47,7 @@ MD_REF_DEF_RE = re.compile(
     r"(?m)^[ \t]*\[(\d+)\]:[ \t]*(?:<[^>\n]+>|(?:https?://|mailto:|/|#|\./|\.\./)\S+|\S+\.[A-Za-z]{2,}\S*)(?:[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*\r?$"
 )
 BARE_URL_RE = re.compile(r"https?://[^\s<>)\]]+")
-YAML_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+YAML_FRONTMATTER_RE = re.compile(r"\A\ufeff?---[ \t]*\r?\n.*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _HR_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
 TEMPLATE_TOKEN_RE = re.compile(r"\{\{[^{}\n]+\}\}")
@@ -346,17 +346,32 @@ def load_text(spec: str) -> str:
         if not rev or rev.startswith("-"):
             raise ValueError(f"Invalid git revision {rev!r} in {spec!r}")
         try:
-            return subprocess.check_output(["git", "show", f"{rev}:{path}"], text=True, stderr=subprocess.DEVNULL)
+            txt = subprocess.check_output(
+                ["git", "show", f"{rev}:{path}"],
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                stderr=subprocess.DEVNULL,
+            )
         except subprocess.CalledProcessError:
             if not path.startswith("./") and not path.startswith("/"):
-                return subprocess.check_output(["git", "show", f"{rev}:./{path}"], text=True)
-            raise
-    return Path(spec).read_text(encoding="utf-8")
+                txt = subprocess.check_output(
+                    ["git", "show", f"{rev}:./{path}"],
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+            else:
+                raise
+    else:
+        txt = Path(spec).read_text(encoding="utf-8")
+    return txt[1:] if txt.startswith("\ufeff") else txt
 
 
 def strip_yaml_frontmatter(text: str) -> str:
     """Replace leading YAML frontmatter and HTML comments with matching newlines so 1-based line numbers stay exact."""
-    t = YAML_FRONTMATTER_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text, count=1)
+    t = text[1:] if text.startswith("\ufeff") else text
+    t = YAML_FRONTMATTER_RE.sub(lambda m: "\n" * m.group(0).count("\n"), t, count=1)
     return HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), t)
 
 
@@ -416,6 +431,33 @@ def strip_references_section(text: str) -> str:
         else:
             out.append(ln)
     return "".join(out)
+
+
+def _extract_embedded_refs_text(text: str) -> str | None:
+    """Extract an embedded `#/##/### References` / `Bibliography` section if present, else None."""
+    clean = strip_yaml_frontmatter(text)
+    captured: list[str] = []
+    cap_level: int | None = None
+    fence_char: str | None = None
+    for ln in clean.splitlines(keepends=True):
+        s = ln.strip()
+        is_fence, fence_char = _fence_toggle(s, fence_char)
+        if is_fence:
+            if cap_level is not None:
+                captured.append(ln)
+            continue
+        if fence_char is None:
+            m = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
+            if m:
+                lvl = len(m.group(1))
+                sec = _clean_heading_text(m.group(2))
+                if cap_level is not None and lvl <= cap_level:
+                    break
+                if cap_level is None and REFERENCES_HEADING_RE.match(sec):
+                    cap_level = lvl
+        if cap_level is not None:
+            captured.append(ln)
+    return "".join(captured) if captured else None
 
 
 LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
@@ -964,8 +1006,10 @@ def check_citations(
     added = sorted(new_seen - old_seen)
     renumbered_bijection_ok: bool | None = None
 
-    old_ref_map = _extract_ref_entry_map(old_refs_text) if old_refs_text else {}
-    new_ref_map = _extract_ref_entry_map(refs_text) if refs_text else {}
+    eff_old_refs = old_refs_text if old_refs_text is not None else _extract_embedded_refs_text(old_text)
+    eff_new_refs = refs_text if refs_text is not None else _extract_embedded_refs_text(new_text)
+    old_ref_map = _extract_ref_entry_map(eff_old_refs) if eff_old_refs else {}
+    new_ref_map = _extract_ref_entry_map(eff_new_refs) if eff_new_refs else {}
     if old_ref_map and new_ref_map:
         new_cited_bodies = {new_ref_map[n] for n in new_seen if n in new_ref_map}
         dropped_by_body = sorted(
@@ -976,13 +1020,14 @@ def check_citations(
             dropped = dropped_by_body
             renumbered_bijection_ok = len(dropped_by_body) == 0
 
-    ref_ids = set(new_ref_map.keys())
+    ext_ref_map = _extract_ref_entry_map(refs_text) if refs_text else {}
+    ref_ids = set(ext_ref_map.keys())
     uncited_refs = []
     old_unresolved = []
     new_unresolved = []
     if refs_text and ref_ids:
         uncited_refs = sorted(ref_ids - new_seen)
-        old_check_ids = set(old_ref_map.keys()) if old_ref_map else ref_ids
+        old_check_ids = set(old_ref_map.keys()) if old_refs_text and old_ref_map else ref_ids
         old_unresolved = sorted(old_seen - old_check_ids)
         new_unresolved = sorted(new_seen - ref_ids)
 
@@ -1241,6 +1286,16 @@ def _extract_leading_xrefs(lead: str, require_delim: bool = False) -> set[str]:
     return out if terminated else set()
 
 
+def _normalize_supp_def_lead(lead: str) -> str:
+    """Normalize uppercase or Supporting-prefix Supplement definition lead-ins for heading/caption lookup."""
+    return re.sub(
+        r"^(?:Supplementary|Supporting|Supp\.?)\s+(Notes?|Tables?|Figs?\.?|Figures?)\b",
+        lambda m: f"Supplementary {m.group(1).capitalize()}",
+        lead,
+        flags=re.IGNORECASE,
+    )
+
+
 def _extract_defined_supp_targets(supp_text: str) -> set[str]:
     """
     Extract Supplement targets actually defined by section headings (`#`–`######`) or
@@ -1268,7 +1323,7 @@ def _extract_defined_supp_targets(supp_text: str) -> set[str]:
             lead = re.sub(r"^[/*_\s]+", "", hdr)
             lead = re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", lead)
             lead = re.sub(r"^[*_\s]+", "", lead)
-            defined.update(_extract_leading_xrefs(lead, require_delim=False))
+            defined.update(_extract_leading_xrefs(_normalize_supp_def_lead(lead), require_delim=False))
             continue
         s_unq = re.sub(r"^(?:>\s*)+", "", s)
         if not s_unq or s_unq.startswith("|") or LIST_ITEM_RE.match(ln) or LIST_ITEM_RE.match(s_unq):
@@ -1278,10 +1333,10 @@ def _extract_defined_supp_targets(supp_text: str) -> set[str]:
         mb = re.match(r"^(?:\*{1,3}|_{1,3})(?!\s)(.+)$", s_unq)
         if mb:
             cap = MD_LINK_TEXT_RE.sub(r"\1", mb.group(1))
-            defined.update(_extract_leading_xrefs(cap, require_delim=True))
+            defined.update(_extract_leading_xrefs(_normalize_supp_def_lead(cap), require_delim=True))
             continue
         if not has_sub_heading:
-            plain_defined.update(_extract_leading_xrefs(s_unq, require_delim=True))
+            plain_defined.update(_extract_leading_xrefs(_normalize_supp_def_lead(s_unq), require_delim=True))
     return defined if (defined or has_sub_heading) else plain_defined
 
 
@@ -1315,6 +1370,109 @@ def find_missing_supp_targets(
     return missing
 
 
+_SUPP_NOTE_DEF_HEADING_RE = re.compile(
+    r"^(#{2,3})\s+(?:\*{1,2}|_{1,2})?(?i:(?:Supplementary|Supporting|Supp\.?)\s+Note\s+)(S?)(\d+)\b(.*)$"
+)
+_SUPP_NOTE_INLINE_NORM_RE = re.compile(
+    r"\b(?:Supplementary|Supporting|Supp\.?)\s+Notes?\s+S?\d+\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_supp_note_body_map(supp: list[tuple[str, str]] | str) -> dict[str, tuple[str, str]]:
+    """Map canonical `Supplementary Note S?N` -> `(norm_title, norm_body)` across Supplement text(s)."""
+    texts = [supp] if isinstance(supp, str) else [txt for _, txt in supp]
+    out: dict[str, tuple[str, str]] = {}
+    for txt in texts:
+        clean = strip_yaml_frontmatter(txt)
+        lines = clean.splitlines(keepends=True)
+        fence_char: str | None = None
+        all_headings: list[tuple[int, int]] = []
+        note_blocks: list[tuple[int, int, str, str]] = []
+        for idx, raw in enumerate(lines):
+            s = raw.rstrip("\r\n")
+            toggled, fence_char = _fence_toggle(s.strip(), fence_char)
+            if toggled or fence_char is not None:
+                continue
+            mh = re.match(r"^(#{1,6})\s+", s)
+            if mh:
+                all_headings.append((idx, len(mh.group(1))))
+            mn = _SUPP_NOTE_DEF_HEADING_RE.match(s)
+            if mn:
+                lvl = len(mn.group(1))
+                label = f"Supplementary Note {mn.group(2)}{mn.group(3)}"
+                rest = mn.group(4).strip()
+                note_blocks.append((idx, lvl, label, rest))
+        for st, lvl, label, rest in note_blocks:
+            en = len(lines)
+            for h_idx, h_lvl in all_headings:
+                if h_idx > st and h_lvl <= lvl:
+                    en = h_idx
+                    break
+            title_clean = _clean_heading_text(re.sub(r"\s+#+\s*$", "", rest))
+            norm_title = re.sub(r"\s+", " ", re.sub(r"^[\s:.\-—–]+", "", title_clean)).strip().lower()
+            raw_body = "".join(lines[st + 1 : en])
+            norm_body = re.sub(r"\s+", " ", _SUPP_NOTE_INLINE_NORM_RE.sub("SUPP_NOTE_REF", raw_body)).strip().lower()
+            out[label] = (norm_title, norm_body)
+    return out
+
+
+def _supp_note_fp_matches(old_fp: tuple[str, str], new_fp: tuple[str, str], level: int) -> bool:
+    ot, ob = old_fp
+    nt, nb = new_fp
+    if level == 0:
+        return bool(ob) and ob == nb
+    if level == 1:
+        return len(ot) >= 4 and ot == nt
+    o_toks = set(re.findall(r"[a-z0-9]{3,}", f"{ot} {ob}"))
+    n_toks = set(re.findall(r"[a-z0-9]{3,}", f"{nt} {nb}"))
+    return len(o_toks) >= 5 and (len(o_toks & n_toks) / len(o_toks)) >= 0.60
+
+
+def _dropped_xref_set_with_note_bijection(
+    old_set: set[str],
+    new_set: set[str],
+    old_note_map: dict[str, tuple[str, str]],
+    new_note_map: dict[str, tuple[str, str]],
+) -> set[str]:
+    old_notes = {x for x in old_set if x.startswith("Supplementary Note ")}
+    new_notes = {x for x in new_set if x.startswith("Supplementary Note ")}
+    dropped = (old_set - old_notes) - new_set
+    if not old_notes:
+        return dropped
+    if not old_note_map or not new_note_map:
+        return dropped | (old_notes - new_notes)
+
+    same_unchanged: set[str] = set()
+    for lbl in sorted(old_notes & new_notes):
+        if lbl not in old_note_map or lbl not in new_note_map:
+            same_unchanged.add(lbl)
+        elif any(_supp_note_fp_matches(old_note_map[lbl], new_note_map[lbl], lvl) for lvl in (0, 1, 2)):
+            same_unchanged.add(lbl)
+
+    unmatched_old = [x for x in sorted(old_notes - same_unchanged) if x in old_note_map]
+    avail_new = [x for x in sorted(new_notes - same_unchanged) if x in new_note_map]
+    still_missing_from_map = [x for x in sorted(old_notes - same_unchanged) if x not in old_note_map and x not in new_notes]
+    dropped.update(still_missing_from_map)
+
+    consumed_new: set[str] = set()
+    for lvl in (0, 1, 2):
+        next_old: list[str] = []
+        for o_lbl in unmatched_old:
+            hit = next((n_lbl for n_lbl in avail_new if _supp_note_fp_matches(old_note_map[o_lbl], new_note_map[n_lbl], lvl)), None)
+            if hit is not None:
+                avail_new.remove(hit)
+                consumed_new.add(hit)
+            else:
+                next_old.append(o_lbl)
+        unmatched_old = next_old
+
+    for o_lbl in unmatched_old:
+        if o_lbl not in new_notes or o_lbl in consumed_new:
+            dropped.add(o_lbl)
+    return dropped
+
+
 def check_xrefs(
     old_text: str,
     new_text: str,
@@ -1329,11 +1487,23 @@ def check_xrefs(
     old_narr_bases = extract_xref_bases(_narrative_paragraphs_text(old_text))
     new_narr_bases = extract_xref_bases(_narrative_paragraphs_text(new_text))
 
-    # Catch body-only drops masked by Methods/Legends, narrative+Methods drops masked by Legends, and full-file drops
+    old_note_map = (
+        _extract_supp_note_body_map(old_supp_text)
+        if (old_supp_text is not None and supp_text is not None and not old_supp_is_new)
+        else {}
+    )
+    new_note_map = (
+        _extract_supp_note_body_map(supp_text)
+        if (old_note_map and supp_text is not None)
+        else {}
+    )
+
+    # Catch body-only drops masked by Methods/Legends, narrative+Methods drops masked by Legends, and full-file drops,
+    # reconciling valid --renumber-supp-notes swaps/compactions via Note heading/body bijection when --old-supp + --supp are provided.
     dropped_bases = sorted(
-        (old_body_bases - new_body_bases)
-        | (old_narr_bases - new_narr_bases)
-        | (old_bases - new_bases)
+        _dropped_xref_set_with_note_bijection(old_body_bases, new_body_bases, old_note_map, new_note_map)
+        | _dropped_xref_set_with_note_bijection(old_narr_bases, new_narr_bases, old_note_map, new_note_map)
+        | _dropped_xref_set_with_note_bijection(old_bases, new_bases, old_note_map, new_note_map)
     )
     if old_supp_is_new:
         old_missing = find_missing_supp_targets(old_bases, supp_text)
@@ -1580,8 +1750,16 @@ def extract_one_off_acronyms(text: str, defs: dict[str, int] | None = None) -> l
 
 
 def extract_template_tokens(text: str) -> Counter[str]:
-    """Extract all `{{placeholder}}` template tokens outside fenced code blocks and HTML comments."""
+    """Extract all `{{placeholder}}` template tokens outside YAML, HTML comments, fenced/inline code, and math."""
     cleaned = CODE_FENCE_RE.sub(" ", strip_yaml_frontmatter(text))
+    cm_spans = _code_and_math_spans(cleaned)
+    if cm_spans:
+        buf = list(cleaned)
+        for cs, ce in cm_spans:
+            for k in range(cs, ce):
+                if buf[k] in "{}":
+                    buf[k] = " "
+        cleaned = "".join(buf)
     return Counter(m.group(0) for m in TEMPLATE_TOKEN_RE.finditer(cleaned))
 
 
@@ -2528,6 +2706,12 @@ def preflight_recommendations(hyg: dict, has_supp: bool) -> dict:
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Pre-flight readiness & Layer-A integrity checker for paper-polish and paper-architect.")
     ap.add_argument("--preflight", action="store_true", help="Pre-flight readiness mode (no --old required)")
     ap.add_argument("--section-check", action="store_true", help="Single-section local check mode (fails on unbalanced markup/tables; suppresses global citation-order noise)")
@@ -2567,7 +2751,8 @@ def main() -> int:
     cites = check_citations(old_text, new_text, refs_text, old_refs_text=old_refs_text)
     xrefs = check_xrefs(old_text, new_text, supp_source, old_supp_text=old_supp_source, old_supp_is_new=is_brand_new_supp)
     acros = check_acronyms(old_text, new_text)
-    tpl_chk = check_template_tokens(old_text, new_text, old_supp_files=old_supp_source, supp_files=supp_files)
+    old_supp_for_tpl = old_supp_source if (old_supp_source is not None or is_brand_new_supp) else supp_files
+    tpl_chk = check_template_tokens(old_text, new_text, old_supp_files=old_supp_for_tpl, supp_files=supp_files)
     hyg = check_hygiene(old_text, new_text, is_preflight=is_single_file_mode)
     _hmap = _heading_map(new_text)
     hyg["_first_heading"] = _hmap[0][1] if (len(_hmap) == 1) else ""

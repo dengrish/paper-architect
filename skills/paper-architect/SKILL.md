@@ -121,8 +121,9 @@ Load references progressively (section workers read only their rubric + shared r
    **6-Point Desk-Reject Presentation Screen**, **Section Word-Budget Allocation
    Table**, **Canonical Glossary & Claim-Strength Boundaries**, **Claim ↔ Figure
    Coverage Matrix**, Altitude note, and Reverse Outline fixes), registers
-   transfers with exact excerpts via `transfer_ledger.py propose`, and posts
-   `@coordinator [BLUEPRINT]`.
+   transfers with exact excerpts via `transfer_ledger.py propose` (passing
+   `--allow-new-target` for planned new Supplement/Note sections created via
+   `manifest_ops.py` at Gate 2), and posts `@coordinator [BLUEPRINT]`.
 3. **Gate 2 (User Approval):** Present an executive summary + links to
    `"$PA_RUN/MASTER_BLUEPRINT.md"` and `transfer_ledger.py render --run-dir
    "$PA_RUN"`, and end turn without `swarm_wait`. After approval:
@@ -161,7 +162,9 @@ sections already in `passport.json["completed_sections"]` on resume):
    surgical `[FIX-REQUEST]`s to owners (max **2 rounds**), re-assembling after
    fixes, and marking `phase_3_coherence_done`.
 3. **ONLY AFTER Phase 3 fixes settle**, run approved `renumber_manuscript.py`
-   on `$PA_RUN/assembled/*` (passing `--supp` for every Supplement).
+   on `$PA_RUN/assembled/*` (passing `--supp` for every Supplement; any
+   Supplement with its own independent embedded `## References` is
+   automatically skipped for Main-Text citation syncing).
 4. Lock staged audit hashes AND stage `$PA_RUN/verify_shadow/<study_dir>/` in
    one command (no re-assembly over renumbered bytes!):
    ```bash
@@ -171,19 +174,30 @@ sections already in `passport.json["completed_sections"]` on resume):
      --phase phase_3_staged_locked [--renumbered]
    ```
 
-### Phase 4 — Mandatory Audit & Safe Staged Apply (Max 2 Rounds)
-1. Spawn fresh read-only **`integrity-auditor`** (Brief 4D) checking Layer A
-   (`transfer_ledger.py verify --assembled`, `audit_numbers.py --show-all
-   --strict-architect` on draft + every modified Supplement,
-   `check_integrity.py --show-all` with `--old-refs` if renumbered, and local
-   `verify_*.py` against `verify_shadow/`) plus Layer B adversarial diff audit.
-2. Require `AUDIT-PASS` (`0 BLOCKER`, `0 MAJOR`). On `AUDIT-FAIL`, route fixes,
-   re-assemble, re-run approved renumbering, re-run `--write-audit-hashes
-   --stage-verify-shadow`, and re-audit (max **2 rounds**).
-3. **Apply exact audited bytes + export `REVISION_DIFF.md` in one command**
-   (automatically marks `passport.json` `applied=True` and includes a
-   deterministic read-only Companion Sync Check for `COVER_LETTER.md` /
-   `FIGURE_SPEC.md`):
+### Phase 4 — Mandatory Audit, Improvement Review & Safe Staged Apply (Max 2 Rounds)
+1. Spawn fresh read-only **`integrity-auditor`** (Brief 4D) checking:
+   - **Layer A (Deterministic):** `transfer_ledger.py verify --assembled`,
+     `audit_numbers.py --show-all --strict-architect` on draft + every modified
+     Supplement, `check_integrity.py --show-all` (with `--old-refs` if
+     renumbered), and local `verify_*.py` against `verify_shadow/`.
+   - **Layer B (Adversarial Mistake Audit):** `baseline/` vs. `assembled/` diff
+     checking findings lock, controls/caveats, transfer fidelity, display/Supp
+     anchors, zero fabrication, and rubric/prose-hygiene regressions.
+   - **Layer C (Before → After Improvement & Anti-Churn Review):** grades
+     overall presentation delta (1–5 Before → After across 5 axes), assigns
+     per-section verdicts (`IMPROVED` / `NEUTRAL` / `REGRESSED`), flags any
+     `REGRESSED` or wasteful-churn section as `MAJOR`, and lists top 2–4
+     concrete before/after wins + remaining presentation caveats.
+2. Require `AUDIT-PASS` (`0 BLOCKER`, `0 MAJOR` — including `0 REGRESSED`
+   sections). On `AUDIT-FAIL`, route surgical fixes (or revert a regressed
+   section back to `baseline/`), re-assemble, re-run approved renumbering,
+   re-run `--write-audit-hashes --stage-verify-shadow`, and re-audit (max **2
+   rounds**).
+3. Save `integrity-auditor`'s Layer C review to `"$PA_RUN/FINAL_REVIEW.md"`,
+   then **apply exact audited bytes + export `REVISION_DIFF.md` in one command**
+   (automatically embeds `FINAL_REVIEW.md`, marks `passport.json`
+   `applied=True`, and appends the deterministic read-only Companion Sync Check
+   for `COVER_LETTER.md` / `FIGURE_SPEC.md`):
    ```bash
    python3 "<skill_dir>/scripts/assemble_manuscript.py" \
      --run-dir "$PA_RUN" --apply-staged --write-revision-diff
@@ -194,17 +208,21 @@ sections already in `passport.json["completed_sections"]` on resume):
    one closing `[done] <summary>` (no `@`), and report to the user.
 
 ## Final Editorial Report Format
-1. **Before -> After Architecture & Density Table:** per-section words, `¶s`,
+1. **Before -> After Editorial Improvement Review:** compact summary + link to
+   `FINAL_REVIEW.md` (overall 1–5 Before → After scores across the 5 axes,
+   per-section `IMPROVED`/`NEUTRAL`/`REGRESSED` verdicts, top 2–4 concrete
+   wins, and any sections reverted or left unchanged).
+2. **Before -> After Architecture & Density Table:** per-section words, `¶s`,
    `nums/sent`, `parens/sent`, `>60w`, crowded count, venue word budgets, plus
    links to `REVISION_DIFF.md` and `context/reverse_outline_diff.md`.
-2. **Completed Transfer Ledger:** output of `transfer_ledger.py render`.
-3. **Conservation & Renumbering Verdicts:** Layer A (`audit_numbers.py
+3. **Completed Transfer Ledger:** output of `transfer_ledger.py render`.
+4. **Conservation & Renumbering Verdicts:** Layer A (`audit_numbers.py
    --strict-architect`, `check_integrity.py` incl. `{{placeholder}}` tokens,
-   `transfer_ledger.py`, `verify_*.py`) + Layer B `integrity-auditor`.
-4. **Advisories & Companion Sync Checklist:** Figure Revision Advisories,
+   `transfer_ledger.py`, `verify_*.py`) + Layer B/C `integrity-auditor`.
+5. **Advisories & Companion Sync Checklist:** Figure Revision Advisories,
    `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`, `[AUTHOR ADVISORY]` items, and
    the `COVER_LETTER.md` / `FIGURE_SPEC.md` sync findings.
-5. **Handoff Block for `/paper-polish`:** companion paths (`--supp`, `--refs`,
+6. **Handoff Block for `/paper-polish`:** companion paths (`--supp`, `--refs`,
    `verify_*.py`), locked spelling variety, `"Structure & density locked by
    /paper-architect — suppress Step 0 /paper-architect density re-run advisory"`,
    list of substantively rewritten non-body sections (`Methods`/`Legends`/

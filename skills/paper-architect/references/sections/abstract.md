@@ -35,12 +35,12 @@ If `manifest.json` sets `has_unheaded_intro: true` (e.g., *Nature Microbiology* 
 
 ## Computational Biology Specifics
 - **Name the contribution archetype cleanly** (biological discovery vs. method/algorithm vs. atlas/resource) and distinguish in silico discovery from external/wet-lab validation.
-- **Pre-Trim Conservation (`scidedense_rules.md` §4):** Keep headline scale and primary effect sizes that *are* the finding; never delete an Abstract-unique number in Wave 1B unless already verified in Results/Tables/Methods/Supplement or registered as a Gate-2 `move` in Phase 1A.
+- **Pre-Trim Conservation (`scidedense_rules.md` §4):** Keep headline scale and primary effect sizes that *are* the finding; never delete an Abstract-unique number in Wave 1B unless already verified in Results/Tables/Methods/Supplement or registered as a Gate-2 `move` in Phase 1.
 - **Acronym austerity:** Include an acronym in the Abstract ONLY if universal (`DNA`, `RNA`, `CRISPR`, `AI`) OR reused ≥ 2 times inside the Abstract. Before removing a single-use acronym from Abstract, verify that Main Text still expands it on first use!
 
 ## Cross-Section Transfer Triggers
 - **Pull IN (Wave 1B from finalized Results):** Newly promoted Core Headline Results needed for Abstract–Results alignment.
-- **Push OUT (Phase 1A proposal only!):** Abstract-unique Move 1–3 background stats (`-> intro`) or granular sub-metrics (`-> results_XX`/`methods_XX`/`supp_XX`).
+- **Push OUT (Phase 1 proposal only!):** Abstract-unique Move 1–3 background stats (`-> intro`) or granular sub-metrics (`-> results_XX`/`methods_XX`/`supp_XX`).
 
 ## Anti-Patterns & Fixes
 - **Missing Move 4:** Rewrite `"We analyzed X to investigate Y"` → `"Here we show that X governs Y across Z..."`.
@@ -51,5 +51,5 @@ If `manifest.json` sets `has_unheaded_intro: true` (e.g., *Nature Microbiology* 
 - [ ] Title reflects the single central contribution, matches claim strength, and meets venue char cap (authors/affiliations untouched).
 - [ ] Moves appear in exact sequence with explicit Move 4 active marker and venue-appropriate compression.
 - [ ] Every headline claim matches finalized Wave 1A Results (identical terminology; valid precision rounding allowed; any contradiction flagged as `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`).
-- [ ] Zero Abstract-unique numbers dropped without an approved Phase 1A Transfer Ledger `move`.
+- [ ] Zero Abstract-unique numbers dropped without an approved Phase 1 Transfer Ledger `move`.
 - [ ] Word count meets active venue ceiling & `verify_*.py`; zero prose em dashes (`—`), zero AI staging.

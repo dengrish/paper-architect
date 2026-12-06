@@ -46,7 +46,7 @@ conservation and zero loss of scientific claims, controls, or caveats**.
      `Tables`, `Methods`, or `Supplement`.
    - Any Abstract-unique or Discussion-unique number slated for trimming (e.g.,
      a Move 1–3 background figure or literature stat) MUST be flagged in **Phase
-     1A Diagnosis** and registered as an approved `move` in
+     1 Diagnosis** and registered as an approved `move` in
      `transfer_ledger.json` (`abstract -> intro`, `abstract -> results_XX`,
      etc.) *before* Gate 2; otherwise keep it in place.
 5. **Voice, Punctuation, Acronyms, Spelling & Citations Lock.**

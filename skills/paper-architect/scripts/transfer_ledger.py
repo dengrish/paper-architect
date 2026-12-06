@@ -309,6 +309,12 @@ def render_markdown(run_dir: Path) -> str:
 
 
 def main() -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(description="Concurrency-safe Transfer Ledger CLI for paper-architect.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -325,6 +331,11 @@ def main() -> int:
     p_prop.add_argument("--excerpt", default=None, help="Verbatim source text being transferred")
     p_prop.add_argument("--excerpt-file", default=None, help="Path to file containing verbatim excerpt")
     p_prop.add_argument("--allow-empty-numbers", action="store_true", help="Explicitly allow empty/0-number conceptual transfers")
+    p_prop.add_argument(
+        "--allow-new-target",
+        action="store_true",
+        help="Allow --to to reference a planned new section ID not yet in manifest.json (must be created via manifest_ops.py before approval)",
+    )
     p_prop.add_argument("--display-items", default="", help="Comma-separated affected display items (optional)")
     p_prop.add_argument("--proposer", default="chief-editor")
 
@@ -378,8 +389,12 @@ def main() -> int:
                 if args.source_section not in valid_ids:
                     print(f"ERROR: unknown --from section ID '{args.source_section}' (not in manifest.json).", file=sys.stderr)
                     return 1
-                if args.target_section not in valid_ids:
-                    print(f"ERROR: unknown --to section ID '{args.target_section}' (not in manifest.json).", file=sys.stderr)
+                if args.target_section not in valid_ids and not args.allow_new_target:
+                    print(
+                        f"ERROR: unknown --to section ID '{args.target_section}' (not in manifest.json; "
+                        f"pass --allow-new-target if this section will be created via manifest_ops.py at Gate 2).",
+                        file=sys.stderr,
+                    )
                     return 1
 
             ledger = load_ledger(run_dir)
@@ -421,6 +436,25 @@ def main() -> int:
             ledger = load_ledger(run_dir)
             for t in ledger["transfers"]:
                 if t["id"] == args.id:
+                    if args.status == "approved":
+                        manifest_p = run_dir / "manifest.json"
+                        if manifest_p.is_file():
+                            manifest = json.loads(manifest_p.read_bytes().decode("utf-8"))
+                            valid_ids = {s["id"] for s in manifest["sections"]}
+                            if t["source_section"] not in valid_ids:
+                                print(
+                                    f"ERROR: cannot approve transfer '{args.id}': source section '{t['source_section']}' "
+                                    f"is not in manifest.json.",
+                                    file=sys.stderr,
+                                )
+                                return 1
+                            if t["target_section"] not in valid_ids:
+                                print(
+                                    f"ERROR: cannot approve transfer '{args.id}': target section '{t['target_section']}' "
+                                    f"is not in manifest.json yet. Run manifest_ops.py add-source / add-section first.",
+                                    file=sys.stderr,
+                                )
+                                return 1
                     t["status"] = args.status
                     t["decision_note"] = args.note
                     save_ledger(run_dir, ledger)
