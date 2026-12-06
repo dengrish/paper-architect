@@ -33,15 +33,14 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import _pa_shared as ps
 import check_integrity as ci
 
 # Matches numbered reference entries at line start: `1. `, `1\. `, `1) `, `[1] `, `[1]. `, `**1.** `, `- 1. `, etc.
@@ -58,8 +57,7 @@ SUPP_NOTE_HEADING_RE = re.compile(
 )
 
 
-def read_utf8_exact(path: Path) -> str:
-    return path.read_bytes().decode("utf-8")
+read_utf8_exact = ps.read_utf8_exact
 
 
 def _detect_eol(text: str) -> str:
@@ -67,22 +65,13 @@ def _detect_eol(text: str) -> str:
 
 
 def _atomic_write_batch(updates: list[tuple[Path, str]]) -> None:
-    """Write multiple files atomically via temp files in target dirs with rollback on failure."""
+    """Write multiple files atomically via _pa_shared.atomic_write_bytes with full rollback on failure."""
     backups: list[tuple[Path, bytes, int]] = []
     try:
         for path, new_text in updates:
             old_bytes = path.read_bytes()
             old_mode = path.stat().st_mode
-            fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.rn_", suffix=".tmp")
-            os.close(fd)
-            tmp_p = Path(tmp_name)
-            try:
-                tmp_p.write_bytes(new_text.encode("utf-8"))
-                os.chmod(tmp_p, old_mode)
-                os.replace(tmp_p, path)
-            except Exception:
-                tmp_p.unlink(missing_ok=True)
-                raise
+            ps.atomic_write_bytes(path, new_text.encode("utf-8"), preserve_mode=True)
             backups.append((path, old_bytes, old_mode))
     except Exception:
         for path, old_bytes, old_mode in reversed(backups):
@@ -108,7 +97,7 @@ def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 def _protected_spans(text: str) -> list[tuple[int, int]]:
-    """Return sorted merged char spans matching check_integrity.py guards (YAML, fences, code, math, HTML comments, links, URLs, ref-style links)."""
+    """Return sorted merged char spans matching check_integrity.py guards (masking fences/comments BEFORE scanning math/ref-defs)."""
     spans: list[tuple[int, int]] = []
     m_yaml = ci.YAML_FRONTMATTER_RE.match(text)
     if m_yaml:
@@ -118,18 +107,27 @@ def _protected_spans(text: str) -> list[tuple[int, int]]:
         ci.HTML_COMMENT_RE,
         ci.MD_IMAGE_RE,
         ci.MD_LINK_RE,
-        ci.MD_REF_DEF_RE,
         ci.BARE_URL_RE,
     ):
         for m in pat.finditer(text):
             spans.append((m.start(), m.end()))
-    # Multi-backtick inline code AND `$...$` / `$$...$$` math spans
-    for st, en in ci._code_and_math_spans(text):
+
+    # Mask YAML/fences/HTML comments/links/URLs with same-length spaces (preserving `\n` and char offsets)
+    # BEFORE running _code_and_math_spans and MD_REF_DEF_RE so e.g. bash `$$` inside code fences never swallows prose!
+    buf = list(text)
+    for st, en in spans:
+        for k in range(st, en):
+            if buf[k] != "\n":
+                buf[k] = " "
+    masked = "".join(buf)
+
+    for m in ci.MD_REF_DEF_RE.finditer(masked):
+        spans.append((m.start(), m.end()))
+    for st, en in ci._code_and_math_spans(masked):
         spans.append((st, en))
-    # Reference-style Markdown links `[text][N]` when `[N]: url` exists in document
-    ref_def_ids = {int(m.group(1)) for m in ci.MD_REF_DEF_RE.finditer(text)}
+    ref_def_ids = {int(m.group(1)) for m in ci.MD_REF_DEF_RE.finditer(masked)}
     if ref_def_ids:
-        for m in ci.MD_REF_LINK_RE.finditer(text):
+        for m in ci.MD_REF_LINK_RE.finditer(masked):
             if int(m.group(1)) in ref_def_ids:
                 spans.append((m.start(), m.end()))
     return _merge_spans(spans)
@@ -158,33 +156,9 @@ def _find_embedded_refs_span(text: str) -> tuple[int, int] | None:
         offsets.append(cur)
         cur += len(ln)
 
-    start_idx = 0
-    if lines and re.match(r"^---[ \t]*\r?$", lines[0].lstrip("\ufeff")):
-        for i in range(1, len(lines)):
-            if re.match(r"^(?:---|\.\.\.)[ \t]*\r?$", lines[i]):
-                start_idx = i + 1
-                break
-
-    fence_char: str | None = None
-    in_comment = False
     ref_start_line: int | None = None
     ref_level = 2
-
-    for idx in range(start_idx, len(lines)):
-        s = lines[idx].rstrip("\r\n")
-        if idx == 0:
-            s = s.lstrip("\ufeff")
-        if in_comment:
-            if "-->" in ci._mask_inline_code(s):
-                in_comment = False
-            continue
-        toggled, fence_char = ci._fence_toggle(s, fence_char)
-        if toggled or fence_char is not None:
-            continue
-        masked = ci._mask_inline_code(s)
-        if "<!--" in masked and "-->" not in masked:
-            in_comment = True
-            continue
+    for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
         m_h = re.match(r"^(#{1,6})\s+(.+?)\s*$", s)
         if m_h:
             lvl = len(m_h.group(1))
@@ -296,24 +270,8 @@ def _parse_reference_entries(
     lines = refs_text.splitlines(keepends=True)
     bom = "\ufeff" if (lines and lines[0].startswith("\ufeff")) else ""
     entry_starts: list[tuple[int, int, str, str, str]] = []  # (line_idx, num, pre_num, post_num, first_body)
-    fence_char: str | None = None
-    in_comment = False
 
-    for idx, raw in enumerate(lines):
-        s = raw.rstrip("\r\n")
-        if idx == 0 and bom:
-            s = s[1:]
-        if in_comment:
-            if "-->" in ci._mask_inline_code(s):
-                in_comment = False
-            continue
-        toggled, fence_char = ci._fence_toggle(s, fence_char)
-        if toggled or fence_char is not None:
-            continue
-        masked = ci._mask_inline_code(s)
-        if "<!--" in masked and "-->" not in masked:
-            in_comment = True
-            continue
+    for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=False):
         m = REF_ENTRY_LINE_RE.match(s)
         if m:
             num = int(m.group("num"))
@@ -350,6 +308,15 @@ def _parse_reference_entries(
             if ci._HR_RE.match(s.strip()):
                 if i + 1 == len(entry_starts):
                     footer_start = j
+                else:
+                    # Inspect remaining lines before next entry so `---` before a thematic `## Heading` never hides it!
+                    for m_idx in range(j + 1, next_st):
+                        ms = lines[m_idx].rstrip("\r\n")
+                        if re.match(r"^#{1,6}\s+", ms):
+                            internal_headings.append(ms.strip())
+                            break
+                    else:
+                        internal_headings.append(s.strip())
                 break
             if not s.strip():
                 # Look ahead past blank lines for a heading, HR, or footer note after the last entry
@@ -370,6 +337,14 @@ def _parse_reference_entries(
                 if ci._HR_RE.match(nxt_s.strip()):
                     if i + 1 == len(entry_starts):
                         footer_start = j
+                    else:
+                        for m_idx in range(k + 1, next_st):
+                            ms = lines[m_idx].rstrip("\r\n")
+                            if re.match(r"^#{1,6}\s+", ms):
+                                internal_headings.append(ms.strip())
+                                break
+                        else:
+                            internal_headings.append(nxt_s.strip())
                     break
                 if i + 1 == len(entry_starts):
                     footer_start = j
@@ -465,13 +440,20 @@ def renumber_citations(
     draft_path: Path,
     refs_path: Path | None,
     supp_paths: list[Path],
-    also_sync: list[Path],
     dry_run: bool,
     flatten_ref_headings: bool,
     allow_no_refs_file: bool,
-) -> tuple[bool, list[str]]:
+    staged_texts: dict[Path, str] | None = None,
+    commit: bool = True,
+) -> tuple[bool, list[str], dict[Path, str]]:
     msgs: list[str] = []
-    draft_text = read_utf8_exact(draft_path)
+    cache = staged_texts or {}
+
+    def _get(p: Path) -> str:
+        rp = p.resolve()
+        return cache[rp] if rp in cache else read_utf8_exact(p)
+
+    draft_text = _get(draft_path)
     emb_span = _find_embedded_refs_span(draft_text) if refs_path is None else None
 
     matches = _iter_valid_citation_matches(draft_text, exclude_span=emb_span)
@@ -484,19 +466,19 @@ def renumber_citations(
                 first_order.append(n)
 
     if not first_order:
-        return True, ["CITATIONS: no numeric citations found; nothing to renumber."]
+        return True, ["CITATIONS: no numeric citations found; nothing to renumber."], {}
 
     perm = {old_n: new_n for new_n, old_n in enumerate(first_order, start=1)}
     changed = {k: v for k, v in perm.items() if k != v}
     if not changed:
-        return True, [f"CITATIONS: all {len(perm)} unique citations already in sequential 1..{len(perm)} order."]
+        return True, [f"CITATIONS: all {len(perm)} unique citations already in sequential 1..{len(perm)} order."], {}
 
     msgs.append(f"CITATIONS: renumbering {len(changed)}/{len(perm)} citation IDs into strict 1..{len(perm)} order.")
     sample_map = ", ".join(f"{k}->{v}" for k, v in list(changed.items())[:12])
     msgs.append(f"  Permutation sample: {sample_map}" + (" ..." if len(changed) > 12 else ""))
 
     if refs_path is not None:
-        old_refs_text = read_utf8_exact(refs_path)
+        old_refs_text = _get(refs_path)
     elif emb_span is not None:
         old_refs_text = draft_text[emb_span[0] : emb_span[1]]
     else:
@@ -504,7 +486,7 @@ def renumber_citations(
             return False, msgs + [
                 "ERROR: neither --refs nor an embedded ## References section was found; refusing to renumber draft without reference list "
                 "(pass --allow-no-refs-file only if intentional)."
-            ]
+            ], {}
         old_refs_text = None
 
     old_ref_bodies: dict[int, str] = {}
@@ -521,17 +503,16 @@ def renumber_citations(
             flatten_headings=flatten_ref_headings,
         )
         if not r_ok:
-            return False, msgs + [r_err or "ERROR: reference reordering failed."]
+            return False, msgs + [r_err or "ERROR: reference reordering failed."], {}
         if uncited:
             msgs.append(f"  WARNING: {len(uncited)} uncited reference(s) preserved at end of reference list: {uncited}")
 
     # Rewrite draft text (both before AND after embedded ## References if present!)
     if refs_path is None and emb_span is not None and new_refs_text is not None:
         rewritten_full, _ = _rewrite_citations_in_text(draft_text, full_perm, exclude_span=emb_span)
-        # Re-locate embedded refs span inside rewritten_full to splice cleanly
         new_emb = _find_embedded_refs_span(rewritten_full)
         if new_emb is None:
-            return False, msgs + ["ERROR: lost embedded ## References span during rewrite."]
+            return False, msgs + ["ERROR: lost embedded ## References span during rewrite."], {}
         new_draft_text = rewritten_full[: new_emb[0]] + new_refs_text + rewritten_full[new_emb[1] :]
     else:
         new_draft_text, _ = _rewrite_citations_in_text(draft_text, full_perm)
@@ -541,30 +522,30 @@ def renumber_citations(
         new_emb = _find_embedded_refs_span(new_draft_text) if (refs_path is None and emb_span is not None) else None
         new_matches = _iter_valid_citation_matches(new_draft_text, exclude_span=new_emb)
         if len(new_matches) != len(matches):
-            return False, msgs + [f"ERROR: citation site count changed ({len(matches)} -> {len(new_matches)}); aborting."]
+            return False, msgs + [f"ERROR: citation site count changed ({len(matches)} -> {len(new_matches)}); aborting."], {}
         for (_, _, old_ns), (_, _, new_ns) in zip(matches, new_matches):
             old_set = {old_ref_bodies[n] for n in old_ns}
             new_set = {new_ref_bodies[n] for n in new_ns}
             if old_set != new_set:
-                return False, msgs + [f"ERROR: citation bijection mismatch ({old_ns} -> {new_ns}); aborting."]
+                return False, msgs + [f"ERROR: citation bijection mismatch ({old_ns} -> {new_ns}); aborting."], {}
         msgs.append(f"  BIJECTION VERIFIED: all {len(matches)} citation sites map to identical reference texts.")
 
-    # Sync --supp files AND --also-sync companions using full_perm (covers uncited-in-draft tail shifts too!)
+    # Sync --supp files using full_perm (skipping any Supplement with its own independent ## References!)
     sync_targets: list[Path] = []
     seen_sync: set[Path] = {draft_path.resolve()}
     if refs_path is not None:
         seen_sync.add(refs_path.resolve())
-    for p in list(supp_paths) + list(also_sync):
+    for p in supp_paths:
         rp = p.resolve()
         if rp not in seen_sync:
             seen_sync.add(rp)
             sync_targets.append(p)
 
-    pending_writes: list[tuple[Path, str]] = [(draft_path, new_draft_text)]
+    pending_map: dict[Path, str] = {draft_path.resolve(): new_draft_text}
     if refs_path is not None and new_refs_text is not None:
-        pending_writes.append((refs_path, new_refs_text))
+        pending_map[refs_path.resolve()] = new_refs_text
     for cp in sync_targets:
-        c_txt = read_utf8_exact(cp)
+        c_txt = _get(cp)
         c_emb = _find_embedded_refs_span(c_txt)
         if c_emb is not None:
             msgs.append(
@@ -574,15 +555,16 @@ def renumber_citations(
             continue
         c_new, _ = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=None)
         if c_new != c_txt:
-            pending_writes.append((cp, c_new))
+            pending_map[cp.resolve()] = c_new
             msgs.append(f"  Companion synced: {cp.name}")
 
-    if dry_run:
-        msgs.append("  [DRY-RUN] No files written.")
-    else:
-        _atomic_write_batch(pending_writes)
-        msgs.append(f"  APPLIED citation renumbering cleanly across {len(pending_writes)} file(s).")
-    return True, msgs
+    if commit:
+        if dry_run:
+            msgs.append("  [DRY-RUN] No files written.")
+        else:
+            _atomic_write_batch(list(pending_map.items()))
+            msgs.append(f"  APPLIED citation renumbering cleanly across {len(pending_map)} file(s).")
+    return True, msgs, pending_map
 
 
 # ---------------------------------------------------------------------------
@@ -615,9 +597,11 @@ def _iter_supp_note_xref_matches(
             # Avoid double-matching singular inside an already-matched plural span
             if any(st <= m.start() < en for st, en in occupied):
                 continue
-            # Expand `(s_flag, num)` pairs preserving optional `S` prefix (sticky across `S1, 2, and 3`)
+            # Expand `(s_flag, num)` pairs preserving optional `S` prefix (sticky across `S1, 2, and 3`).
+            # Abort match if ANY part fails to parse (e.g. lettered `1a`) so we never silently drop an item!
             pairs: list[tuple[str, int]] = []
             sticky_s = ""
+            parse_ok = True
             for part in re.split(r"(?:,\s*(?:and\s+)?|\s+and\s+)", nums_spec):
                 part = part.strip()
                 if not part:
@@ -631,13 +615,19 @@ def _iter_supp_note_xref_matches(
                         sf = sf1 or sf2 or sticky_s
                         for n in range(a, b + 1):
                             pairs.append((sf, n))
+                    else:
+                        parse_ok = False
+                        break
                 else:
                     m_one = re.match(r"^(S?)(\d+)$", part)
                     if m_one:
                         if m_one.group(1):
                             sticky_s = m_one.group(1)
                         pairs.append((m_one.group(1) or sticky_s, int(m_one.group(2))))
-            if pairs:
+                    else:
+                        parse_ok = False
+                        break
+            if parse_ok and pairs:
                 occupied.append((m.start(), m.end()))
                 raw_hits.append((m.start(), m.end(), prefix, nums_spec, pairs))
 
@@ -645,29 +635,13 @@ def _iter_supp_note_xref_matches(
     return raw_hits
 
 
-def _extract_supp_note_headings(supp_text: str) -> dict[tuple[str, int], str]:
-    """Return {(s_flag, num): normalized_heading_rest_and_body_fingerprint} for H2/H3 Supplementary Note blocks."""
+def _extract_supp_note_headings(supp_text: str) -> tuple[dict[tuple[str, int], str], list[tuple[str, int]]]:
+    """Return `({(s_flag, num): normalized_heading_rest_and_body}, duplicate_keys)` for H2/H3 Supplementary Note blocks."""
     lines = supp_text.splitlines(keepends=True)
-    fence_char: str | None = None
-    in_comment = False
     blocks: list[tuple[int, int, str, int, str]] = []  # (line_idx, level, s_flag, num, rest)
-    all_headings: list[tuple[int, int]] = []  # (line_idx, level) outside fences/HTML comments
+    all_headings: list[tuple[int, int]] = []  # (line_idx, level) outside YAML/fences/HTML comments
 
-    for idx, raw in enumerate(lines):
-        s = raw.rstrip("\r\n")
-        if idx == 0:
-            s = s.lstrip("\ufeff")
-        if in_comment:
-            if "-->" in ci._mask_inline_code(s):
-                in_comment = False
-            continue
-        toggled, fence_char = ci._fence_toggle(s, fence_char)
-        if toggled or fence_char is not None:
-            continue
-        masked = ci._mask_inline_code(s)
-        if "<!--" in masked and "-->" not in masked:
-            in_comment = True
-            continue
+    for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
         mh = re.match(r"^(#{1,6})\s+", s)
         if mh:
             all_headings.append((idx, len(mh.group(1))))
@@ -677,16 +651,20 @@ def _extract_supp_note_headings(supp_text: str) -> dict[tuple[str, int], str]:
             blocks.append((idx, lvl, m_n.group("sflag"), int(m_n.group("num")), m_n.group("rest").strip()))
 
     out: dict[tuple[str, int], str] = {}
+    dups: list[tuple[str, int]] = []
     for st, lvl, sf, num, rest in blocks:
-        # End at next real Markdown heading of level <= lvl (skipping fenced code & HTML comments)
         en = len(lines)
         for h_idx, h_lvl in all_headings:
             if h_idx > st and h_lvl <= lvl:
                 en = h_idx
                 break
         body_tail = "".join(lines[st + 1 : en]).strip()
-        out[(sf, num)] = f"{rest}\n{body_tail}".strip()
-    return out
+        key = (sf, num)
+        if key in out:
+            dups.append(key)
+        else:
+            out[key] = f"{rest}\n{body_tail}".strip()
+    return out, dups
 
 
 def _format_note_list(pairs: list[tuple[str, int]], orig_spec: str) -> str:
@@ -763,54 +741,45 @@ def _rewrite_and_reorder_supp_note_blocks(
     supp_text: str,
     perm: dict[tuple[str, int], tuple[str, int]],
 ) -> str:
-    """Rewrite Supplementary Note H2/H3 headings & inline mentions, then reorder contiguous Note blocks into ascending order."""
-    eol = _detect_eol(supp_text)
+    """Rewrite Supplementary Note H2/H3 headings & inline mentions, then reorder contiguous Note blocks (preserving leading BOM once)."""
+    has_bom = supp_text.startswith("\ufeff")
+    work_text = supp_text[1:] if has_bom else supp_text
+    eol = _detect_eol(work_text)
     double_eol = eol + eol
 
     # First rewrite Supplementary Note headings (including Supporting Note / case variants)
     # AND inline mentions in a single non-overlapping offset pass.
-    raw_lines = supp_text.splitlines(keepends=True)
+    raw_lines = work_text.splitlines(keepends=True)
+    line_offsets: list[int] = []
+    cur = 0
+    for rln in raw_lines:
+        line_offsets.append(cur)
+        cur += len(rln)
+
     heading_repls: list[tuple[int, int, str]] = []
     heading_spans: list[tuple[int, int]] = []
-    offset = 0
-    fence_char: str | None = None
-    in_comment = False
-    for idx, raw in enumerate(raw_lines):
-        line_eol = raw[len(raw.rstrip("\r\n")) :]
-        s = raw[: len(raw) - len(line_eol)]
-        bom_pfx = ""
-        if idx == 0 and s.startswith("\ufeff"):
-            bom_pfx = "\ufeff"
-            s = s[1:]
-        if in_comment:
-            if "-->" in ci._mask_inline_code(s):
-                in_comment = False
-        else:
-            toggled, fence_char = ci._fence_toggle(s, fence_char)
-            if not toggled and fence_char is None:
-                masked = ci._mask_inline_code(s)
-                if "<!--" in masked and "-->" not in masked:
-                    in_comment = True
-                else:
-                    m_n = SUPP_NOTE_HEADING_RE.match(s)
-                    if m_n:
-                        old_k = (m_n.group("sflag"), int(m_n.group("num")))
-                        new_sf, new_num = perm.get(old_k, old_k)
-                        new_rest = _rewrite_supp_notes_in_text(m_n.group("rest"), perm)
-                        new_line = (
-                            f"{bom_pfx}{m_n.group('hashes')}{m_n.group('emph')}"
-                            f"{m_n.group('prefix')}{new_sf}{new_num}{new_rest}{line_eol}"
-                        )
-                        heading_spans.append((offset, offset + len(raw)))
-                        heading_repls.append((offset, offset + len(raw), new_line))
-        offset += len(raw)
+    for idx, raw, s in ps.iter_markdown_lines(raw_lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+        m_n = SUPP_NOTE_HEADING_RE.match(s)
+        if m_n:
+            line_eol = raw[len(raw.rstrip("\r\n")) :]
+            old_k = (m_n.group("sflag"), int(m_n.group("num")))
+            new_sf, new_num = perm.get(old_k, old_k)
+            new_rest = _rewrite_supp_notes_in_text(m_n.group("rest"), perm)
+            new_line = (
+                f"{m_n.group('hashes')}{m_n.group('emph')}"
+                f"{m_n.group('prefix')}{new_sf}{new_num}{new_rest}{line_eol}"
+            )
+            st_off = line_offsets[idx]
+            en_off = st_off + len(raw)
+            heading_spans.append((st_off, en_off))
+            heading_repls.append((st_off, en_off, new_line))
 
-    body_hits = _iter_supp_note_xref_matches(supp_text)
+    body_hits = _iter_supp_note_xref_matches(work_text)
     all_repls: list[tuple[int, int, str]] = list(heading_repls)
     for st, en, _prefix, spec, pairs in body_hits:
         if any(hst <= st < hen for hst, hen in heading_spans):
             continue
-        orig_full = supp_text[st:en]
+        orig_full = work_text[st:en]
         mapped = [perm.get(p, p) for p in pairs]
         new_spec = _format_note_list(mapped, spec)
         spec_pos = orig_full.rfind(spec)
@@ -822,38 +791,20 @@ def _rewrite_and_reorder_supp_note_blocks(
         parts: list[str] = []
         last = 0
         for st, en, repl in all_repls:
-            parts.append(supp_text[last:st])
+            parts.append(work_text[last:st])
             parts.append(repl)
             last = en
-        parts.append(supp_text[last:])
+        parts.append(work_text[last:])
         rewritten = "".join(parts)
     else:
-        rewritten = supp_text
+        rewritten = work_text
 
     # Now reorder Note blocks at each heading level (H2 or H3) while preserving clean `\n\n` boundaries
     lines = rewritten.splitlines(keepends=True)
-    fence_char = None
-    in_comment = False
 
     for target_lvl in (2, 3):
         heading_starts: list[tuple[int, int, int | None]] = []  # (idx, lvl, note_num_or_None)
-        fence_char = None
-        in_comment = False
-        for idx, raw in enumerate(lines):
-            s = raw.rstrip("\r\n")
-            if idx == 0:
-                s = s.lstrip("\ufeff")
-            if in_comment:
-                if "-->" in ci._mask_inline_code(s):
-                    in_comment = False
-                continue
-            toggled, fence_char = ci._fence_toggle(s, fence_char)
-            if toggled or fence_char is not None:
-                continue
-            masked = ci._mask_inline_code(s)
-            if "<!--" in masked and "-->" not in masked:
-                in_comment = True
-                continue
+        for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
             mh = re.match(r"^(#{1,6})\s+", s)
             if mh:
                 lvl = len(mh.group(1))
@@ -905,17 +856,24 @@ def _rewrite_and_reorder_supp_note_blocks(
         rewritten = "".join(rejoined_parts)
         lines = rewritten.splitlines(keepends=True)
 
-    return rewritten
+    return ("\ufeff" + rewritten) if has_bom else rewritten
 
 
 def renumber_supp_notes(
     draft_path: Path,
     supp_paths: list[Path],
-    also_sync: list[Path],
     dry_run: bool,
-) -> tuple[bool, list[str]]:
+    staged_texts: dict[Path, str] | None = None,
+    commit: bool = True,
+) -> tuple[bool, list[str], dict[Path, str]]:
     msgs: list[str] = []
-    draft_text = read_utf8_exact(draft_path)
+    cache = staged_texts or {}
+
+    def _get(p: Path) -> str:
+        rp = p.resolve()
+        return cache[rp] if rp in cache else read_utf8_exact(p)
+
+    draft_text = _get(draft_path)
     emb_refs = _find_embedded_refs_span(draft_text)
 
     draft_hits = _iter_supp_note_xref_matches(draft_text, exclude_span=emb_refs)
@@ -928,18 +886,31 @@ def renumber_supp_notes(
                 first_order.append(p)
 
     if not first_order:
-        return True, ["SUPP NOTES: no Supplementary Note references found in draft."]
+        return True, ["SUPP NOTES: no Supplementary Note references found in draft."], {}
 
-    # Discover all Note headings defined across --supp files so unmentioned Notes get collision-free tail IDs!
+    # Discover all Note headings defined across --supp files (fail closed on intra- or cross-file duplicates)
     old_note_bodies: dict[tuple[str, int], str] = {}
     defined_order: list[tuple[str, int]] = []
     for sp in supp_paths:
-        bodies = _extract_supp_note_headings(read_utf8_exact(sp))
+        bodies, intra_dups = _extract_supp_note_headings(_get(sp))
+        if intra_dups:
+            dup_s = ", ".join(f"{k[0]}{k[1]}" for k in intra_dups)
+            return False, [f"ERROR: duplicate Supplementary Note heading(s) in {sp.name}: {dup_s}."], {}
         for k, v in bodies.items():
             if k in old_note_bodies:
-                return False, [f"ERROR: duplicate Supplementary Note heading {k[0]}{k[1]} across --supp files."]
+                return False, [f"ERROR: duplicate Supplementary Note heading {k[0]}{k[1]} across --supp files."], {}
             old_note_bodies[k] = v
             defined_order.append(k)
+
+    # Fail closed if draft cites Notes missing from --supp definitions (e.g. mixed `Note 1` vs `Note S1`!)
+    if old_note_bodies:
+        missing_defs = [f"{k[0]}{k[1]}" for k in first_order if k not in old_note_bodies]
+        if missing_defs:
+            defined_s = ", ".join(f"{k[0]}{k[1]}" for k in defined_order[:10])
+            return False, [
+                f"ERROR: draft cites Supplementary Note(s) not defined in --supp (check missing notes or S-prefix mismatch): "
+                f"missing={missing_defs}; defined=[{defined_s}]."
+            ], {}
 
     # Preserve S-prefix convention consistently from first_order / defined_order
     all_keys = list(first_order)
@@ -954,17 +925,16 @@ def renumber_supp_notes(
 
     changed = {f"{k[0]}{k[1]}": f"{v[0]}{v[1]}" for k, v in perm.items() if k != v}
     if not changed:
-        return True, [f"SUPP NOTES: all {len(perm)} Supplementary Notes already in sequential order."]
+        return True, [f"SUPP NOTES: all {len(perm)} Supplementary Notes already in sequential order."], {}
 
     msgs.append(f"SUPP NOTES: renumbering {len(changed)}/{len(perm)} Supplementary Notes: {changed}")
 
     new_draft = _rewrite_supp_notes_in_text(draft_text, perm, exclude_span=emb_refs)
-    pending_writes: list[tuple[Path, str]] = [(draft_path, new_draft)]
+    pending_map: dict[Path, str] = {draft_path.resolve(): new_draft}
 
     new_note_bodies: dict[tuple[str, int], str] = {}
     for sp in supp_paths:
-        s_old = read_utf8_exact(sp)
-        # Advisory check: if preamble (before first H2) lists Supplementary Notes (e.g. a TOC), warn to verify bullet order
+        s_old = _get(sp)
         first_h2_m = re.search(r"(?m)^##\s+", s_old)
         if first_h2_m:
             pre_txt = s_old[: first_h2_m.start()]
@@ -974,11 +944,13 @@ def renumber_supp_notes(
                     f"labels were updated, please verify TOC bullet order matches reordered sections."
                 )
         s_new = _rewrite_and_reorder_supp_note_blocks(s_old, perm)
-        pending_writes.append((sp, s_new))
-        # Extract rewritten Note bodies for bijection self-test
-        for k, v in _extract_supp_note_headings(s_new).items():
+        pending_map[sp.resolve()] = s_new
+        bodies_new, dups_new = _extract_supp_note_headings(s_new)
+        if dups_new:
+            return False, msgs + [f"ERROR: Supplementary Note collision produced duplicate Note {dups_new}; aborting."], {}
+        for k, v in bodies_new.items():
             if k in new_note_bodies:
-                return False, msgs + [f"ERROR: Supplementary Note collision produced duplicate Note {k[0]}{k[1]}; aborting."]
+                return False, msgs + [f"ERROR: Supplementary Note collision produced duplicate Note {k[0]}{k[1]}; aborting."], {}
             new_note_bodies[k] = v
 
     # Mandatory Note-body bijection self-test!
@@ -987,44 +959,31 @@ def renumber_supp_notes(
         if len(new_draft_hits) != len(draft_hits):
             return False, msgs + [
                 f"ERROR: Supplementary Note mention count changed ({len(draft_hits)} -> {len(new_draft_hits)}); aborting."
-            ]
+            ], {}
         for old_k, new_k in perm.items():
             if old_k in old_note_bodies:
                 if new_k not in new_note_bodies:
-                    return False, msgs + [f"ERROR: Supplementary Note {old_k} -> {new_k} vanished from Supplement; aborting."]
-                # Normalize internal Note refs inside the body before comparing content identity
+                    return False, msgs + [f"ERROR: Supplementary Note {old_k} -> {new_k} vanished from Supplement; aborting."], {}
                 expected_body = _rewrite_supp_notes_in_text(old_note_bodies[old_k], perm)
                 if expected_body != new_note_bodies[new_k]:
-                    return False, msgs + [f"ERROR: Supplementary Note {old_k} -> {new_k} body mismatch; aborting."]
+                    return False, msgs + [f"ERROR: Supplementary Note {old_k} -> {new_k} body mismatch; aborting."], {}
         msgs.append(f"  NOTE BIJECTION VERIFIED: all {len(old_note_bodies)} Note definition(s) and {len(draft_hits)} draft mention(s) match 1-to-1.")
 
-    for cp in also_sync:
-        c_old = read_utf8_exact(cp)
-        c_new = _rewrite_supp_notes_in_text(c_old, perm)
-        if c_new != c_old:
-            pending_writes.append((cp, c_new))
-            msgs.append(f"  Companion synced: {cp.name}")
-
-    if dry_run:
-        msgs.append("  [DRY-RUN] No files written.")
-    else:
-        _atomic_write_batch(pending_writes)
-        msgs.append(f"  APPLIED Supplementary Note renumbering cleanly across {len(pending_writes)} file(s).")
-    return True, msgs
+    if commit:
+        if dry_run:
+            msgs.append("  [DRY-RUN] No files written.")
+        else:
+            _atomic_write_batch(list(pending_map.items()))
+            msgs.append(f"  APPLIED Supplementary Note renumbering cleanly across {len(pending_map)} file(s).")
+    return True, msgs, pending_map
 
 
 def main() -> int:
-    for _stream in (sys.stdout, sys.stderr):
-        if hasattr(_stream, "reconfigure"):
-            try:
-                _stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+    ps.configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Deterministic, bijection-verified sequential renumberer for paper-architect.")
     ap.add_argument("--draft", required=True, help="Main manuscript draft path")
     ap.add_argument("--refs", default=None, help="External REFERENCES.md path (omit if references are embedded in draft)")
     ap.add_argument("--supp", action="append", default=[], help="Companion supplementary file(s)")
-    ap.add_argument("--also-sync", action="append", default=[], help="Additional companion file(s) to sync (e.g. FIGURE_SPEC.md, COVER_LETTER.md)")
     ap.add_argument("--renumber-citations", action="store_true", help="Renumber numeric citations [1]..[N] + reference list")
     ap.add_argument("--renumber-supp-notes", action="store_true", help="Renumber Supplementary Note 1..N in Main-Text order")
     ap.add_argument("--flatten-ref-headings", action="store_true", help="Allow flattening thematic H2/H3 subheadings inside REFERENCES.md")
@@ -1038,29 +997,46 @@ def main() -> int:
     draft_path = Path(args.draft).resolve()
     refs_path = Path(args.refs).resolve() if args.refs else None
     supp_paths = [Path(p).resolve() for p in args.supp]
-    also_sync = [Path(p).resolve() for p in args.also_sync]
 
+    # Compute & validate ALL requested passes in memory BEFORE writing anything atomically!
+    combined_writes: dict[Path, str] = {}
     if args.renumber_citations:
-        ok, msgs = renumber_citations(
+        ok, msgs, c_writes = renumber_citations(
             draft_path,
             refs_path,
             supp_paths,
-            also_sync,
             dry_run=args.dry_run,
             flatten_ref_headings=args.flatten_ref_headings,
             allow_no_refs_file=args.allow_no_refs_file,
+            staged_texts=combined_writes,
+            commit=False,
         )
         for m in msgs:
             print(m)
         if not ok:
             return 1
+        combined_writes.update(c_writes)
 
     if args.renumber_supp_notes:
-        ok, msgs = renumber_supp_notes(draft_path, supp_paths, also_sync, dry_run=args.dry_run)
+        ok, msgs, n_writes = renumber_supp_notes(
+            draft_path,
+            supp_paths,
+            dry_run=args.dry_run,
+            staged_texts=combined_writes,
+            commit=False,
+        )
         for m in msgs:
             print(m)
         if not ok:
             return 1
+        combined_writes.update(n_writes)
+
+    if combined_writes:
+        if args.dry_run:
+            print(f"  [DRY-RUN] Verified {len(combined_writes)} file update(s); no files written.")
+        else:
+            _atomic_write_batch(list(combined_writes.items()))
+            print(f"  APPLIED renumbering atomically across {len(combined_writes)} file(s).")
 
     return 0
 

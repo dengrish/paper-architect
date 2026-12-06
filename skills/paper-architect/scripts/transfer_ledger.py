@@ -21,70 +21,24 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
-import tempfile
-import time
 from collections import Counter
-from contextlib import contextmanager
-from datetime import datetime, timezone
 from pathlib import Path
-
-try:
-    import fcntl  # type: ignore
-except ImportError:
-    fcntl = None  # type: ignore
-try:
-    import msvcrt  # type: ignore
-except ImportError:
-    msvcrt = None  # type: ignore
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import _pa_shared as ps
 import audit_numbers as an
 import check_integrity as ci
 
 VALID_KINDS = ("move", "demote_to_supp", "promote_to_main", "copy_promote")
+now_iso = ps.now_iso
 
 
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-@contextmanager
 def _ledger_lock(run_dir: Path, exclusive: bool):
-    run_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = run_dir / ".transfer_ledger.lock"
-    with open(lock_path, "a+b") as lf:
-        if fcntl is not None:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-        elif msvcrt is not None:
-            lf.seek(0, os.SEEK_END)
-            if lf.tell() == 0:
-                lf.write(b"\0")
-                lf.flush()
-            lf.seek(0)
-            for _ in range(50):
-                try:
-                    msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    time.sleep(0.05)
-            else:
-                msvcrt.locking(lf.fileno(), msvcrt.LK_LOCK, 1)
-        try:
-            yield
-        finally:
-            if fcntl is not None:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-            elif msvcrt is not None:
-                lf.seek(0)
-                try:
-                    msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
+    return ps.file_lock(run_dir / ".transfer_ledger.lock", exclusive=exclusive)
 
 
 def load_ledger(run_dir: Path) -> dict:
@@ -95,19 +49,7 @@ def load_ledger(run_dir: Path) -> dict:
 
 
 def save_ledger(run_dir: Path, data: dict) -> None:
-    run_dir.mkdir(parents=True, exist_ok=True)
-    p = run_dir / "transfer_ledger.json"
-    fd, tmp_name = tempfile.mkstemp(dir=run_dir, prefix=".transfer_ledger_", suffix=".tmp")
-    tmp_p = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write((json.dumps(data, indent=2) + "\n").encode("utf-8"))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_p, p)
-    except Exception:
-        tmp_p.unlink(missing_ok=True)
-        raise
+    ps.atomic_write_bytes(run_dir / "transfer_ledger.json", (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
 def extract_excerpt_counts(excerpt: str) -> dict[str, int]:
@@ -150,22 +92,34 @@ def _missing_tokens_for_counts(
     relaxed_cnt: Counter,
     rounding_idx: dict,
 ) -> list[str]:
-    missing: list[str] = []
+    # Group requirements by format-invariant relaxed_key so `84.2%` + `84.20%` demands 2 occurrences,
+    # and sum disjoint higher-precision matches (e.g. `84.2%` once + `84.21%` once = 2 occurrences).
+    req_by_rk: Counter = Counter()
+    rk_rep_toks: dict[str, list[str]] = {}
     for tok, need in req_counts.items():
-        have = max(exact_cnt.get(tok, 0), relaxed_cnt.get(an.relaxed_key(tok), 0))
+        rk = an.relaxed_key(tok)
+        req_by_rk[rk] += need
+        rk_rep_toks.setdefault(rk, []).append(tok)
+
+    missing: list[str] = []
+    for rk, need in req_by_rk.items():
+        reps = rk_rep_toks[rk]
+        have = relaxed_cnt.get(rk, 0)
         if have < need:
-            hp_matches = an.find_higher_precision_supp_matches(tok, rounding_idx)
-            hp_total = sum(exact_cnt.get(m, 0) for m in hp_matches)
-            have = max(have, hp_total)
+            hp_seen: set[str] = set()
+            for tok in reps:
+                for m in an.find_higher_precision_supp_matches(tok, rounding_idx):
+                    if an.relaxed_key(m) != rk:
+                        hp_seen.add(m)
+            have += sum(exact_cnt.get(m, 0) for m in hp_seen)
         if have < need:
-            missing.append(f"{tok} (need {need}, found {have})")
+            missing.append(f"{reps[0]} (need {need}, found {have})")
     return missing
 
 
 def verify_ledger(
     run_dir: Path,
     use_assembled: bool = False,
-    ignore_proposed: bool = False,
 ) -> tuple[bool, list[str]]:
     with _ledger_lock(run_dir, exclusive=False):
         ledger = load_ledger(run_dir)
@@ -183,7 +137,7 @@ def verify_ledger(
         msgs: list[str] = []
         ok = True
 
-        if proposed and not ignore_proposed:
+        if proposed:
             ok = False
             ids_s = ", ".join(t["id"] for t in proposed)
             msgs.append(f"LEDGER FAIL: {len(proposed)} undecided 'proposed' transfer(s) remain ({ids_s}); approve or reject all before verifying.")
@@ -263,11 +217,17 @@ def verify_ledger(
                                 f"assembled file '{asm_path.name}': {missing_asm}"
                             )
 
-                # 4. For copy_promote, verify source section retained copied provenance intact
+                # 4. For copy_promote, verify source section exists and retained copied provenance intact
                 if kind == "copy_promote":
-                    if src_sec in sec_by_id:
+                    if src_sec not in sec_by_id:
+                        ok = t_ok = False
+                        msgs.append(f"LEDGER FAIL [{tid}]: copy_promote source section '{src_sec}' not in manifest.json.")
+                    else:
                         src_sec_path = run_dir / sec_by_id[src_sec]["file"]
-                        if src_sec_path.is_file():
+                        if not src_sec_path.is_file():
+                            ok = t_ok = False
+                            msgs.append(f"LEDGER FAIL [{tid}]: copy_promote source section file missing: {src_sec_path}")
+                        else:
                             s_ex, s_rel, s_idx, s_tpl = get_pool(src_sec_path)
                             missing_src = _missing_tokens_for_counts(req_counts, s_ex, s_rel, s_idx) if req_counts else []
                             missing_src.extend(_missing_tpl_tokens(req_tpl, s_tpl) if req_tpl else [])
@@ -278,9 +238,10 @@ def verify_ledger(
                                 )
 
             if t_ok:
+                tpl_note = f", {len(req_tpl)} template token(s)" if req_tpl else ""
                 msgs.append(
                     f"LEDGER OK [{tid}]: {kind} {src_sec} -> {dst_sec} "
-                    f"({sum(req_counts.values())} token occurrence(s) across {len(req_counts)} unique number(s) verified, "
+                    f"({sum(req_counts.values())} numeric occurrence(s) across {len(req_counts)} unique number(s){tpl_note} verified, "
                     f"sent={t.get('sent_by')}, received={t.get('received_by')})"
                 )
 
@@ -300,21 +261,18 @@ def render_markdown(run_dir: Path) -> str:
     for t in transfers:
         summary_esc = " ".join(t["summary"].splitlines()).replace("|", "\\|")
         n_nums = len(t.get("extracted_number_counts") or t.get("extracted_numbers", []))
+        n_tpl = len(t.get("extracted_template_tokens") or {})
+        tok_col = f"{n_nums} (+{n_tpl} tpl)" if n_tpl else f"{n_nums}"
         lines.append(
             f"| `{t['id']}` | `{t['kind']}` | `{t['source_section']}` | `{t['target_section']}` | "
             f"**{t['status']}** | {t.get('sent_by') or '—'} | {t.get('received_by') or '—'} | "
-            f"{n_nums} | {summary_esc} |"
+            f"{tok_col} | {summary_esc} |"
         )
     return "\n".join(lines) + "\n"
 
 
 def main() -> int:
-    for _stream in (sys.stdout, sys.stderr):
-        if hasattr(_stream, "reconfigure"):
-            try:
-                _stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+    ps.configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Concurrency-safe Transfer Ledger CLI for paper-architect.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -336,14 +294,11 @@ def main() -> int:
         action="store_true",
         help="Allow --to to reference a planned new section ID not yet in manifest.json (must be created via manifest_ops.py before approval)",
     )
-    p_prop.add_argument("--display-items", default="", help="Comma-separated affected display items (optional)")
-    p_prop.add_argument("--proposer", default="chief-editor")
 
     p_dec = sub.add_parser("decide", help="Approve or reject a proposed transfer")
     p_dec.add_argument("--run-dir", required=True)
     p_dec.add_argument("--id", required=True)
     p_dec.add_argument("--status", required=True, choices=("approved", "rejected"))
-    p_dec.add_argument("--note", default="")
 
     p_mark = sub.add_parser("mark", help="Record SENT or RECEIVED handoff confirmation")
     p_mark.add_argument("--run-dir", required=True)
@@ -354,7 +309,6 @@ def main() -> int:
     p_ver = sub.add_parser("verify", help="Verify all approved transfers completed losslessly in target sections")
     p_ver.add_argument("--run-dir", required=True)
     p_ver.add_argument("--assembled", action="store_true", help="Also verify arrival in staged assembled/ files")
-    p_ver.add_argument("--ignore-proposed", action="store_true", help="Do not fail on undecided 'proposed' entries")
 
     p_ren = sub.add_parser("render", help="Render Transfer Ledger as a Markdown table")
     p_ren.add_argument("--run-dir", required=True)
@@ -409,10 +363,7 @@ def main() -> int:
                 "source_section": args.source_section,
                 "target_section": args.target_section,
                 "summary": args.summary,
-                "proposer": args.proposer,
                 "status": "proposed",
-                "decision_note": "",
-                "display_items": [x.strip() for x in args.display_items.split(",") if x.strip()],
                 "verbatim_excerpt": excerpt,
                 "extracted_numbers": sorted(num_counts.keys()),
                 "extracted_number_counts": num_counts,
@@ -456,7 +407,6 @@ def main() -> int:
                                 )
                                 return 1
                     t["status"] = args.status
-                    t["decision_note"] = args.note
                     save_ledger(run_dir, ledger)
                     print(f"Transfer {args.id} marked {args.status}.")
                     return 0
@@ -484,11 +434,7 @@ def main() -> int:
         return 1
 
     if args.cmd == "verify":
-        ok, msgs = verify_ledger(
-            run_dir,
-            use_assembled=args.assembled,
-            ignore_proposed=args.ignore_proposed,
-        )
+        ok, msgs = verify_ledger(run_dir, use_assembled=args.assembled)
         for m in msgs:
             print(m)
         return 0 if ok else 1

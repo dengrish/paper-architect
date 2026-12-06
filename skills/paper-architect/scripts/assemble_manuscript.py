@@ -22,33 +22,28 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import _pa_shared as ps
+
 AUDIT_HASH_FILENAME = "assembled_audit.sha256.json"
 BLOCK_START_RE = re.compile(
-    rb"^(?:#{1,6}\s+|\*{1,2}(?:Extended\s+Data\s+|ED\s+|Supplementary\s+)?(?:Fig|Table|Note)|!\[|[-*+]\s+|---|\|)",
+    rb"^(?:#{1,6}\s+|(?:\*{1,3}|_{1,3})?(?:Extended\s+Data\s+|ED\s+|Supplementary\s+)?(?:Fig(?:ure)?\.?|Table|Note)\s+S?\d+|!\[|[-*+]\s+|\d+\.\s+|---|\||>|\{\{)",
     re.IGNORECASE,
 )
 
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    return sha256_bytes(path.read_bytes())
+sha256_bytes = ps.sha256_bytes
+sha256_file = ps.sha256_file
 
 
 def _detect_eol(chunks: list[bytes]) -> bytes:
@@ -61,11 +56,17 @@ def _detect_eol(chunks: list[bytes]) -> bytes:
 
 
 def _join_sections_clean(chunks: list[bytes], eol: bytes) -> bytes:
-    """Concatenate non-empty chunks ensuring clean blank-line Markdown boundaries (no glued headings/legends)."""
+    """Concatenate non-empty chunks ensuring clean blank-line Markdown boundaries and single leading UTF-8 BOM."""
     out: list[bytes] = []
+    has_bom = False
     for chunk in chunks:
         if not chunk:
             continue
+        if chunk.startswith(b"\xef\xbb\xbf"):
+            has_bom = True
+            chunk = chunk[3:]
+            if not chunk:
+                continue
         if out:
             prev = out[-1]
             # Count trailing line breaks in prev (handling mixed CRLF/LF cleanly)
@@ -87,7 +88,8 @@ def _join_sections_clean(chunks: list[bytes], eol: bytes) -> bytes:
             if total_nl < required_nl:
                 out.append(eol * (required_nl - total_nl))
         out.append(chunk)
-    return b"".join(out)
+    joined = b"".join(out)
+    return (b"\xef\xbb\xbf" + joined) if has_bom else joined
 
 
 def assemble_and_verify(
@@ -222,7 +224,7 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
     ]
     final_rev_p = run_dir / "FINAL_REVIEW.md"
     if final_rev_p.is_file():
-        fr_body = final_rev_p.read_bytes().decode("utf-8").strip()
+        fr_body = final_rev_p.read_bytes().decode("utf-8").lstrip("\ufeff").strip()
         fr_body = re.sub(r"^#\s+[^\n]+\n+", "", fr_body)
         if fr_body:
             lines.extend(["## Final Editorial Improvement Review (Before -> After)", "", fr_body, ""])
@@ -313,7 +315,7 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         lines.append("_No file text differences between baseline and assembled outputs._")
     else:
         for title, d_txt in file_diffs:
-            lines.extend([f"### {title}", "", "```diff", d_txt.rstrip(), "```", ""])
+            lines.extend([f"### {title}", "", "````diff", d_txt.rstrip(), "````", ""])
 
     dest.write_bytes(("\n".join(lines).rstrip() + "\n").encode("utf-8"))
     return True, [f"REVISION DIFF WRITTEN: {dest}"]
@@ -428,6 +430,8 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
         ]
 
     if dest_dir.exists():
+        if not dest_dir.is_dir():
+            return False, [f"ABORT: --stage-verify-shadow destination exists and is not a directory: {dest_dir}"]
         in_shadow_subdir = _is_rel_path(dest_dir, shadow_root) and dest_dir != shadow_root
         if not in_shadow_subdir and not sentinel.is_file():
             return False, [
@@ -439,14 +443,17 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
 
     # Copy top-level sibling companion files (e.g. COVER_LETTER.md, FIGURE_SPEC.md, numbers.json)
     copied_companions = 0
+    companion_targets: set[Path] = set()
     if draft_parent.is_dir():
         for entry in draft_parent.iterdir():
             if entry.is_file() and not entry.name.startswith("."):
-                shutil.copy2(entry, dest_dir / entry.name)
+                dst_comp = (dest_dir / entry.name).resolve()
+                shutil.copy2(entry, dst_comp)
+                companion_targets.add(dst_comp)
                 copied_companions += 1
 
     # Overlay every staged assembled file: preserve relative paths inside draft_parent first,
-    # then place external sources without clobbering existing targets.
+    # then place external sources without clobbering existing sources OR companions.
     in_tree_srcs: list[tuple[dict, Path]] = []
     ext_srcs: list[tuple[dict, Path]] = []
     for src in manifest.get("sources", []):
@@ -457,7 +464,7 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
             ext_srcs.append((src, orig_p))
 
     overlaid: list[str] = []
-    claimed: set[Path] = set()
+    claimed: set[Path] = set(companion_targets)
     for src, orig_p in in_tree_srcs:
         asm_p = run_dir / src["assembled_file"]
         if not asm_p.is_file():
@@ -559,23 +566,10 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
         for src in manifest["sources"]:
             target = Path(src["original_path"])
             asm_path = run_dir / src["assembled_file"]
-            target.parent.mkdir(parents=True, exist_ok=True)
             existed = target.exists()
             old_bytes = target.read_bytes() if existed else None
             old_mode = target.stat().st_mode if existed else None
-
-            fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.pa_", suffix=".tmp")
-            os.close(fd)
-            tmp_path = Path(tmp_name)
-            try:
-                tmp_path.write_bytes(asm_path.read_bytes())
-                if existed:
-                    shutil.copymode(target, tmp_path)
-                os.replace(tmp_path, target)
-            except Exception:
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
-                raise
+            ps.atomic_write_bytes(target, asm_path.read_bytes(), preserve_mode=True)
             applied_backups.append((target, old_bytes, old_mode))
             msgs.append(f"APPLIED [{src['id']}]: {target}")
     except Exception as exc:
@@ -600,7 +594,7 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
                 pdata = pp.load_passport(run_dir)
                 pdata["phase"] = "applied"
                 pdata["applied"] = True
-                if not pdata.get("audit_verdict"):
+                if not force:
                     pdata["audit_verdict"] = "PASS"
                 pp.save_passport(run_dir, pdata)
             msgs.append("PASSPORT UPDATED: phase=applied (applied=True)")
@@ -637,107 +631,65 @@ def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple
 
 
 def main() -> int:
-    for _stream in (sys.stdout, sys.stderr):
-        if hasattr(_stream, "reconfigure"):
-            try:
-                _stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+    ps.configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Assemble and safely apply split manuscript sections for paper-architect.")
     ap.add_argument("--run-dir", required=True, help="Run directory created by split_manuscript.py")
     ap.add_argument("--verify-roundtrip", action="store_true", help="Verify byte-exact SHA-256 identity with baseline")
     ap.add_argument("--check-ledger", action="store_true", help="Verify transfer_ledger.json completeness and numeric arrival")
     ap.add_argument("--write-audit-hashes", action="store_true", help="Record SHA-256 hashes of current staged assembled/ files for Phase 4 -> apply lock")
     ap.add_argument("--apply-staged", action="store_true", help="Apply ALREADY-STAGED assembled/ files back to live paths WITHOUT re-assembling (preserves Phase 3 renumbering)")
-    ap.add_argument("--apply", action="store_true", help="Reassemble (unless audit hashes exist and differ) then apply; prefer --apply-staged after Phase 4 audit")
-    ap.add_argument("--force", action="store_true", help="With --apply-staged / --apply, bypass external modification or audit-hash checks")
+    ap.add_argument("--force", action="store_true", help="With --apply-staged / --export-staged, bypass external modification or audit-hash checks")
     ap.add_argument("--export-staged", default=None, help="Export ALREADY-STAGED assembled/ files to a directory without re-assembling")
-    ap.add_argument("--export-dir", default=None, help="Reassemble then export to a directory")
     ap.add_argument("--stage-verify-shadow", nargs="?", const="__DEFAULT__", default=None, help="Stage verify_shadow/<study_dir>/ with companions + exact staged assembled/ files (no re-assembly)")
     ap.add_argument("--write-revision-diff", nargs="?", const="__DEFAULT__", default=None, help="Write coauthor-friendly REVISION_DIFF.md (default: <run_dir>/REVISION_DIFF.md or custom path)")
     args = ap.parse_args()
 
-    run_dir = Path(args.run_dir).resolve()
-
-    # Pure staged operations: NEVER re-assemble over audited/renumbered assembled/ files!
-    pure_staged_only = (
+    # Reject mutually incompatible flag combinations that would bypass tamper locks or silently no-op
+    if args.apply_staged and args.write_audit_hashes:
+        ap.error("--apply-staged cannot be combined with --write-audit-hashes (record audit hashes BEFORE Phase 4 audit)")
+    if args.verify_roundtrip and (
         args.apply_staged
         or args.export_staged
-        or (
-            (args.write_revision_diff is not None or args.write_audit_hashes or args.stage_verify_shadow is not None)
-            and not args.verify_roundtrip
-            and not args.apply
-            and not args.export_dir
-        )
+        or args.write_audit_hashes
+        or args.stage_verify_shadow is not None
+        or args.write_revision_diff is not None
+    ):
+        ap.error("--verify-roundtrip cannot be combined with staged apply/export/hash/diff flags")
+
+    run_dir = Path(args.run_dir).resolve()
+
+    # Pure staged operations NEVER re-assemble over audited/renumbered assembled/ files!
+    pure_staged_only = bool(
+        args.apply_staged
+        or args.export_staged
+        or args.write_audit_hashes
+        or args.stage_verify_shadow is not None
+        or args.write_revision_diff is not None
     )
-    if pure_staged_only:
-        if args.check_ledger:
-            import transfer_ledger as tl
-            l_ok, l_msgs = tl.verify_ledger(run_dir, use_assembled=True)
-            for m in l_msgs:
-                print(m)
-            if not l_ok:
-                return 1
-        if args.write_audit_hashes:
-            h_ok, h_msgs = write_audit_hashes(run_dir)
-            for m in h_msgs:
-                print(m)
-            if not h_ok:
-                return 1
-        if args.stage_verify_shadow is not None:
-            sh_dest = None if args.stage_verify_shadow == "__DEFAULT__" else Path(args.stage_verify_shadow).resolve()
-            s_ok, s_msgs = stage_verify_shadow(run_dir, sh_dest)
-            for m in s_msgs:
-                print(m)
-            if not s_ok:
-                return 1
-        if args.export_staged:
-            e_ok, e_msgs = export_staged(run_dir, Path(args.export_staged).resolve(), force=args.force)
-            for m in e_msgs:
-                print(m)
-            if not e_ok:
-                return 1
-        if args.apply_staged:
-            a_ok, a_msgs = apply_staged(run_dir, force=args.force)
-            for m in a_msgs:
-                print(m)
-            if not a_ok:
-                return 1
-        if args.write_revision_diff is not None:
-            diff_dest = None if args.write_revision_diff == "__DEFAULT__" else Path(args.write_revision_diff).resolve()
-            d_ok, d_msgs = write_revision_diff(run_dir, diff_dest)
-            for m in d_msgs:
-                print(m)
-            if not d_ok:
-                return 1
-        return 0
 
-    # Guard against accidentally clobbering audited/renumbered staged files via legacy --apply
-    if args.apply and (run_dir / AUDIT_HASH_FILENAME).is_file() and not args.force:
-        print(
-            "ABORT: assembled_audit.sha256.json is present (Phase 3/4 staged build locked). "
-            "Use --apply-staged to apply the audited bytes without re-assembling over renumbered files.",
-            file=sys.stderr,
+    if not pure_staged_only:
+        ok, msgs = assemble_and_verify(
+            run_dir,
+            verify_roundtrip=args.verify_roundtrip,
+            check_ledger=args.check_ledger,
         )
-        return 1
+        for m in msgs:
+            print(m)
+        return 0 if ok else 1
 
-    ok, msgs = assemble_and_verify(
-        run_dir,
-        verify_roundtrip=args.verify_roundtrip,
-        check_ledger=args.check_ledger,
-    )
-    for m in msgs:
-        print(m)
-    if not ok:
-        return 1
-
+    if args.check_ledger:
+        import transfer_ledger as tl
+        l_ok, l_msgs = tl.verify_ledger(run_dir, use_assembled=True)
+        for m in l_msgs:
+            print(m)
+        if not l_ok:
+            return 1
     if args.write_audit_hashes:
         h_ok, h_msgs = write_audit_hashes(run_dir)
         for m in h_msgs:
             print(m)
         if not h_ok:
             return 1
-
     if args.stage_verify_shadow is not None:
         sh_dest = None if args.stage_verify_shadow == "__DEFAULT__" else Path(args.stage_verify_shadow).resolve()
         s_ok, s_msgs = stage_verify_shadow(run_dir, sh_dest)
@@ -745,21 +697,18 @@ def main() -> int:
             print(m)
         if not s_ok:
             return 1
-
-    if args.export_dir:
-        e_ok, e_msgs = export_staged(run_dir, Path(args.export_dir).resolve(), force=True)
+    if args.export_staged:
+        e_ok, e_msgs = export_staged(run_dir, Path(args.export_staged).resolve(), force=args.force)
         for m in e_msgs:
             print(m)
         if not e_ok:
             return 1
-
-    if args.apply:
+    if args.apply_staged:
         a_ok, a_msgs = apply_staged(run_dir, force=args.force)
         for m in a_msgs:
             print(m)
         if not a_ok:
             return 1
-
     if args.write_revision_diff is not None:
         diff_dest = None if args.write_revision_diff == "__DEFAULT__" else Path(args.write_revision_diff).resolve()
         d_ok, d_msgs = write_revision_diff(run_dir, diff_dest)
@@ -767,7 +716,6 @@ def main() -> int:
             print(m)
         if not d_ok:
             return 1
-
     return 0
 
 

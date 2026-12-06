@@ -38,7 +38,6 @@ CODE_FENCE_RE = re.compile(
     r"^[ \t]*(`{3,})[^`\n]*\r?\n.*?(?:^[ \t]*\1`*[ \t]*\r?$|\Z)|^[ \t]*(~{3,})[^\n]*\r?\n.*?(?:^[ \t]*\2~*[ \t]*\r?$|\Z)",
     re.DOTALL | re.MULTILINE,
 )
-INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 MD_IMAGE_RE = re.compile(r"!\[[^\[\]\n]*\]\((?:[^()\n]|\([^()\n]*\))*\)")
 MD_LINK_RE = re.compile(r"\[[^\[\]\n]+\]\((?:[^()\n]|\([^()\n]*\))*\)")
 MD_LINK_TEXT_RE = re.compile(r"\[([^\[\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)")
@@ -387,21 +386,25 @@ def _clean_heading_text(raw: str) -> str:
 
 
 def _fence_toggle(s: str, fence_char: str | None) -> tuple[bool, str | None]:
-    """Track CommonMark ``` and ~~~ code fences (matching >= opening length & empty closing line); returns (is_fence_line, new_fence_char)."""
+    """Track CommonMark ``` and ~~~ code fences (up to 3 leading spaces, trailing whitespace tolerated); returns (is_fence_line, new_fence_char)."""
+    raw_no_eol = s.rstrip("\r\n")
+    if raw_no_eol.startswith("\t") or (len(raw_no_eol) - len(raw_no_eol.lstrip(" "))) > 3:
+        return (False, fence_char)
+    st = raw_no_eol.strip()
     if fence_char is None:
-        if s.startswith("```"):
-            rest = s.lstrip("`")
+        if st.startswith("```"):
+            rest = st.lstrip("`")
             if "`" in rest:
                 return (False, None)
-            return (True, s[:len(s) - len(rest)])
-        if s.startswith("~~~"):
-            rest = s.lstrip("~")
+            return (True, st[:len(st) - len(rest)])
+        if st.startswith("~~~"):
+            rest = st.lstrip("~")
             if "~~~" in rest:
                 return (True, None)
-            return (True, s[:len(s) - len(rest)])
+            return (True, st[:len(st) - len(rest)])
         return (False, None)
     ch = fence_char[0]
-    if s.startswith(fence_char) and not s.lstrip(ch):
+    if st.startswith(fence_char) and not st.lstrip(ch):
         return (True, None)
     return (False, fence_char)
 
@@ -1002,7 +1005,8 @@ def check_citations(
     old_ooo = first_appearance_out_of_order(old_c)
     new_ooo = first_appearance_out_of_order(new_c)
 
-    dropped = sorted(old_seen - new_seen)
+    raw_dropped = sorted(old_seen - new_seen)
+    dropped = list(raw_dropped)
     added = sorted(new_seen - old_seen)
     renumbered_bijection_ok: bool | None = None
 
@@ -1010,24 +1014,25 @@ def check_citations(
     eff_new_refs = refs_text if refs_text is not None else _extract_embedded_refs_text(new_text)
     old_ref_map = _extract_ref_entry_map(eff_old_refs) if eff_old_refs else {}
     new_ref_map = _extract_ref_entry_map(eff_new_refs) if eff_new_refs else {}
-    if old_ref_map and new_ref_map:
+    # Only invoke reference-body bijection to rescue raw ID drops (never turn in-place formatting edits into drops!)
+    if raw_dropped and old_ref_map and new_ref_map and all(n in old_ref_map for n in old_seen):
         new_cited_bodies = {new_ref_map[n] for n in new_seen if n in new_ref_map}
+        new_cited_norm = {re.sub(r"[^a-z0-9]+", " ", b.lower()).strip() for b in new_cited_bodies}
         dropped_by_body = sorted(
-            n for n in old_seen if n in old_ref_map and old_ref_map[n] not in new_cited_bodies
+            n for n in raw_dropped
+            if old_ref_map[n] not in new_cited_bodies
+            and re.sub(r"[^a-z0-9]+", " ", old_ref_map[n].lower()).strip() not in new_cited_norm
         )
-        # Only treat as renumbered-bijection match if every old cited ID existed in old_ref_map
-        if all(n in old_ref_map for n in old_seen):
-            dropped = dropped_by_body
-            renumbered_bijection_ok = len(dropped_by_body) == 0
+        dropped = dropped_by_body
+        renumbered_bijection_ok = len(dropped_by_body) == 0
 
-    ext_ref_map = _extract_ref_entry_map(refs_text) if refs_text else {}
-    ref_ids = set(ext_ref_map.keys())
+    ref_ids = set(new_ref_map.keys())
     uncited_refs = []
     old_unresolved = []
     new_unresolved = []
-    if refs_text and ref_ids:
+    if eff_new_refs and ref_ids:
         uncited_refs = sorted(ref_ids - new_seen)
-        old_check_ids = set(old_ref_map.keys()) if old_refs_text and old_ref_map else ref_ids
+        old_check_ids = set(old_ref_map.keys()) if old_ref_map else ref_ids
         old_unresolved = sorted(old_seen - old_check_ids)
         new_unresolved = sorted(new_seen - ref_ids)
 
@@ -1041,7 +1046,7 @@ def check_citations(
         "old_out_of_order_count": len(old_ooo),
         "old_out_of_order_cited": sorted({x["cited"] for x in old_ooo}),
         "out_of_order_first_appearance": new_ooo,
-        "refs_total": len(ref_ids) if refs_text else None,
+        "refs_total": len(ref_ids) if (eff_new_refs and ref_ids) else None,
         "uncited_refs": uncited_refs,
         "old_unresolved_cites": old_unresolved,
         "unresolved_cites": new_unresolved,
@@ -1145,11 +1150,6 @@ def _extract_ordered_xrefs_from_text(clean_text: str) -> dict[str, list[int]]:
 def _narrative_paragraphs_text(text: str) -> str:
     """Return narrative + Methods paragraphs via `iter_paragraphs` (excluding Legends, back-matter, tables, and code)."""
     return "\n\n".join(p for _, p in iter_paragraphs(text, body_only=True, skip_heading_re=_POST_METHODS_NON_NARRATIVE_RE))
-
-
-def extract_ordered_xrefs(text: str) -> dict[str, list[int]]:
-    """Extract ordered display-item numbers per prefix across narrative prose + Methods (excluding legends/back-matter)."""
-    return _extract_ordered_xrefs_from_text(_narrative_paragraphs_text(text))
 
 
 _RESULTS_HEADING_RE = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+)?results\b", re.IGNORECASE)
@@ -1287,11 +1287,17 @@ def _extract_leading_xrefs(lead: str, require_delim: bool = False) -> set[str]:
 
 
 def _normalize_supp_def_lead(lead: str) -> str:
-    """Normalize uppercase or Supporting-prefix Supplement definition lead-ins for heading/caption lookup."""
-    return re.sub(
+    """Normalize uppercase or Supporting-prefix Supplement definition lead-ins (incl. `TABLE S1` / `FIGURE S1`)."""
+    s = re.sub(
         r"^(?:Supplementary|Supporting|Supp\.?)\s+(Notes?|Tables?|Figs?\.?|Figures?)\b",
         lambda m: f"Supplementary {m.group(1).capitalize()}",
         lead,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(
+        r"^(Tables?|Figs?\.?|Figures?)(?=\s+S\d+\b)",
+        lambda m: m.group(1).capitalize(),
+        s,
         flags=re.IGNORECASE,
     )
 
@@ -1400,7 +1406,8 @@ def _extract_supp_note_body_map(supp: list[tuple[str, str]] | str) -> dict[str, 
             mn = _SUPP_NOTE_DEF_HEADING_RE.match(s)
             if mn:
                 lvl = len(mn.group(1))
-                label = f"Supplementary Note {mn.group(2)}{mn.group(3)}"
+                # Canonicalize without S prefix to match extract_xref_bases() (`Supplementary Note 3`)
+                label = f"Supplementary Note {mn.group(3)}"
                 rest = mn.group(4).strip()
                 note_blocks.append((idx, lvl, label, rest))
         for st, lvl, label, rest in note_blocks:
@@ -1768,17 +1775,37 @@ def check_template_tokens(
     new_text: str,
     old_supp_files: list[tuple[str, str]] | None = None,
     supp_files: list[tuple[str, str]] | None = None,
+    old_supp_is_new: bool = False,
 ) -> dict:
-    """Verify zero dropped, mutated, or fabricated `{{placeholder}}` tokens across draft + supplement bundle."""
-    old_all = extract_template_tokens(old_text)
-    for _, txt in (old_supp_files or []):
-        old_all.update(extract_template_tokens(txt))
-    new_all = extract_template_tokens(new_text)
-    for _, txt in (supp_files or []):
-        new_all.update(extract_template_tokens(txt))
+    """
+    Verify zero dropped, mutated, or fabricated `{{placeholder}}` tokens.
+    When `old_supp_files` is omitted (read-only `--supp`, e.g. paper-polish), compare draft tokens
+    directly so deletions from `draft.template.md` cannot be masked by identical tokens in `--supp`.
+    When `--old-supp` is provided (or `old_supp_is_new=True`), verify bundle-wide conservation AND
+    ensure no structural figure/table macro (`{{compfig:...}}`) is dropped from the draft itself.
+    """
+    old_draft = extract_template_tokens(old_text)
+    new_draft = extract_template_tokens(new_text)
 
-    dropped = sorted(set(old_all.keys()) - set(new_all.keys()))
-    novel = sorted(set(new_all.keys()) - set(old_all.keys())) if old_all else []
+    if old_supp_files is None and not old_supp_is_new:
+        old_all = old_draft
+        new_all = new_draft
+        dropped = sorted(set(old_all.keys()) - set(new_all.keys()))
+        novel = sorted(set(new_all.keys()) - set(old_all.keys())) if old_all else []
+    else:
+        old_all = Counter(old_draft)
+        for _, txt in (old_supp_files or []):
+            old_all.update(extract_template_tokens(txt))
+        new_all = Counter(new_draft)
+        for _, txt in (supp_files or []):
+            new_all.update(extract_template_tokens(txt))
+        dropped_set = set(old_all.keys()) - set(new_all.keys())
+        # Never allow a structural macro (`{{compfig:...}}`, `{{fig:...}}`, `{{table:...}}`) to vanish from draft
+        old_draft_struct = {t for t in old_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
+        new_draft_struct = {t for t in new_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
+        dropped = sorted(dropped_set | (old_draft_struct - new_draft_struct))
+        novel = sorted(set(new_all.keys()) - set(old_all.keys())) if old_all else []
+
     return {
         "has_template_tokens": bool(old_all or new_all),
         "old_unique": len(old_all),
@@ -1821,56 +1848,32 @@ def check_acronyms(old_text: str, new_text: str) -> dict:
 
 
 def _strip_commonmark_code_spans(para: str) -> tuple[str, bool]:
-    """Strip CommonMark inline code spans (supporting escaped `\\`` / `\\\\` and multi-backtick spans) in strict O(N) time; returns (stripped, has_unclosed)."""
+    """Strip CommonMark inline code spans (using `_inline_code_spans`) in O(N) time; returns (stripped, has_unclosed)."""
     if "`" not in para:
         return para, False
-    n = len(para)
-    # Pre-index maximal backtick runs by length (closing runs inside code spans are never backslash-escaped per CommonMark §6.1).
-    runs_by_len: dict[int, list[tuple[int, int]]] = {}
-    k = 0
-    while k < n:
-        if para[k] == "`":
-            k2 = k
-            while k2 < n and para[k2] == "`":
-                k2 += 1
-            runs_by_len.setdefault(k2 - k, []).append((k, k2))
-            k = k2
-        else:
-            k += 1
-    pos_idx: dict[int, int] = {}
+    spans = _inline_code_spans(para)
     out: list[str] = []
-    i = 0
     unclosed = False
-    while i < n:
-        if para[i] == "\\" and i + 1 < n and para[i + 1] in ("\\", "`"):
-            out.append(para[i:i + 2] if para[i + 1] == "\\" else "c")
-            i += 2
-            continue
-        if para[i] == "`":
-            j = i
-            while j < n and para[j] == "`":
-                j += 1
-            tlen = j - i
-            lst = runs_by_len.get(tlen)
-            found = -1
-            if lst:
-                p = pos_idx.get(tlen, 0)
-                while p < len(lst) and lst[p][0] < j:
-                    p += 1
-                pos_idx[tlen] = p
-                if p < len(lst):
-                    found = lst[p][1]
-                    pos_idx[tlen] = p + 1
-            if found != -1:
-                out.append("c\x00")
-                i = found
-            else:
+
+    def _process_outside(seg: str) -> None:
+        nonlocal unclosed
+        i, n = 0, len(seg)
+        while i < n:
+            if seg[i] == "\\" and i + 1 < n and seg[i + 1] in ("\\", "`"):
+                out.append(seg[i : i + 2] if seg[i + 1] == "\\" else "c")
+                i += 2
+                continue
+            if seg[i] == "`":
                 unclosed = True
-                out.append(para[i:j])
-                i = j
-        else:
-            out.append(para[i])
+            out.append(seg[i])
             i += 1
+
+    last = 0
+    for cs, ce in spans:
+        _process_outside(para[last:cs])
+        out.append("c\x00")
+        last = ce
+    _process_outside(para[last:])
     return "".join(out), unclosed
 
 
@@ -2059,6 +2062,49 @@ def _looks_like_currency_prose(inner: str) -> bool:
     return len(words) >= 2 or any(len(w) >= 4 for w in words)
 
 
+def _scan_inline_dollar_spans(s: str) -> list[tuple[int, int, str]]:
+    """Single linear O(N) scanner yielding `(start, end, kind)` for inline `$...$` math (`'math'`) and currency (`'curr'`)."""
+    hits: list[tuple[int, int, str]] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$":
+            j = i + 1
+            while j < n and s[j] != "\n":
+                if s[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if s[j] == "$":
+                    break
+                j += 1
+            if j < n and s[j] == "$" and j > i + 1:
+                inner = s[i + 1 : j]
+                starts_digit = inner[0].isdigit()
+                next_is_digit = j + 1 < n and s[j + 1].isdigit()
+                if (
+                    not inner[0].isspace()
+                    and not inner[-1].isspace()
+                    and _math_delims_balanced(inner)
+                    and not (starts_digit and next_is_digit)
+                    and not (starts_digit and inner[-1] in "—–,;:/|-*+")
+                    and not (starts_digit and _looks_like_currency_prose(inner))
+                ):
+                    hits.append((i, j + 1, "math"))
+                    i = j + 1
+                    continue
+            m_curr = _CURRENCY_AT_RE.match(s, i)
+            if m_curr and _CURRENCY_PREV_OK_RE.search(s[max(0, i - 4) : i]):
+                hits.append((i, m_curr.end(), "curr"))
+                i = m_curr.end()
+                continue
+        i += 1
+    return hits
+
+
 def _code_and_math_spans(text: str) -> list[tuple[int, int]]:
     """Return non-overlapping (start, end) spans for inline code, display `$$...$$`, and inline `$...$` math (ignoring currency)."""
     spans: list[tuple[int, int]] = _inline_code_spans(text)
@@ -2073,43 +2119,9 @@ def _code_and_math_spans(text: str) -> list[tuple[int, int]]:
         for k in range(dm.start(), dm.end()):
             if buf[k] != "\n":
                 buf[k] = " "
-    s = "".join(buf)
-    i = 0
-    n = len(s)
-    while i < n:
-        ch = s[i]
-        if ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if ch == "$":
-            j = i + 1
-            while j < n and s[j] != "\n":
-                if s[j] == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if s[j] == "$":
-                    break
-                j += 1
-            if j < n and s[j] == "$" and j > i + 1:
-                inner = s[i + 1:j]
-                starts_digit = inner[0].isdigit()
-                next_is_digit = j + 1 < n and s[j + 1].isdigit()
-                if (
-                    not inner[0].isspace()
-                    and not inner[-1].isspace()
-                    and _math_delims_balanced(inner)
-                    and not (starts_digit and next_is_digit)
-                    and not (starts_digit and inner[-1] in "—–,;:/|-*+")
-                    and not (starts_digit and _looks_like_currency_prose(inner))
-                ):
-                    spans.append((i, j + 1))
-                    i = j + 1
-                    continue
-            m_curr = _CURRENCY_AT_RE.match(s, i)
-            if m_curr and _CURRENCY_PREV_OK_RE.search(s[max(0, i - 4):i]):
-                i = m_curr.end()
-                continue
-        i += 1
+    for st, en, kind in _scan_inline_dollar_spans("".join(buf)):
+        if kind == "math":
+            spans.append((st, en))
     merged: list[tuple[int, int]] = []
     for s0, e0 in sorted(spans):
         if merged and s0 <= merged[-1][1]:
@@ -2120,50 +2132,17 @@ def _code_and_math_spans(text: str) -> list[tuple[int, int]]:
 
 
 def _strip_inline_math_and_currency(s: str) -> str:
-    """Linear O(N) scanner replacing inline LaTeX `$...$` with `math` and currency literals with `curr`."""
+    """Replace inline LaTeX `$...$` with `math` and currency literals with `curr` using `_scan_inline_dollar_spans`."""
+    hits = _scan_inline_dollar_spans(s)
+    if not hits:
+        return s
     out: list[str] = []
-    i = 0
-    n = len(s)
-    while i < n:
-        ch = s[i]
-        if ch == "\\" and i + 1 < n:
-            out.append(s[i:i + 2])
-            i += 2
-            continue
-        if ch == "$":
-            # Scan to next unescaped `$` on the same line
-            j = i + 1
-            while j < n and s[j] != "\n":
-                if s[j] == "\\" and j + 1 < n:
-                    j += 2
-                    continue
-                if s[j] == "$":
-                    break
-                j += 1
-            if j < n and s[j] == "$" and j > i + 1:
-                inner = s[i + 1:j]
-                starts_digit = inner[0].isdigit()
-                next_is_digit = j + 1 < n and s[j + 1].isdigit()
-                is_math = (
-                    not inner[0].isspace()
-                    and not inner[-1].isspace()
-                    and _math_delims_balanced(inner)
-                    and not (starts_digit and next_is_digit)
-                    and not (starts_digit and inner[-1] in "—–,;:/|-*+")
-                    and not (starts_digit and _looks_like_currency_prose(inner))
-                )
-                if is_math:
-                    out.append("math")
-                    i = j + 1
-                    continue
-            # Not valid inline math — check if it is a standalone currency literal
-            m_curr = _CURRENCY_AT_RE.match(s, i)
-            if m_curr and _CURRENCY_PREV_OK_RE.search(s[max(0, i - 4):i]):
-                out.append("curr")
-                i = m_curr.end()
-                continue
-        out.append(ch)
-        i += 1
+    last = 0
+    for st, en, kind in hits:
+        out.append(s[last:st])
+        out.append(kind)
+        last = en
+    out.append(s[last:])
     return "".join(out)
 
 
@@ -2326,11 +2305,6 @@ def _find_unbalanced_markup_with_fp(
                             item["file"] = file_label
                         unbalanced.append((item, (f"table_cell:{issue}", c_s[:60])))
     return unbalanced
-
-
-def find_unbalanced_markup(text: str) -> list[dict]:
-    """Check balanced backticks, parens, brackets, bold `**`, and italic `*` per paragraph."""
-    return [item for item, _ in _find_unbalanced_markup_with_fp(text)]
 
 
 def _find_malformed_md_tables_with_fp(
@@ -2751,8 +2725,13 @@ def main() -> int:
     cites = check_citations(old_text, new_text, refs_text, old_refs_text=old_refs_text)
     xrefs = check_xrefs(old_text, new_text, supp_source, old_supp_text=old_supp_source, old_supp_is_new=is_brand_new_supp)
     acros = check_acronyms(old_text, new_text)
-    old_supp_for_tpl = old_supp_source if (old_supp_source is not None or is_brand_new_supp) else supp_files
-    tpl_chk = check_template_tokens(old_text, new_text, old_supp_files=old_supp_for_tpl, supp_files=supp_files)
+    tpl_chk = check_template_tokens(
+        old_text,
+        new_text,
+        old_supp_files=old_supp_source,
+        supp_files=supp_files,
+        old_supp_is_new=is_brand_new_supp,
+    )
     hyg = check_hygiene(old_text, new_text, is_preflight=is_single_file_mode)
     _hmap = _heading_map(new_text)
     hyg["_first_heading"] = _hmap[0][1] if (len(_hmap) == 1) else ""
@@ -2962,14 +2941,9 @@ def main() -> int:
               f" | mixed UK/US={len(hyg['mixed_uk_us_spelling'])}"
               f" | AI tells={len(hyg['ai_tell_hits'])}"
               f" | unbalanced={len(hyg['markup_unbalanced'])}")
-        if args.preflight and not args.section_check:
-            print("\nRecommended Pass Scope:")
-            print(f"  Pass 1 (sciwrite):   {recs['pass1_sciwrite']}")
-            print(f"  Pass 2 (humanizer):  {recs['pass2_humanizer']}")
-            if recs.get("structure_density_advisory"):
-                print(f"  Structure / density: {recs['structure_density_advisory']}")
+        def _print_density_hotspots(prefix_label: str, trigger_label: str, default_limit: int) -> None:
             if d.get("crowded_sections"):
-                print(f"\nHigh Numeric-Density Sections (>4.5 nums/sent; {len(d['crowded_sections'])} total):")
+                print(f"\n{prefix_label} (>4.5 nums/sent; {len(d['crowded_sections'])} total):")
                 for sec in d["crowded_sections"]:
                     print(
                         f"  - L{sec['line']:3d} {sec['heading'][:55]}: "
@@ -2977,12 +2951,20 @@ def main() -> int:
                         f"({sec['numbers_per_sentence']}/sent), {sec['parens_per_sentence']} parens/sent"
                     )
             if d["dense_trigger_sentences"]:
-                limit = None if args.show_all else 20
+                limit = None if args.show_all else default_limit
                 shown = d["dense_trigger_sentences"][:limit]
                 suffix = "" if len(shown) == len(d["dense_trigger_sentences"]) else f", showing {len(shown)} (pass --show-all for all)"
-                print(f"\nDense Trigger Sentences ({len(d['dense_trigger_sentences'])} total{suffix}):")
+                print(f"\n{trigger_label} ({len(d['dense_trigger_sentences'])} total{suffix}):")
                 for s in shown:
                     print(f"  - L{s['line']:3d} ({s['words']:2d}w, {s['parens']} parens, {s['pvals']} P): {s['preview']}")
+
+        if args.preflight and not args.section_check:
+            print("\nRecommended Pass Scope:")
+            print(f"  Pass 1 (sciwrite):   {recs['pass1_sciwrite']}")
+            print(f"  Pass 2 (humanizer):  {recs['pass2_humanizer']}")
+            if recs.get("structure_density_advisory"):
+                print(f"  Structure / density: {recs['structure_density_advisory']}")
+            _print_density_hotspots("High Numeric-Density Sections", "Dense Trigger Sentences", 20)
         if blockers:
             print("\nBLOCKERS (NEW REGRESSIONS):")
             for b in blockers:
@@ -2995,21 +2977,12 @@ def main() -> int:
             print("\nWARNINGS:")
             for w in warnings:
                 print(f"  [*] {w}")
-        if not args.preflight and d.get("crowded_sections"):
-            print(f"\nRemaining High Numeric-Density Sections (>4.5 nums/sent; {len(d['crowded_sections'])} total):")
-            for sec in d["crowded_sections"]:
-                print(
-                    f"  - L{sec['line']:3d} {sec['heading'][:55]}: "
-                    f"{sec['words']}w, {sec['sentences']} sents, {sec['numbers']} nums "
-                    f"({sec['numbers_per_sentence']}/sent), {sec['parens_per_sentence']} parens/sent"
-                )
-        if not args.preflight and d["dense_trigger_sentences"]:
-            limit = None if args.show_all else 15
-            shown = d["dense_trigger_sentences"][:limit]
-            suffix = "" if len(shown) == len(d["dense_trigger_sentences"]) else f", showing {len(shown)} (pass --show-all for all)"
-            print(f"\nDense Trigger Sentences (>60w, >=4 parens, or >=3 P-vals; {len(d['dense_trigger_sentences'])} total{suffix}):")
-            for s in shown:
-                print(f"  - L{s['line']:3d} ({s['words']:2d}w, {s['parens']} parens, {s['pvals']} P): {s['preview']}")
+        if not args.preflight:
+            _print_density_hotspots(
+                "Remaining High Numeric-Density Sections",
+                "Dense Trigger Sentences (>60w, >=4 parens, or >=3 P-vals)",
+                15,
+            )
 
     return (1 if blockers else 0) if (not args.preflight or args.section_check) else 0
 

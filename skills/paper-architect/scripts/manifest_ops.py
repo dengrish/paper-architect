@@ -17,61 +17,19 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
-import tempfile
-import time
-from contextlib import contextmanager
 from pathlib import Path
-
-try:
-    import fcntl  # type: ignore
-except ImportError:
-    fcntl = None  # type: ignore
-try:
-    import msvcrt  # type: ignore
-except ImportError:
-    msvcrt = None  # type: ignore
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import _pa_shared as ps
 import split_manuscript as sm
 
 
-@contextmanager
 def _manifest_lock(run_dir: Path):
-    run_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = run_dir / ".manifest.lock"
-    with open(lock_path, "a+b") as lf:
-        if fcntl is not None:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        elif msvcrt is not None:
-            lf.seek(0, os.SEEK_END)
-            if lf.tell() == 0:
-                lf.write(b"\0")
-                lf.flush()
-            lf.seek(0)
-            for _ in range(50):
-                try:
-                    msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    time.sleep(0.05)
-            else:
-                msvcrt.locking(lf.fileno(), msvcrt.LK_LOCK, 1)
-        try:
-            yield
-        finally:
-            if fcntl is not None:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-            elif msvcrt is not None:
-                lf.seek(0)
-                try:
-                    msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
+    return ps.file_lock(run_dir / ".manifest.lock", exclusive=True)
 
 
 def _load_manifest(run_dir: Path) -> dict:
@@ -90,30 +48,12 @@ def _save_manifest(run_dir: Path, manifest: dict) -> None:
     manifest["figure_pairing"] = pairing
     manifest["unassigned_legends"] = unassigned
 
-    p = run_dir / "manifest.json"
-    fd, tmp_name = tempfile.mkstemp(dir=run_dir, prefix=".manifest_", suffix=".tmp")
-    os.close(fd)
-    tmp_p = Path(tmp_name)
-    try:
-        tmp_p.write_bytes((json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
-        os.replace(tmp_p, p)
-    except Exception:
-        tmp_p.unlink(missing_ok=True)
-        raise
+    ps.atomic_write_bytes(run_dir / "manifest.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
 
     # Keep context/manuscript_map.md synchronized after every structural mutation
     ctx_dir = run_dir / "context"
     if ctx_dir.is_dir():
-        map_p = ctx_dir / "manuscript_map.md"
-        fd2, tmp_m = tempfile.mkstemp(dir=ctx_dir, prefix=".manuscript_map_", suffix=".tmp")
-        os.close(fd2)
-        tmp_mp = Path(tmp_m)
-        try:
-            tmp_mp.write_bytes(sm.render_manuscript_map(manifest).encode("utf-8"))
-            os.replace(tmp_mp, map_p)
-        except Exception:
-            tmp_mp.unlink(missing_ok=True)
-            raise
+        ps.atomic_write_bytes(ctx_dir / "manuscript_map.md", sm.render_manuscript_map(manifest).encode("utf-8"))
 
 
 def cmd_reorder(run_dir: Path, source_id: str, ordered_ids: list[str]) -> int:
@@ -308,13 +248,84 @@ def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str) -> i
         return 0
 
 
+def cmd_revert_section(run_dir: Path, sec_id: str, force: bool = False) -> int:
+    """
+    Safely restore one section file to its immutable Phase-0 `baseline_sections/` bytes.
+    Guards against silently destroying approved incoming transfers (`transfer_ledger.json`).
+    """
+    with _manifest_lock(run_dir):
+        manifest = _load_manifest(run_dir)
+        sec = next((s for s in manifest.get("sections", []) if s["id"] == sec_id), None)
+        if sec is None:
+            print(f"ERROR: unknown section ID '{sec_id}'.", file=sys.stderr)
+            return 1
+        bsec_rel = sec.get("baseline_section_file")
+        if sec.get("is_new") or not bsec_rel:
+            print(
+                f"ERROR: section '{sec_id}' has no Phase-0 baseline snapshot (new section); cannot revert.",
+                file=sys.stderr,
+            )
+            return 1
+        bsec_path = run_dir / bsec_rel
+        if not bsec_path.is_file():
+            print(f"ERROR: baseline section snapshot missing: {bsec_path}", file=sys.stderr)
+            return 1
+
+        # Guard against breaking approved Transfer Ledger transfers
+        incoming: list[dict] = []
+        outgoing: list[dict] = []
+        ledger_p = run_dir / "transfer_ledger.json"
+        if ledger_p.is_file():
+            ledger = json.loads(ledger_p.read_bytes().decode("utf-8"))
+            for t in ledger.get("transfers", []):
+                if t.get("status") != "approved":
+                    continue
+                if t.get("target_section") == sec_id:
+                    incoming.append(t)
+                if t.get("source_section") == sec_id:
+                    outgoing.append(t)
+
+        if incoming and not force:
+            tids = ", ".join(t["id"] for t in incoming)
+            print(
+                f"ABORT: section '{sec_id}' is the target of approved incoming transfer(s) ({tids}). "
+                f"Blind revert would delete transferred statistics and fail audit_numbers / transfer_ledger. "
+                f"Restore baseline prose + re-insert incoming verbatim_excerpt(s), or pass --force to overwrite anyway.",
+                file=sys.stderr,
+            )
+            return 1
+
+        raw_bytes = bsec_path.read_bytes()
+        sec_path = run_dir / sec["file"]
+        ps.atomic_write_bytes(sec_path, raw_bytes)
+        text = raw_bytes.decode("utf-8")
+        sec["metrics"] = sm.section_metrics(text, sec["role"])
+        sec["preview"] = sm.first_prose_preview(text)
+        _save_manifest(run_dir, manifest)
+
+        # Clear stale passport checkpoint for this reverted section if present
+        if (run_dir / "passport.json").is_file():
+            import passport as pp
+            with pp._passport_lock(run_dir, exclusive=True):
+                pdata = pp.load_passport(run_dir)
+                pdata.get("completed_sections", {}).pop(sec_id, None)
+                pp.save_passport(run_dir, pdata)
+
+        print(f"REVERTED SECTION [{sec_id}]: restored exact baseline bytes from {bsec_rel}")
+        if outgoing:
+            tids = ", ".join(f"{t['id']} ({t['kind']} -> {t['target_section']})" for t in outgoing)
+            print(
+                f"  WARNING: '{sec_id}' had approved outgoing transfer(s): {tids}. "
+                f"Verify no unintended duplication or spelling/glossary drift before re-assembling."
+            )
+        owned_leg = (manifest.get("figure_pairing", {}).get(sec_id) or {}).get("owned_legend_sections") or []
+        if owned_leg:
+            print(f"  NOTE: '{sec_id}' owns legend(s) {owned_leg}; confirm legend-text alignment still holds.")
+        return 0
+
+
 def main() -> int:
-    for _stream in (sys.stdout, sys.stderr):
-        if hasattr(_stream, "reconfigure"):
-            try:
-                _stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+    ps.configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Safe atomic manifest.json mutations for paper-architect.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -340,6 +351,11 @@ def main() -> int:
     p_src.add_argument("--kind", default="supplement", choices=("supplement", "references"))
     p_src.add_argument("--path", required=True, help="Target destination file path on disk")
     p_src.add_argument("--title", default="Supplementary Information")
+
+    p_rev = sub.add_parser("revert-section", help="Safely restore a section to its Phase-0 baseline bytes (transfer-guarded)")
+    p_rev.add_argument("--run-dir", required=True)
+    p_rev.add_argument("--section", required=True, help="Section ID from manifest.json")
+    p_rev.add_argument("--force", action="store_true", help="Revert even if section has approved incoming transfers")
 
     args = ap.parse_args()
     run_dir = Path(args.run_dir).resolve()
@@ -369,6 +385,9 @@ def main() -> int:
 
     if args.cmd == "add-source":
         return cmd_add_source(run_dir, args.kind, Path(args.path), args.title)
+
+    if args.cmd == "revert-section":
+        return cmd_revert_section(run_dir, args.section, force=args.force)
 
     return 0
 

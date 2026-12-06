@@ -12,24 +12,15 @@ Uses `fcntl.flock` + atomic `os.replace()` for concurrency safety.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 import sys
-import tempfile
-import time
-from contextlib import contextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 
-try:
-    import fcntl  # type: ignore
-except ImportError:
-    fcntl = None  # type: ignore
-try:
-    import msvcrt  # type: ignore
-except ImportError:
-    msvcrt = None  # type: ignore
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import _pa_shared as ps
 
 VALID_PHASES = (
     "phase_0_split_done",
@@ -41,7 +32,6 @@ VALID_PHASES = (
     "phase_2_wave2_done",
     "phase_3_coherence_done",
     "phase_3_staged_locked",
-    "phase_4_audit_passed",
     "applied",
 )
 
@@ -54,52 +44,16 @@ NEXT_STEP_HINTS = {
     "phase_2_wave1b_done": "Run Wave 2 (Methods, Supplement, References; skip completed_sections).",
     "phase_2_wave2_done": "Assemble staged files and wake chief-editor for Phase 3 coherence + Reverse Outline diff.",
     "phase_3_coherence_done": "Run approved renumber_manuscript.py (if any), --write-audit-hashes, and stage verify_shadow/.",
-    "phase_3_staged_locked": "Spawn Phase 4 read-only integrity-auditor.",
-    "phase_4_audit_passed": "Run assemble_manuscript.py --apply-staged and generate REVISION_DIFF.md + Final Editorial Report.",
+    "phase_3_staged_locked": "Spawn Phase 4 read-only integrity-auditor (Layers A/B/C), then apply staged outputs.",
     "applied": "Completed! Proceed to /paper-polish using the Final Editorial Report Handoff Block.",
 }
 
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+now_iso = ps.now_iso
+sha256_file = ps.sha256_file
 
 
-@contextmanager
 def _passport_lock(run_dir: Path, exclusive: bool):
-    run_dir.mkdir(parents=True, exist_ok=True)
-    lock_p = run_dir / ".passport.lock"
-    with open(lock_p, "a+b") as lf:
-        if fcntl is not None:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-        elif msvcrt is not None:
-            lf.seek(0, os.SEEK_END)
-            if lf.tell() == 0:
-                lf.write(b"\0")
-                lf.flush()
-            lf.seek(0)
-            for _ in range(50):
-                try:
-                    msvcrt.locking(lf.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    time.sleep(0.05)
-            else:
-                msvcrt.locking(lf.fileno(), msvcrt.LK_LOCK, 1)
-        try:
-            yield
-        finally:
-            if fcntl is not None:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-            elif msvcrt is not None:
-                lf.seek(0)
-                try:
-                    msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
+    return ps.file_lock(run_dir / ".passport.lock", exclusive=exclusive)
 
 
 def default_passport(run_dir: Path) -> dict:
@@ -131,18 +85,7 @@ def load_passport(run_dir: Path) -> dict:
 
 def save_passport(run_dir: Path, data: dict) -> None:
     data["updated_at"] = now_iso()
-    p = run_dir / "passport.json"
-    fd, tmp_name = tempfile.mkstemp(dir=run_dir, prefix=".passport_", suffix=".tmp")
-    tmp_p = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write((json.dumps(data, indent=2) + "\n").encode("utf-8"))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_p, p)
-    except Exception:
-        tmp_p.unlink(missing_ok=True)
-        raise
+    ps.atomic_write_bytes(run_dir / "passport.json", (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
 def init_passport(run_dir: Path) -> dict:
@@ -175,7 +118,10 @@ def cmd_status(run_dir: Path, as_json: bool) -> int:
     else:
         print(f"=== Paper Architect Passport ({run_dir.name}) ===")
         print(f"Phase:      {data['phase']}")
-        print(f"Profile:    venue={data.get('venue') or 'unset'} | archetype={data.get('archetype') or 'unset'} | spelling={data.get('spelling') or 'unset'}")
+        print(
+            f"Profile:    venue={data.get('venue') or 'unset'} | archetype={data.get('archetype') or 'unset'} "
+            f"| spelling={data.get('spelling') or 'unset'} | renumber={data.get('renumber_policy') or 'unset'}"
+        )
         bp_sha = data.get("blueprint_sha256")
         print(f"Blueprint:  {bp_sha[:12] + '...' if bp_sha else 'not locked yet'}")
         print(f"Sections:   {len(completed)}/{len(editable_ids)} editable completed | pending={len(pending)}")
@@ -189,6 +135,10 @@ def cmd_status(run_dir: Path, as_json: bool) -> int:
 
 
 def cmd_verify_resume(run_dir: Path) -> int:
+    passport_p = run_dir / "passport.json"
+    if not passport_p.is_file():
+        print(f"RESUME FAIL: passport.json missing in {run_dir}", file=sys.stderr)
+        return 1
     with _passport_lock(run_dir, exclusive=False):
         data = load_passport(run_dir)
     manifest_p = run_dir / "manifest.json"
@@ -224,6 +174,26 @@ def cmd_verify_resume(run_dir: Path) -> int:
         elif sha256_file(bp_p) != bp_sha:
             issues.append("MASTER_BLUEPRINT.md changed since Gate 2 lock; re-confirm with user before resuming.")
 
+    # Verify checkpointed section files still exist (and match recorded SHA-256 prior to Phase 3/apply)
+    check_section_hashes = (
+        not data.get("applied")
+        and data.get("phase") not in ("phase_3_coherence_done", "phase_3_staged_locked", "applied")
+    )
+    sec_by_id = {s["id"]: s for s in manifest.get("sections", [])}
+    for sid, rec in sorted(data.get("completed_sections", {}).items()):
+        s_meta = sec_by_id.get(sid)
+        if s_meta is None:
+            issues.append(f"Checkpointed section '{sid}' is no longer present in manifest.json.")
+            continue
+        sp = run_dir / s_meta["file"]
+        if not sp.is_file():
+            issues.append(f"Checkpointed section file missing on disk: {sp}")
+        elif check_section_hashes and rec.get("sha256") and sha256_file(sp) != rec["sha256"]:
+            issues.append(
+                f"Checkpointed section '{sid}' modified after mark-section "
+                f"(recorded {rec['sha256'][:12]}..., current {sha256_file(sp)[:12]}...)."
+            )
+
     if issues:
         for iss in issues:
             print(f"RESUME BLOCKED: {iss}", file=sys.stderr)
@@ -234,12 +204,7 @@ def cmd_verify_resume(run_dir: Path) -> int:
 
 
 def main() -> int:
-    for _stream in (sys.stdout, sys.stderr):
-        if hasattr(_stream, "reconfigure"):
-            try:
-                _stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+    ps.configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Resumable checkpoint passport CLI for paper-architect.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -262,11 +227,10 @@ def main() -> int:
     p_sp.add_argument("--renumber-policy", default=None)
     p_sp.add_argument("--blueprint-path", default=None, help="Hash and lock MASTER_BLUEPRINT.md")
     p_sp.add_argument("--renumbered", action="store_true")
-    p_sp.add_argument("--audit-verdict", default=None, choices=("PASS", "FAIL"))
 
-    p_ms = sub.add_parser("mark-section", help="Checkpoint one completed section")
+    p_ms = sub.add_parser("mark-section", help="Checkpoint one or more completed sections")
     p_ms.add_argument("--run-dir", required=True)
-    p_ms.add_argument("--section", required=True, help="Section ID from manifest.json")
+    p_ms.add_argument("--section", required=True, help="Section ID (or comma-separated IDs) from manifest.json")
     p_ms.add_argument("--agent", required=True)
 
     args = ap.parse_args()
@@ -303,8 +267,6 @@ def main() -> int:
                 data["blueprint_sha256"] = sha256_file(bp)
             if args.renumbered:
                 data["renumbered"] = True
-            if args.audit_verdict is not None:
-                data["audit_verdict"] = args.audit_verdict
             if args.phase == "applied":
                 data["applied"] = True
             save_passport(run_dir, data)
@@ -312,26 +274,36 @@ def main() -> int:
         return 0
 
     if args.cmd == "mark-section":
+        sec_ids = [x.strip() for x in args.section.split(",") if x.strip()]
+        if not sec_ids:
+            print("ERROR: --section must specify at least one section ID.", file=sys.stderr)
+            return 1
         manifest_p = run_dir / "manifest.json"
-        sec_sha = None
+        sec_shas: dict[str, str | None] = {}
         if manifest_p.is_file():
             manifest = json.loads(manifest_p.read_bytes().decode("utf-8"))
-            match = next((s for s in manifest.get("sections", []) if s["id"] == args.section), None)
-            if match is None:
-                print(f"ERROR: unknown section ID '{args.section}' (not in manifest.json).", file=sys.stderr)
-                return 1
-            sp = run_dir / match["file"]
-            if sp.is_file():
-                sec_sha = sha256_file(sp)
+            sec_by_id = {s["id"]: s for s in manifest.get("sections", [])}
+            for sid in sec_ids:
+                match = sec_by_id.get(sid)
+                if match is None:
+                    print(f"ERROR: unknown section ID '{sid}' (not in manifest.json).", file=sys.stderr)
+                    return 1
+                sp = run_dir / match["file"]
+                sec_shas[sid] = sha256_file(sp) if sp.is_file() else None
+        else:
+            for sid in sec_ids:
+                sec_shas[sid] = None
         with _passport_lock(run_dir, exclusive=True):
             data = load_passport(run_dir)
-            data.setdefault("completed_sections", {})[args.section] = {
-                "agent": args.agent,
-                "sha256": sec_sha,
-                "updated_at": now_iso(),
-            }
+            ts = now_iso()
+            for sid in sec_ids:
+                data.setdefault("completed_sections", {})[sid] = {
+                    "agent": args.agent,
+                    "sha256": sec_shas[sid],
+                    "updated_at": ts,
+                }
             save_passport(run_dir, data)
-        print(f"CHECKPOINTED SECTION: {args.section} (agent={args.agent})")
+        print(f"CHECKPOINTED SECTION(S): {', '.join(sec_ids)} (agent={args.agent})")
         return 0
 
     return 0

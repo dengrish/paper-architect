@@ -1,13 +1,16 @@
 # Target Venue Structural Profiles & Comp-Bio Archetypes
 
 Select BOTH the **active venue profile** AND the **computational biology paper
-archetype** (plus single spelling variety) at Phase 0 (Gate 1) from user input,
-`FIGURE_SPEC.md`, or local `verify_*.py`. **Hard locks in a local `verify_*.py`
-or explicit user instructions ALWAYS override these defaults.**
+archetype** (plus single UK/US spelling variety — defaulting to the draft's
+dominant variety unless the user requests conversion) at Phase 0 (Gate 1) from
+user input, `FIGURE_SPEC.md`, or local `verify_*.py`. **Hard locks in a local
+`verify_*.py` or explicit user instructions ALWAYS override these defaults.**
 
-When the target venue is unspecified, default to **Nature Portfolio Sister /
-General High-Impact Computational Biology** and flag venue-specific caps as
-advisory.
+Only `coordinator` and `chief-editor` read this full file; `chief-editor`
+pastes ONLY the single active venue row, active archetype, and altitude rule
+into `MASTER_BLUEPRINT.md` §1 so section workers never burn context on other
+journals. When unspecified, default to **Nature Portfolio Sister / General
+High-Impact Computational Biology** and flag caps as advisory.
 
 ---
 
@@ -26,7 +29,6 @@ advisory.
 | **Discussion Style** | 2–4 paras (~500–800w); hourglass + limitations | 2–4 paras (~600–900w) | 1–3 paras (~400–600w); utility + boundaries | 3–5 paras (~700–1,000w) | Brief (2–3 paras) or merged | Dedicated Discussion + **mandatory `### Limitations of the study`** | Dedicated Discussion (~800–1,200w) |
 | **Reference Policy** | ~50 main refs (Methods separate); SI has own bibliography; sequential numbered | ~50–60 main refs; SI own bibliography; sequential numbered | ~50–60 main refs; SI own bibliography; sequential numbered | ~70 main refs; SI own bibliography; sequential numbered | ~40–60 refs; sequential numbered | Flexible; author–year or numbered | Flexible; sequential numbered |
 | **Companion Frontmatter** | Reporting Summary, Source Data | Reporting Summary, Source Data | Reporting Summary, Code/Data Availability | Reporting Summary, Peer Review file | Structured Abstract / One-sentence summary | **Highlights** (3–4 bullets ≤ 85c) + **eTOC blurb** | **Author Summary** + Running Title |
-| **Spelling Policy** | Lock draft's dominant variety at Gate 1 (UK standard for *Nature*, US for *Science*/*Cell* only if user requests conversion) | Same | Same | Same | Same | Same | Same |
 
 ---
 

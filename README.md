@@ -12,23 +12,22 @@
 
 ## How It Works (5 Phases, 2 Human Gates)
 
-1. **Phase 0 — Discovery, Deterministic Split & Gate 1:** Discovers the manuscript bundle (`draft.md`, `SUPPLEMENTARY*.md`, `REFERENCES*.md`, `FIGURE_SPEC.md`, `COVER_LETTER.md`, local `verify_*.py`, and any sibling `*.template.md`), splits into individually owned section files with **byte-exact SHA-256 round-trip verification**, extracts a **Paragraph-Level Reverse Outline** (`MONOLITH >200w`, `1-SENT WALL`, one-off acronym diagnostics), assigns disjoint majority-vote Figure Legend ownership, and initializes a resumable **Material Passport** (`passport.json`).
-2. **Phase 1 — Read-Only Diagnosis, Peer Negotiation & Gate 2:** Specialist section agents (`abstract`, `intro`, `results-1..K`, `discussion`, read-only `supp-curator`) diagnose their sections against computational biology rubrics and propose cross-section moves/promotions/demotions. `chief-editor` synthesizes `MASTER_BLUEPRINT.md` containing:
-   - **6-Point Editorial Desk-Rejection Presentation Screen** (purely structural/presentation)
-   - **Section Word-Budget Allocation Table** (summing within the target venue cap)
+1. **Phase 0 — Discovery, Deterministic Split & Gate 1:** Discovers the manuscript bundle (`draft.md`, `SUPPLEMENTARY*.md`, `REFERENCES*.md`, `FIGURE_SPEC.md`, `COVER_LETTER.md`, local `verify_*.py`, and any sibling `*.template.md`), splits into individually owned section files with **byte-exact SHA-256 round-trip verification** and immutable per-section baselines (`baseline_sections/`), extracts a **Paragraph-Level Reverse Outline** (`MONOLITH >200w`, `1-SENT WALL`, one-off acronym diagnostics), assigns disjoint majority-vote Figure Legend ownership, and initializes a resumable **Material Passport** (`passport.json`).
+2. **Phase 1 — Read-Only Diagnosis, Peer Negotiation & Gate 2:** Specialist section agents (`abstract`, `intro`, `results-1..K`, `discussion`, read-only `supp-curator`) diagnose their sections against computational biology rubrics and propose cross-section moves/promotions/demotions. `chief-editor` synthesizes a lean 4-section `MASTER_BLUEPRINT.md` containing:
+   - **Active Venue Row, Archetype & Altitude** (injecting only the active journal's caps so workers skip irrelevant journals)
+   - **Section Word-Budget Allocation & Subheading Spine** (with exceptions-only Desk-Reject Presentation flags)
    - **Author-Locked Canonical Glossary & Claim-Strength Boundaries**
-   - **Claim ↔ Figure Panel ↔ Core Control/Caveat ↔ Supplement Coverage Matrix**
-   - **Venue Altitude & Anti-Defensive Calibration** + **Transfer Ledger** (`transfer_ledger.json`)
-3. **Phase 2 — Phased Restructuring & Integrated `scidedense`:** Executes approved edits in strict narrative dependency waves (`Wave 1A: Results` → `Wave 1B: Abstract / Intro / Discussion` → `Wave 2: Methods / Supplement / References`), pulling cross-section transfers strictly from immutable verbatim excerpts and checkpointing every completed section in `passport.json`.
-4. **Phase 3 — Staged Assembly, Overseer Coherence & Approved Renumbering:** Reassembles into staged `assembled/` files (never touching live files yet), generates `reverse_outline_diff.md`, runs `chief-editor` global coherence + read-only `COVER_LETTER.md` / `FIGURE_SPEC.md` Companion Sync checks, runs optional bijection-verified sequential citation & Supplementary Note renumbering (`renumber_manuscript.py`), and locks staged audit hashes + `verify_shadow/`.
-5. **Phase 4 — Independent Audit, Editorial Improvement Review & Safe Staged Apply:** A fresh read-only `integrity-auditor` runs **Layer A** deterministic gates (`audit_numbers.py --strict-architect`, `check_integrity.py` including `{{placeholder}}` template conservation, `transfer_ledger.py verify --assembled`, local `verify_*.py`), **Layer B** adversarial mistake audit, and **Layer C** Before → After Editorial Improvement & Anti-Churn Review (1–5 presentation ratings across 5 axes, per-section `IMPROVED` / `NEUTRAL` / `REGRESSED` verdicts with a net-regression revert trigger, and top concrete wins saved to `FINAL_REVIEW.md`). Only after `AUDIT-PASS` does `assemble_manuscript.py --apply-staged --write-revision-diff` atomically apply the exact audited bytes and export a coauthor-friendly **`REVISION_DIFF.md`** with `FINAL_REVIEW.md` embedded at the top.
+   - **Structural Actions, Figure Advisories & Transfer Ledger** (`transfer_ledger.json`)
+3. **Phase 2 — Phased Restructuring & Integrated `scidedense`:** Executes approved edits in strict narrative dependency waves (`Wave 1A: Results` → `Wave 1B: Abstract / Intro / Discussion` → `Wave 2: Methods / Supplement / References`), pulling cross-section transfers strictly from immutable verbatim excerpts.
+4. **Phase 3 — Staged Assembly, Overseer Coherence & Approved Renumbering:** Reassembles into staged `assembled/` files (never touching live files yet), generates `reverse_outline_diff.md`, runs `chief-editor` global coherence, runs optional bijection-verified sequential citation & Supplementary Note renumbering (`renumber_manuscript.py`, auto-skipping Supplements with independent `## References`), and locks staged audit hashes + `verify_shadow/`.
+5. **Phase 4 — Independent Audit, Anti-Churn Review & Safe Staged Apply:** A fresh read-only `integrity-auditor` runs **Layer A** deterministic gates (`audit_numbers.py --strict-architect`, `check_integrity.py` including `{{placeholder}}` template conservation, `transfer_ledger.py verify --assembled`, local `verify_*.py`), **Layer B** adversarial mistake audit, and **Layer C** Before → After Anti-Churn & Improvement Review (per-section `IMPROVED` / `NEUTRAL` / `REGRESSED` verdicts with transfer-safe `manifest_ops.py revert-section` rollback and top concrete wins saved to `FINAL_REVIEW.md`). Only after `AUDIT-PASS` does `assemble_manuscript.py --apply-staged --write-revision-diff` atomically apply the exact audited bytes and export a coauthor-friendly **`REVISION_DIFF.md`** with `FINAL_REVIEW.md` and Companion Sync Check embedded.
 
 ---
 
 ## Core Guarantees
 
 - **Assumed-Correct Findings Contract:** Never critiques statistical validity, reruns analyses, invents missing parameters/citations, or alters empirical numbers, signs, tests, or claim strength. Genuine cross-section numeric conflicts are left untouched and logged as `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`.
-- **Zero-Dependency Cross-Platform Python Tooling:** All 8 scripts in `skills/paper-architect/scripts/` use only the Python 3.10+ standard library (POSIX `fcntl` / Windows `msvcrt` concurrency locks, atomic `os.replace()` writes, raw-byte CRLF/LF & UTF-8 BOM preservation). Tested on Linux, macOS, and Windows.
+- **Zero-Dependency Cross-Platform Python Tooling:** All scripts in `skills/paper-architect/scripts/` use only the Python 3.10+ standard library (shared `_pa_shared.py` for POSIX `fcntl` / Windows `msvcrt` locks, atomic `os.replace()` writes, and BOM/YAML/fence-safe Markdown scanning; `audit_numbers.py` & `check_integrity.py` paired as standalone verification scripts). Tested on Linux, macOS, and Windows.
 - **100% Lossless Transfer Ledger & Conservation:** Every `move`, `demote_to_supp`, `promote_to_main`, or `copy_promote` is tracked by `T-ID` (`SENT` + `RECEIVED`) with exact target-section numeric & `{{placeholder}}` multiplicity verification.
 - **Template-Generated Manuscript Support:** Detects sibling `*.template.md` sources and enforces 100% `{{placeholder}}` conservation (zero dropped, typo'd, fabricated, or unclosed tokens).
 - **Resumable Multi-Session Runs:** Interrupt and resume large 20–50+ section manuscripts via `passport.py verify-resume` + `passport.py status`, detecting any external edits to live files or `MASTER_BLUEPRINT.md`.
@@ -81,16 +80,17 @@ paper-architect/
     │       ├── references.md
     │       └── tables_backmatter.md
     ├── scripts/                               # Stdlib-only deterministic Python CLI suite
+    │   ├── _pa_shared.py                      # Shared locks, atomic I/O & BOM/YAML/fence line scanner
     │   ├── split_manuscript.py                # Fence/YAML/blockquote-safe splitter + Reverse Outline
     │   ├── assemble_manuscript.py             # Staged apply, verify_shadow staging & REVISION_DIFF.md
-    │   ├── manifest_ops.py                    # Atomic reorder / add-section / add-source + map refresh
+    │   ├── manifest_ops.py                    # Atomic reorder / add-section / add-source / revert-section
     │   ├── transfer_ledger.py                 # Flock-safe cross-section transfer tracker & verifier
     │   ├── passport.py                        # Resumable checkpoint state & external-tamper guard
     │   ├── renumber_manuscript.py             # Bijection-verified citation & Supplementary Note renumberer
     │   ├── audit_numbers.py                   # Numeric conservation & --strict-architect mutation blocker
     │   └── check_integrity.py                 # Citations, xrefs, markup, tables, {{placeholders}} & hygiene
     └── tests/
-        └── test_paper_architect_scripts.py    # 10-suite automated regression test suite
+        └── test_paper_architect_scripts.py    # 11-suite automated regression test suite
 ```
 
 ---

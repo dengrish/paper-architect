@@ -22,7 +22,6 @@ Hard guarantees:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import shutil
@@ -33,6 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import _pa_shared as ps
 import check_integrity as ci
 
 H2_RE = re.compile(r"^##\s+(.+?)\s*$")
@@ -69,7 +69,7 @@ FIGSPEC_ED_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 INLINE_CAPTION_RE = re.compile(
-    r"^(?:\*{1,2}|_{1,2})(?:(?:Extended\s+Data|ED|Supplementary|Supp\.?)\s+)?(?:Fig(?:ure)?\.?|Table)\s+S?\d+\b",
+    r"^(?:\*{1,2}|_{1,2})(?:(?:Extended\s+Data|ED|Supplementary|Supp\.?)\s+)?(?:Fig(?:ure)?\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,2}|_{1,2})?\s*[.:|—–]",
     re.IGNORECASE,
 )
 TEMPLATE_FIG_LINE_RE = re.compile(
@@ -77,21 +77,11 @@ TEMPLATE_FIG_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
-
-def read_utf8_exact(path: Path) -> str:
-    return path.read_bytes().decode("utf-8")
-
-
-def write_utf8_exact(path: Path, text: str) -> None:
-    path.write_bytes(text.encode("utf-8"))
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    return sha256_bytes(path.read_bytes())
+read_utf8_exact = ps.read_utf8_exact
+write_utf8_exact = ps.write_utf8_exact
+sha256_bytes = ps.sha256_bytes
+sha256_file = ps.sha256_file
+_yaml_frontmatter_end_line = ps.yaml_frontmatter_end_line
 
 
 def slugify(text: str, max_len: int = 36) -> str:
@@ -100,45 +90,6 @@ def slugify(text: str, max_len: int = 36) -> str:
     if not cleaned:
         cleaned = "section"
     return cleaned[:max_len].rstrip("_") or "section"
-
-
-def _yaml_frontmatter_end_line(lines: list[str]) -> int:
-    """Return 0-based line index immediately AFTER leading YAML frontmatter, or 0 if none."""
-    if not lines:
-        return 0
-    if not re.match(r"^---[ \t]*\r?$", lines[0].lstrip("\ufeff")):
-        return 0
-    for idx in range(1, len(lines)):
-        if re.match(r"^(?:---|\.\.\.)[ \t]*\r?$", lines[idx]):
-            return idx + 1
-    return 0
-
-
-def _update_html_comment_state(line_no_eol: str, in_comment: bool) -> tuple[bool, bool]:
-    """
-    Update multi-line HTML comment state on a line (masking inline code spans first).
-    Returns (line_is_inside_comment_for_heading_skip, new_in_comment_state).
-    """
-    masked = ci._mask_inline_code(line_no_eol)
-    pos = 0
-    cur = in_comment
-    started_in_comment = in_comment
-    while pos < len(masked):
-        if cur:
-            end_i = masked.find("-->", pos)
-            if end_i == -1:
-                return True, True
-            cur = False
-            pos = end_i + 3
-        else:
-            st_i = masked.find("<!--", pos)
-            if st_i == -1:
-                break
-            cur = True
-            pos = st_i + 4
-    # If the line starts with an HTML comment (or was already inside one), skip headings on it
-    skip = started_in_comment or masked.lstrip().startswith("<!--")
-    return skip, cur
 
 
 def classify_h2(heading: str) -> str:
@@ -191,23 +142,7 @@ def scan_headings(lines: list[str], level: int, skip_yaml: bool = False) -> list
     """Return list of (0-based line_idx, heading_text) for headings of exact `level`, skipping YAML, fences, and HTML comments."""
     pat = H2_RE if level == 2 else H3_RE
     results: list[tuple[int, str]] = []
-    start_idx = _yaml_frontmatter_end_line(lines) if skip_yaml else 0
-    fence_char: str | None = None
-    in_comment = False
-
-    for idx in range(start_idx, len(lines)):
-        s = lines[idx].rstrip("\r\n")
-        if idx == 0:
-            s = s.lstrip("\ufeff")
-        if in_comment:
-            _, in_comment = _update_html_comment_state(s, True)
-            continue
-        toggled, fence_char = ci._fence_toggle(s, fence_char)
-        if toggled or fence_char is not None:
-            continue
-        skip_comment, in_comment = _update_html_comment_state(s, False)
-        if skip_comment:
-            continue
+    for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=skip_yaml):
         m_h = pat.match(s)
         if m_h:
             results.append((idx, re.sub(r"\s+#+\s*$", "", m_h.group(1).strip())))
@@ -244,22 +179,7 @@ def split_legend_block(
     Groups adjacent `![Fig. K](...)` and `**Fig. K.**` referring to the exact same item_key.
     """
     starts: list[tuple[int, str, bool]] = []
-    fence_char: str | None = None
-    in_comment = False
-
-    for idx, raw in enumerate(lines):
-        s = raw.rstrip("\r\n")
-        if idx == 0:
-            s = s.lstrip("\ufeff")
-        if in_comment:
-            _, in_comment = _update_html_comment_state(s, True)
-            continue
-        toggled, fence_char = ci._fence_toggle(s, fence_char)
-        if toggled or fence_char is not None:
-            continue
-        skip_comment, in_comment = _update_html_comment_state(s, False)
-        if skip_comment:
-            continue
+    for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=False):
         parsed = _parse_legend_marker(s, default_ed=default_ed)
         if parsed:
             item_key, is_table = parsed
@@ -334,27 +254,11 @@ def _safe_body_density(text: str, role: str) -> dict:
 def _strip_blockquotes_and_fences(text: str) -> str:
     """Return text with YAML frontmatter, code fences, HTML comments, and Markdown `>` blockquotes removed."""
     lines = text.splitlines(keepends=True)
-    start_idx = _yaml_frontmatter_end_line(lines)
-    fence_char: str | None = None
-    in_comment = False
     kept: list[str] = []
-    for idx in range(start_idx, len(lines)):
-        raw = lines[idx]
-        if idx == 0:
-            raw = raw.lstrip("\ufeff")
-        s = raw.strip()
-        if in_comment:
-            _, in_comment = _update_html_comment_state(raw, True)
+    for idx, raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+        if s.strip().startswith(">"):
             continue
-        toggled, fence_char = ci._fence_toggle(raw, fence_char)
-        if toggled or fence_char is not None:
-            continue
-        skip_comment, in_comment = _update_html_comment_state(raw, False)
-        if skip_comment:
-            continue
-        if s.startswith(">"):
-            continue
-        kept.append(raw)
+        kept.append(raw.lstrip("\ufeff") if idx == 0 else raw)
     return "".join(kept)
 
 
@@ -450,20 +354,8 @@ def section_metrics(text: str, role: str) -> dict:
 
 def first_prose_preview(text: str, max_chars: int = 200) -> str:
     lines = text.splitlines()
-    start_idx = _yaml_frontmatter_end_line(lines)
-    fence_char: str | None = None
-    in_comment = False
-    for idx in range(start_idx, len(lines)):
-        s = lines[idx].strip()
-        if in_comment:
-            _, in_comment = _update_html_comment_state(s, True)
-            continue
-        toggled, fence_char = ci._fence_toggle(s, fence_char)
-        if toggled or fence_char is not None:
-            continue
-        skip_comment, in_comment = _update_html_comment_state(s, False)
-        if skip_comment:
-            continue
+    for _idx, _raw, s_line in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+        s = s_line.strip()
         if not s or s.startswith("#") or s.startswith("|") or ci._HR_RE.match(s):
             continue
         s = re.sub(r"\s+", " ", s)
@@ -478,21 +370,7 @@ def slice_figure_spec(spec_path: Path, ctx_dir: Path) -> dict[str, str]:
     fig_map: dict[str, str] = {}
 
     markers: list[tuple[int, str]] = []
-    fence_char: str | None = None
-    in_comment = False
-    for idx, raw in enumerate(lines):
-        s = raw.rstrip("\r\n")
-        if idx == 0:
-            s = s.lstrip("\ufeff")
-        if in_comment:
-            _, in_comment = _update_html_comment_state(s, True)
-            continue
-        toggled, fence_char = ci._fence_toggle(s, fence_char)
-        if toggled or fence_char is not None:
-            continue
-        skip_comment, in_comment = _update_html_comment_state(s, False)
-        if skip_comment:
-            continue
+    for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=False):
         m_main = FIGSPEC_MAIN_RE.match(s)
         if m_main:
             markers.append((idx, f"Fig. {m_main.group(1)}"))
@@ -627,20 +505,28 @@ def split_draft_file(draft_path: Path, sec_dir: Path, alloc: _UniqueAllocator) -
             add_sec("abstract", "01_abstract.md", "abstract", h2_title, h2_idx, block_end, True)
         elif role == "intro":
             add_sec("intro", "02_introduction.md", "intro", h2_title, h2_idx, block_end, True)
-        elif role == "results":
-            is_combined = bool(re.search(r"results\s+and\s+discussion", h2_title, re.IGNORECASE))
+        elif role in ("results", "methods"):
+            is_results = role == "results"
+            is_combined = is_results and bool(re.search(r"results\s+and\s+discussion", h2_title, re.IGNORECASE))
+            extra_flag = {"combined_results_discussion": True} if is_combined else None
+            file_pfx = "03_results" if is_results else "05_methods"
             h3s = scan_headings(block_lines, level=3)
             if not h3s:
-                results_sub_counter += 1
+                if is_results:
+                    results_sub_counter += 1
+                    sub_n = results_sub_counter
+                else:
+                    methods_sub_counter += 1
+                    sub_n = methods_sub_counter
                 add_sec(
-                    f"results_{results_sub_counter:02d}",
-                    f"03_results_{results_sub_counter:02d}_{slugify(h2_title)}.md",
-                    "results",
+                    f"{role}_{sub_n:02d}",
+                    f"{file_pfx}_{sub_n:02d}_{slugify(h2_title)}.md",
+                    role,
                     h2_title,
                     h2_idx,
                     block_end,
                     True,
-                    extra={"combined_results_discussion": is_combined} if is_combined else None,
+                    extra=extra_flag,
                 )
             else:
                 pre_lines = block_lines[: h3s[0][0]]
@@ -648,70 +534,34 @@ def split_draft_file(draft_path: Path, sec_dir: Path, alloc: _UniqueAllocator) -
                     l.strip() and not l.startswith("#") and not ci._HR_RE.match(l.strip()) for l in pre_lines
                 )
                 add_sec(
-                    "results_00_header",
-                    "03_results_00_header.md",
-                    "results_header",
+                    f"{role}_00_header",
+                    f"{file_pfx}_00_header.md",
+                    f"{role}_header",
                     f"{h2_title} (header)",
                     h2_idx,
                     h2_idx + h3s[0][0],
                     editable=has_pre_prose,
                 )
                 for k, (h3_rel, h3_title) in enumerate(h3s, start=1):
-                    results_sub_counter += 1
+                    if is_results:
+                        results_sub_counter += 1
+                        sub_n = results_sub_counter
+                    else:
+                        methods_sub_counter += 1
+                        sub_n = methods_sub_counter
                     h3_end_rel = h3s[k][0] if k < len(h3s) else len(block_lines)
-                    slug = slugify(h3_title)
                     add_sec(
-                        f"results_{results_sub_counter:02d}",
-                        f"03_results_{results_sub_counter:02d}_{slug}.md",
-                        "results",
+                        f"{role}_{sub_n:02d}",
+                        f"{file_pfx}_{sub_n:02d}_{slugify(h3_title)}.md",
+                        role,
                         h3_title,
                         h2_idx + h3_rel,
                         h2_idx + h3_end_rel,
                         True,
-                        extra={"combined_results_discussion": is_combined} if is_combined else None,
+                        extra=extra_flag,
                     )
         elif role == "discussion":
             add_sec("discussion", "04_discussion.md", "discussion", h2_title, h2_idx, block_end, True)
-        elif role == "methods":
-            h3s = scan_headings(block_lines, level=3)
-            if not h3s:
-                methods_sub_counter += 1
-                add_sec(
-                    f"methods_{methods_sub_counter:02d}",
-                    f"05_methods_{methods_sub_counter:02d}_{slugify(h2_title)}.md",
-                    "methods",
-                    h2_title,
-                    h2_idx,
-                    block_end,
-                    True,
-                )
-            else:
-                pre_lines = block_lines[: h3s[0][0]]
-                has_pre_prose = any(
-                    l.strip() and not l.startswith("#") and not ci._HR_RE.match(l.strip()) for l in pre_lines
-                )
-                add_sec(
-                    "methods_00_header",
-                    "05_methods_00_header.md",
-                    "methods_header",
-                    f"{h2_title} (header)",
-                    h2_idx,
-                    h2_idx + h3s[0][0],
-                    editable=has_pre_prose,
-                )
-                for k, (h3_rel, h3_title) in enumerate(h3s, start=1):
-                    methods_sub_counter += 1
-                    h3_end_rel = h3s[k][0] if k < len(h3s) else len(block_lines)
-                    slug = slugify(h3_title)
-                    add_sec(
-                        f"methods_{methods_sub_counter:02d}",
-                        f"05_methods_{methods_sub_counter:02d}_{slug}.md",
-                        "methods",
-                        h3_title,
-                        h2_idx + h3_rel,
-                        h2_idx + h3_end_rel,
-                        True,
-                    )
         elif role in ("figure_legends_main", "figure_legends_ed"):
             default_ed = role == "figure_legends_ed"
             chunks = split_legend_block(block_lines, default_ed=default_ed)
@@ -1122,9 +972,6 @@ def _extract_outline_blocks(text: str) -> list[tuple[str, str]]:
     skipping YAML, code fences, HTML comments, headings, tables, images, `{{compfig:...}}`, and inline captions.
     """
     lines = text.splitlines()
-    start_idx = _yaml_frontmatter_end_line(lines)
-    fence_char: str | None = None
-    in_comment = False
     blocks: list[tuple[str, str]] = []
     buf: list[str] = []
     cur_kind: str | None = None
@@ -1145,23 +992,12 @@ def _extract_outline_blocks(text: str) -> list[tuple[str, str]]:
             return
         blocks.append((kind, joined))
 
-    for idx in range(start_idx, len(lines)):
-        raw = lines[idx]
-        if idx == 0:
-            raw = raw.lstrip("\ufeff")
-        s = raw.strip()
-        if in_comment:
-            _, in_comment = _update_html_comment_state(raw, True)
+    prev_idx: int | None = None
+    for idx, raw, s_clean in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+        if prev_idx is not None and idx != prev_idx + 1:
             flush()
-            continue
-        toggled, fence_char = ci._fence_toggle(raw, fence_char)
-        if toggled or fence_char is not None:
-            flush()
-            continue
-        skip_comment, in_comment = _update_html_comment_state(raw, False)
-        if skip_comment:
-            flush()
-            continue
+        prev_idx = idx
+        s = s_clean.strip()
         if (
             not s
             or s.startswith("#")
@@ -1178,7 +1014,7 @@ def _extract_outline_blocks(text: str) -> list[tuple[str, str]]:
                 cur_kind = "blockquote"
             buf.append(re.sub(r"^>\s?", "", s))
             continue
-        if ci.LIST_ITEM_RE.match(raw):
+        if ci.LIST_ITEM_RE.match(s_clean):
             flush()
             cur_kind = "para"
             buf.append(s)
@@ -1197,24 +1033,8 @@ def _extract_prose_paragraphs(text: str) -> list[str]:
 
 
 def _extract_h1_title(text: str) -> str | None:
-    lines = text.splitlines()
-    start_idx = _yaml_frontmatter_end_line(lines)
-    fence_char: str | None = None
-    in_comment = False
-    for idx in range(start_idx, len(lines)):
-        raw = lines[idx]
-        if idx == 0:
-            raw = raw.lstrip("\ufeff")
-        if in_comment:
-            _, in_comment = _update_html_comment_state(raw, True)
-            continue
-        toggled, fence_char = ci._fence_toggle(raw, fence_char)
-        if toggled or fence_char is not None:
-            continue
-        skip_comment, in_comment = _update_html_comment_state(raw, False)
-        if skip_comment:
-            continue
-        m = re.match(r"^#\s+(.+?)\s*$", raw.rstrip("\r\n"))
+    for _idx, _raw, s in ps.iter_markdown_lines(text.splitlines(), ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+        m = re.match(r"^#\s+(.+?)\s*$", s)
         if m:
             return re.sub(r"\s+#+\s*$", "", m.group(1).strip())
     return None
@@ -1289,12 +1109,7 @@ def extract_reverse_outline(sections: list[dict], run_dir: Path) -> str:
 
 
 def main() -> int:
-    for _stream in (sys.stdout, sys.stderr):
-        if hasattr(_stream, "reconfigure"):
-            try:
-                _stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+    ps.configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Deterministic Markdown manuscript splitter for paper-architect.")
     ap.add_argument("--draft", required=True, help="Path to main manuscript Markdown file")
     ap.add_argument("--supp", action="append", default=[], help="Companion supplementary Markdown file(s)")
@@ -1407,7 +1222,16 @@ def main() -> int:
             "preview": first_prose_preview(refs_text),
         })
 
-    # 4. Read-only FIGURE_SPEC slicing
+    # 4. Snapshot immutable per-section baselines for safe Phase-4 section revert (`manifest_ops.py revert-section`)
+    base_sec_dir = out_dir / "baseline_sections"
+    base_sec_dir.mkdir(parents=True, exist_ok=True)
+    for s in all_sections:
+        sec_src = out_dir / s["file"]
+        bsec_name = Path(s["file"]).name
+        shutil.copy2(sec_src, base_sec_dir / bsec_name)
+        s["baseline_section_file"] = f"baseline_sections/{bsec_name}"
+
+    # 5. Read-only FIGURE_SPEC slicing
     figspec_map: dict[str, str] = {}
     figspec_resolved = None
     if args.figure_spec:
