@@ -1,0 +1,1155 @@
+#!/usr/bin/env python3
+"""Comprehensive regression test suite for `paper-architect` and revised `paper-polish`."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PA_SKILL_DIR = Path(__file__).resolve().parents[1]
+PA_SCRIPTS = PA_SKILL_DIR / "scripts"
+PA_REFS = PA_SKILL_DIR / "references"
+PP_SKILL_DIR = Path.home() / ".gemini/config/skills/paper-polish"
+PP_SCRIPTS = PP_SKILL_DIR / "scripts"
+
+
+def run_py(script: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(script), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+SYNTHETIC_DRAFT = """---
+title: Synthetic Computational Biology Study
+tags: [2, 1]
+---
+
+# Phage receptor architecture governs host range
+
+## Abstract
+
+Bacteriophages shape microbial ecosystems across biomes [1]. Here we show that receptor-binding protein (RBP) folding predicts host family with 84.2% accuracy across 12,400 genomes (Fig. 1a) [2].
+
+## Introduction
+
+Phage–host interactions remain difficult to predict from sequence alone [1, 3]. However, structural determinants across taxonomic scales remain unresolved.
+
+<!--
+## Commented Out Heading That Must Not Split
+-->
+
+## Results
+
+### Structural embeddings outperform sequence homology
+
+Across 12,400 phage genomes, protein language model (PLM) embeddings achieved 84.2% accuracy (95% CI [82.1%, 86.3%], *P* = 1.4 × 10⁻¹², *n* = 1,240; replicate B: 83.7%, *P* = 2.1 × 10⁻¹¹; replicate C: 82.9%, *P* = 4.8 × 10⁻¹⁰; sensitivity threshold 0.0089; Fig. 1a, b; Extended Data Fig. 1; Supplementary Note 1) [2, 4–5].
+
+```python
+## Fake heading inside fenced code block
+# Must not trigger split [9]
+x = [1, 2]
+```
+
+### Receptor-binding swaps explain cross-genus jumps
+
+Chimaeric tail swaps accounted for 61.5% of recent host jumps (18 of 29 clades, *P* = 0.0031, Fig. 2a; Supplementary Note 2) [6].
+
+## Discussion
+
+Our results establish structural receptor modularity as a primary axis of phage host range [1, 6].
+
+### Limitations
+
+Sampling remains biased toward *Pseudomonadota* isolates.
+
+## Methods
+
+### Viral genome curation
+
+We filtered 12,400 genomes at >=90% completeness [1].
+
+### Protein language model evaluation
+
+We evaluated frozen embeddings using 5-fold cluster cross-validation (`alpha = 0.01`, interval `[0.05, 0.10]`, ``foo `bar` [2]``) and scored $x[2] + y[1]$ with $$A[2, 1] = 0$$ [2]. Median latency across cohorts 15.0 ms [12, 18].
+
+## Data availability
+
+Data are deposited in [Zenodo][2] (see [archive](https://example.org/data/1)).
+
+[2]: https://zenodo.org/record/12345
+
+## Main Figure Legends
+
+**Fig. 1 | Structural embeddings outperform homology.** **a**, Cross-family accuracy across 12,400 genomes. **b**, Replicate consistency.
+
+**Fig. 2 | Receptor-binding swaps across jumps.** **a**, Tail chimaerism across 29 clades.
+
+## Extended Data Figure Legends
+
+**Extended Data Fig. 1 | Quality control and provenance.** **a**, Genome completeness distribution.
+"""
+
+SYNTHETIC_SUPP = """# Supplementary Information
+
+## Supplementary Table 1 | Cohort summary
+
+| Cohort | Genomes | Accuracy (%) |
+|---|---:|---:|
+| Discovery | 12,400 | 84.2% |
+| Held-out | 1,240 | 83.7% |
+| External | 500 | 91.5% |
+
+## Supplementary Note 1 | Replicate sensitivity analyses
+
+Initial sensitivity analyses confirmed stable performance across thresholds (threshold 0.00891) [2].
+
+## Supplementary Note 2 | Tail chimaerism clade catalog
+
+Detailed breakdown of all 29 host-jump clades [6].
+
+## Supplementary Note 3 | Unmentioned archival verification
+
+Additional unmentioned control record.
+"""
+
+SYNTHETIC_REFS = """# References
+
+1. Alpha, A. Ecosystem roles of bacteriophages. Nature 600, 1–10 (2024).
+2. Beta, B. Protein language models for viral genomics. Nat. Methods 21, 11–20 (2024).
+3. Gamma, G. Sequence homology limits in viromics. PLOS Comput. Biol. 20, e101 (2024).
+4. Delta, D. Statistical calibration of genomic classifiers. Bioinformatics 40, 100 (2024).
+5. Epsilon, E. Cross-validation under phylogenetic structure. Genome Biol. 25, 50 (2024).
+6. Zeta, Z. Tail fibre recombination in bacteriophages. Cell 187, 200–215 (2024).
+7. Eta, E. Uncited reference entry preserved cleanly. Science 380, 10 (2023).
+"""
+
+SYNTHETIC_FIGSPEC = """# Figure Specification
+
+## Visual Standards
+Use Okabe–Ito palettes.
+
+### Fig. 1 | Structural embeddings outperform homology (panels a–b)
+- **1a**: Accuracy bars across 12,400 genomes.
+- **1b**: Replicate scatter.
+
+### Fig. 2 | Receptor-binding swaps across jumps (panel a)
+- **2a**: Clade fraction bar chart.
+
+---
+
+## Extended Data Figures
+
+- **ED Fig. 1 | Quality control:** Completeness histogram.
+"""
+
+
+class TestPaperArchitectHardened(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="pa_hard_test_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_synthetic_bundle(self, crlf: bool = False) -> dict[str, Path]:
+        bdir = self.tmp / ("bundle_crlf" if crlf else "bundle")
+        bdir.mkdir(exist_ok=True)
+        eol_fn = (lambda s: s.replace("\n", "\r\n")) if crlf else (lambda s: s)
+        paths = {
+            "draft": bdir / "draft.md",
+            "supp": bdir / "SUPPLEMENTARY.md",
+            "refs": bdir / "REFERENCES.md",
+            "figspec": bdir / "FIGURE_SPEC.md",
+        }
+        paths["draft"].write_bytes(eol_fn(SYNTHETIC_DRAFT).encode("utf-8"))
+        paths["supp"].write_bytes(eol_fn(SYNTHETIC_SUPP).encode("utf-8"))
+        paths["refs"].write_bytes(eol_fn(SYNTHETIC_REFS).encode("utf-8"))
+        paths["figspec"].write_bytes(eol_fn(SYNTHETIC_FIGSPEC).encode("utf-8"))
+        return paths
+
+    # 1. Packaging, rubrics, links & script zero-drift
+    def test_packaging_rubrics_and_script_sync(self) -> None:
+        expected_refs = [
+            "editorial_protocol.md",
+            "scidedense_rules.md",
+            "venue_profiles.md",
+            "sections/abstract.md",
+            "sections/introduction.md",
+            "sections/results.md",
+            "sections/discussion.md",
+            "sections/methods.md",
+            "sections/supplement.md",
+            "sections/references.md",
+            "sections/tables_backmatter.md",
+        ]
+        for rel in expected_refs:
+            p = PA_REFS / rel
+            self.assertTrue(p.is_file() and p.stat().st_size > 400, msg=f"Missing/empty reference: {p}")
+
+        # Every relative markdown link in SKILL.md must resolve on disk
+        skill_txt = (PA_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        for m in re.finditer(r"\]\(\./([^)]+)\)", skill_txt):
+            target = PA_SKILL_DIR / m.group(1)
+            self.assertTrue(target.is_file(), msg=f"Broken link in paper-architect/SKILL.md: ./{m.group(1)}")
+
+        # introduction.md example must NOT contain self-contradictory em dashes
+        intro_txt = (PA_REFS / "sections/introduction.md").read_text(encoding="utf-8")
+        self.assertNotIn("scales—or", intro_txt)
+        self.assertNotIn("confounding—remains", intro_txt)
+
+        # When local /paper-polish is installed alongside this plugin, verify shared scripts stay byte-identical
+        if PP_SCRIPTS.is_dir():
+            for name in ("audit_numbers.py", "check_integrity.py"):
+                self.assertEqual(
+                    sha256(PA_SCRIPTS / name),
+                    sha256(PP_SCRIPTS / name),
+                    msg=f"Script drift detected between paper-architect and paper-polish: {name}",
+                )
+
+        # New scripts & 6-pattern rubric wiring checks
+        self.assertTrue((PA_SCRIPTS / "passport.py").is_file())
+        vp_txt = (PA_REFS / "venue_profiles.md").read_text(encoding="utf-8")
+        ep_txt = (PA_REFS / "editorial_protocol.md").read_text(encoding="utf-8")
+        self.assertIn("Altitude Calibration & Anti-Defensive Writing Check", vp_txt)
+        self.assertIn("Author-Locked Canonical Glossary", ep_txt)
+        self.assertIn("Coverage Matrix", ep_txt)
+        self.assertIn("reverse_outline_diff.md", skill_txt)
+        self.assertIn("--write-revision-diff", skill_txt)
+        self.assertIn("passport.py", skill_txt)
+        # Second-pass 5-upgrade rubric wiring checks
+        res_txt = (PA_REFS / "sections/results.md").read_text(encoding="utf-8")
+        self.assertIn("Gopen & Swan", res_txt)
+        self.assertIn("Schimel", res_txt)
+        self.assertIn("6-Point Editorial Desk-Rejection Presentation Screen", ep_txt)
+        self.assertIn("Section Word-Budget Allocation Table", ep_txt)
+        self.assertIn("Companion Sync Checklist", ep_txt)
+        self.assertIn("detected_template_source", skill_txt)
+        if (PP_SKILL_DIR / "SKILL.md").is_file():
+            pp_skill_txt = (PP_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("{{placeholder}}", pp_skill_txt)
+
+    # 2. Splitter torture test: CRLF, YAML ##, inline `<!--`, duplicate roles, FIGURE_SPEC divider trim
+    def test_splitter_torture_crlf_duplicates_yaml_and_figspec(self) -> None:
+        # 2a. CRLF byte-exact round-trip
+        paths = self._write_synthetic_bundle(crlf=True)
+        run_crlf = self.tmp / "run_crlf"
+        res = run_py(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(paths["draft"]),
+            "--supp", str(paths["supp"]),
+            "--refs", str(paths["refs"]),
+            "--figure-spec", str(paths["figspec"]),
+            "--out", str(run_crlf),
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        self.assertIn("ROUNDTRIP OK [draft]", res.stdout)
+        self.assertIn("ROUNDTRIP OK [supp_01]", res.stdout)
+        # Ensure FIGURE_SPEC Fig. 2 slice did NOT leak `## Extended Data Figures` divider
+        f2_txt = (run_crlf / "context/figure_spec_fig_2.md").read_text(encoding="utf-8")
+        self.assertNotIn("## Extended Data Figures", f2_txt)
+
+        # 2b. Tricky markdown: YAML ## comment, inline `<!--`, inline ```foo```, duplicate Discussion+Conclusions, mixed Fig+ED in one legends block
+        tricky = self.tmp / "tricky.md"
+        tricky.write_text(
+            "---\ntitle: Test\n## yaml comment must not split\n---\n\n"
+            "# Title\n\n## **Results** ##\n\n"
+            "### Methods comparison of classifiers\n\n"
+            "Inline `<!--` and ```foo``` must not swallow headings (Fig. 1a; Extended Data Fig. 1a).\n\n"
+            "## Discussion\n\nFirst discussion block.\n\n"
+            "## Conclusions\n\nSecond discussion-role block must not overwrite first.\n\n"
+            "## Figure Legends\n\n"
+            "**Fig. 1.** Main figure legend.\n\n"
+            "**Extended Data Fig. 1.** Extended data figure legend.\n\n"
+            "**Extended Data Table 1.** Extended data table.\n",
+            encoding="utf-8",
+        )
+        run_tricky = self.tmp / "run_tricky"
+        r2 = run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(tricky), "--out", str(run_tricky))
+        self.assertEqual(r2.returncode, 0, msg=r2.stdout + r2.stderr)
+        self.assertIn("ROUNDTRIP OK [draft]", r2.stdout)
+
+        m = json.loads((run_tricky / "manifest.json").read_text(encoding="utf-8"))
+        ids = [s["id"] for s in m["sections"]]
+        files = [s["file"] for s in m["sections"]]
+        self.assertEqual(len(ids), len(set(ids)), msg="Duplicate section IDs found!")
+        self.assertEqual(len(files), len(set(files)), msg="Duplicate section files found!")
+        # Discussion + Conclusions both preserved distinctly
+        disc_secs = [s for s in m["sections"] if s["role"] == "discussion"]
+        self.assertEqual(len(disc_secs), 2)
+        # Mixed Fig. 1, Extended Data Fig. 1, Extended Data Table 1 split cleanly without collision
+        self.assertIn("legend_main_01", ids)
+        self.assertIn("legend_ed_01", ids)
+        self.assertIn("table_ed_01", ids)
+        # Results `### Methods comparison...` did NOT get skipped as 0 words!
+        res_sec = next(s for s in m["sections"] if s["role"] == "results")
+        self.assertGreater(res_sec["metrics"]["words"], 5)
+
+    # 3. Complex multi-architecture layouts: shared ED legends, unheaded Intro + ED Tables, H3 container Supplements
+    def test_complex_multi_architecture_manuscripts(self) -> None:
+        # 3a. Multi-section Nature layout: shared Extended Data Fig. 3 (1x in results_02, 2x in results_03) + FIGURE_SPEC divider
+        nat_dir = self.tmp / "nat_article"
+        nat_dir.mkdir()
+        (nat_dir / "draft.md").write_text(
+            "# Multi-Scale Determinants of Viral Host Range\n\n"
+            "## Abstract\n\nSummary across scales.\n\n"
+            "## Results\n\n"
+            "### First milestone\n\nPrimary overview (Fig. 1a; Extended Data Fig. 1).\n\n"
+            "### Second milestone\n\nSecondary result (Fig. 2a; Extended Data Fig. 2; brief preview in Extended Data Fig. 3).\n\n"
+            "### Third milestone\n\nDeep dissection (Fig. 3a, Extended Data Fig. 3). Further controls confirm mechanism (Fig. 3b, Extended Data Fig. 3).\n\n"
+            "### Fourth milestone\n\nScaling law (Fig. 4a).\n\n"
+            "### Fifth milestone\n\nExternal validation (Fig. 5a).\n\n"
+            "## Main Figure Legends\n\n"
+            "**Fig. 1 | Overview.** Panel a.\n\n"
+            "**Fig. 2 | Mechanism.** Panel a.\n\n"
+            "**Fig. 3 | Dissection.** Panels a–b.\n\n"
+            "**Fig. 4 | Scaling.** Panel a.\n\n"
+            "**Fig. 5 | Validation.** Panel a.\n\n"
+            "## Extended Data Figure Legends\n\n"
+            "**Extended Data Fig. 1 | QC.** Panel a.\n\n"
+            "**Extended Data Fig. 2 | Controls.** Panel a.\n\n"
+            "**Extended Data Fig. 3 | Shared control.** Panels a–b.\n",
+            encoding="utf-8",
+        )
+        (nat_dir / "FIGURE_SPEC.md").write_text(
+            "# Figure Spec\n\n"
+            "### Fig. 1 | Overview\n- 1a: bar\n\n"
+            "### Fig. 5 | Validation\n- 5a: scatter\n\n"
+            "---\n\n"
+            "## Extended Data Figures\n\n"
+            "- **ED Fig. 1 | QC:** hist\n"
+            "- **ED Fig. 3 | Shared control:** heatmap\n",
+            encoding="utf-8",
+        )
+        run_nat = self.tmp / "run_nat"
+        r = run_py(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(nat_dir / "draft.md"),
+            "--figure-spec", str(nat_dir / "FIGURE_SPEC.md"),
+            "--out", str(run_nat),
+        )
+        self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+        m = json.loads((run_nat / "manifest.json").read_text(encoding="utf-8"))
+        all_owned: list[str] = []
+        for p in m["figure_pairing"].values():
+            all_owned.extend(p["owned_legend_sections"])
+        self.assertEqual(len(all_owned), len(set(all_owned)), msg="Legend ownership overlap detected!")
+        self.assertIn("legend_ed_03", m["figure_pairing"]["results_03"]["owned_legend_sections"])
+        self.assertIn("legend_ed_03", m["figure_pairing"]["results_02"]["readonly_legend_sections"])
+        self.assertNotIn("legend_ed_03", m["figure_pairing"]["results_02"]["owned_legend_sections"])
+        f5 = (run_nat / "context/figure_spec_fig_5.md").read_text(encoding="utf-8")
+        self.assertNotIn("## Extended Data Figures", f5)
+
+        # 3b. Unheaded Nature-style Intro inside ## Abstract + inline ![Fig. K] + Extended Data Tables 1..4
+        nm_draft = self.tmp / "unheaded_intro_draft.md"
+        nm_draft.write_text(
+            "# Predicting Host Taxonomy Across Metagenomes\n\n"
+            "## Abstract\n\n"
+            "Summary paragraph describing core findings across 10,000 genomes.\n\n"
+            "Unheaded introduction paragraph one establishing broad territory.\n\n"
+            "Unheaded introduction paragraph two stating the knowledge gap.\n\n"
+            "## Results\n\n"
+            "### Hierarchical classification\n\n"
+            "Accuracy reached 88.4% (Fig. 1a; Extended Data Fig. 1; Extended Data Table 1).\n\n"
+            "![Fig. 1](figures/fig1.png)\n\n"
+            "**Fig. 1 | Hierarchical classification.** Panel a.\n\n"
+            "## Extended Data\n\n"
+            "**Extended Data Fig. 1 | Calibration.** Panel a.\n\n"
+            "**Extended Data Table 1 | Benchmark summary.**\n\n| Model | Acc |\n|---|---:|\n| A | 88.4% |\n\n"
+            "**Extended Data Table 2 | Ablations.**\n\n| Variant | Acc |\n|---|---:|\n| B | 85.1% |\n\n"
+            "**Extended Data Table 3 | Novelty splits.**\n\n| Bin | Acc |\n|---|---:|\n| Low | 79.2% |\n\n"
+            "**Extended Data Table 4 | Runtime.**\n\n| Tool | Sec |\n|---|---:|\n| A | 12.0 |\n",
+            encoding="utf-8",
+        )
+        run_nm = self.tmp / "run_nm"
+        r = run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(nm_draft), "--out", str(run_nm))
+        self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+        m = json.loads((run_nm / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(m["layout_flags"]["has_unheaded_intro"])
+        self.assertTrue(m["layout_flags"]["inline_figures_in_results"])
+        ed_tables = [s for s in m["sections"] if s["role"] == "tables_ed"]
+        self.assertEqual(len(ed_tables), 4, msg="Extended Data Tables 1..4 should be split separately!")
+        self.assertTrue(all(not s["editable"] for s in ed_tables))
+
+        # 3c. Container-grouped H3 Supplement (## Supplementary Notes -> ### Supplementary Note S1..S4 & Tables S1..S4)
+        c_draft = self.tmp / "container_draft.md"
+        c_supp = self.tmp / "container_supp.md"
+        c_draft.write_text("# Study\n\n## Results\n\nSee Supplementary Note S1 and Supplementary Table S1.\n", encoding="utf-8")
+        c_supp.write_text(
+            "# Supplementary Information\n\n"
+            "## Supplementary Notes\n\n"
+            "### Supplementary Note S1: Model architecture\n\nDetails one.\n\n"
+            "### Supplementary Note S2: Leakage audit\n\nDetails two.\n\n"
+            "### Supplementary Note S3: Calibration\n\nDetails three.\n\n"
+            "### Supplementary Note S4: Runtime\n\nDetails four.\n\n"
+            "## Supplementary Tables\n\n"
+            "### Supplementary Table S1: Cohorts\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n"
+            "### Supplementary Table S2: Splits\n\n| A | B |\n|---|---|\n| 3 | 4 |\n\n"
+            "### Supplementary Table S3: Ablations\n\n| A | B |\n|---|---|\n| 5 | 6 |\n\n"
+            "### Supplementary Table S4: External\n\n| A | B |\n|---|---|\n| 7 | 8 |\n",
+            encoding="utf-8",
+        )
+        run_c = self.tmp / "run_c"
+        r = run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(c_draft), "--supp", str(c_supp), "--out", str(run_c))
+        self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+        m = json.loads((run_c / "manifest.json").read_text(encoding="utf-8"))
+        supp_labels = [s.get("supp_label") for s in m["sections"] if s["role"] == "supplement" and s.get("supp_label")]
+        self.assertEqual(len(supp_labels), 8, msg=f"Expected 8 H3 Supp Notes & Tables split; got {supp_labels}")
+
+    # 4. Concurrent transfer_ledger + target-section check + Counter multiplicity + copy_promote source retention
+    def test_transfer_ledger_concurrency_target_section_and_copy_promote(self) -> None:
+        paths = self._write_synthetic_bundle()
+        run_dir = self.tmp / "run_tl"
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(paths["draft"]), "--supp", str(paths["supp"]), "--out", str(run_dir)).returncode,
+            0,
+        )
+
+        # Require --excerpt unless --allow-empty-numbers
+        r_no_ex = run_py(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_dir), "--id", "T_BAD", "--kind", "move",
+            "--from", "results_01", "--to", "results_02", "--summary", "Missing excerpt",
+        )
+        self.assertNotEqual(r_no_ex.returncode, 0)
+
+        # Register 8 transfers and mark all 8 concurrently across 8 OS processes (tests fcntl.flock + atomic os.replace!)
+        for i in range(1, 9):
+            tid = f"TC{i:02d}"
+            self.assertEqual(
+                run_py(
+                    PA_SCRIPTS / "transfer_ledger.py", "propose",
+                    "--run-dir", str(run_dir), "--id", tid, "--kind", "move",
+                    "--from", "results_01", "--to", "results_02",
+                    "--summary", f"Concurrent move {i}", "--allow-empty-numbers",
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_dir), "--id", tid, "--status", "approved").returncode,
+                0,
+            )
+
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable, str(PA_SCRIPTS / "transfer_ledger.py"), "mark",
+                    "--run-dir", str(run_dir), "--id", f"TC{i:02d}", "--event", "sent", "--agent", f"worker-{i}",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(1, 9)
+        ]
+        for p in procs:
+            out, err = p.communicate()
+            self.assertEqual(p.returncode, 0, msg=out + err)
+
+        ledger = json.loads((run_dir / "transfer_ledger.json").read_text(encoding="utf-8"))
+        sent_agents = {t["id"]: t["sent_by"] for t in ledger["transfers"]}
+        for i in range(1, 9):
+            self.assertEqual(sent_agents[f"TC{i:02d}"], f"worker-{i}", msg="Lost concurrent ledger update!")
+
+        # Fresh ledger for targeted section + multiplicity + copy_promote checks
+        run_py(PA_SCRIPTS / "transfer_ledger.py", "init", "--run-dir", str(run_dir))
+
+        # Unmoved intra-draft move (`results_01 -> results_02`): 84.2% is STILL in results_01 (and thus in assembled draft),
+        # NOT in results_02 -> verify --assembled MUST FAIL!
+        run_py(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_dir), "--id", "T_MOVE", "--kind", "move",
+            "--from", "results_01", "--to", "results_02",
+            "--summary", "Move 84.2% to results_02", "--excerpt", "PLM achieved 84.2% and replicated 84.2%.",
+        )
+        # Undecided 'proposed' must fail verify
+        r_prop = run_py(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run_dir))
+        self.assertNotEqual(r_prop.returncode, 0)
+        self.assertIn("undecided 'proposed'", r_prop.stdout)
+
+        run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_dir), "--id", "T_MOVE", "--status", "approved")
+        run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_dir), "--id", "T_MOVE", "--event", "sent", "--agent", "results-1")
+        run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_dir), "--id", "T_MOVE", "--event", "received", "--agent", "results-2")
+
+        run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir))
+        r_unmoved = run_py(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run_dir), "--assembled")
+        self.assertNotEqual(r_unmoved.returncode, 0, msg="Unmoved intra-draft transfer falsely passed!")
+
+        # Paste only ONE copy of 84.2% into results_02 (excerpt had TWO occurrences -> Counter multiplicity check MUST FAIL!)
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        r2_file = run_dir / next(s["file"] for s in manifest["sections"] if s["id"] == "results_02")
+        r2_file.write_text(r2_file.read_text(encoding="utf-8") + "\nMoved once: 84.2%.\n", encoding="utf-8")
+        r_mult = run_py(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run_dir))
+        self.assertNotEqual(r_mult.returncode, 0, msg="Multiplicity drop falsely passed!")
+        self.assertIn("need 2, found 1", r_mult.stdout)
+
+        # Add second occurrence -> now passes!
+        r2_file.write_text(r2_file.read_text(encoding="utf-8") + "Confirmed twice: 84.2%.\n", encoding="utf-8")
+        r_ok = run_py(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run_dir))
+        self.assertEqual(r_ok.returncode, 0, msg=r_ok.stdout + r_ok.stderr)
+
+        # copy_promote must verify source retained 91.5%!
+        supp_tbl1 = next(s for s in manifest["sections"] if s.get("supp_label") == "Supplementary Table 1")
+        run_py(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_dir), "--id", "T_CP", "--kind", "copy_promote",
+            "--from", supp_tbl1["id"], "--to", "results_02",
+            "--summary", "Copy-promote external 91.5%", "--excerpt", "External cohort 91.5%",
+        )
+        run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_dir), "--id", "T_CP", "--status", "approved")
+        run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_dir), "--id", "T_CP", "--event", "received", "--agent", "results-2")
+        r2_file.write_text(r2_file.read_text(encoding="utf-8") + "External validation reached 91.5%.\n", encoding="utf-8")
+        # Delete 91.5 from source Supplement Table 1 -> MUST FAIL copy_promote source retention!
+        st1_file = run_dir / supp_tbl1["file"]
+        orig_st1 = st1_file.read_text(encoding="utf-8")
+        st1_file.write_text(orig_st1.replace("91.5%", "0.0%"), encoding="utf-8")
+        r_cp_fail = run_py(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run_dir))
+        self.assertNotEqual(r_cp_fail.returncode, 0)
+        self.assertIn("copy_promote deleted provenance", r_cp_fail.stdout)
+        # Restore source -> passes!
+        st1_file.write_text(orig_st1, encoding="utf-8")
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run_dir)).returncode, 0)
+
+    # 5. assemble_manuscript --apply-staged, audit-hash lock, blank lines & manifest_ops
+    def test_assemble_staged_apply_blank_lines_and_manifest_ops(self) -> None:
+        paths = self._write_synthetic_bundle()
+        os.chmod(paths["draft"], 0o640)
+        run_dir = self.tmp / "run_asm"
+        # Split WITHOUT supp first so we test manifest_ops add-source creating a brand-new SUPPLEMENTARY.md!
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "split_manuscript.py",
+                "--draft", str(paths["draft"]),
+                "--refs", str(paths["refs"]),
+                "--out", str(run_dir),
+            ).returncode,
+            0,
+        )
+
+        # Reorder results_02 before results_01 via manifest_ops
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "manifest_ops.py", "reorder",
+                "--run-dir", str(run_dir), "--source", "draft", "--ids", "results_02,results_01",
+            ).returncode,
+            0,
+        )
+        # Register brand-new SUPPLEMENTARY_NEW.md via manifest_ops add-source + add-section
+        new_supp_dest = self.tmp / "new_subdir/SUPPLEMENTARY_NEW.md"
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "manifest_ops.py", "add-source",
+                "--run-dir", str(run_dir), "--kind", "supplement", "--path", str(new_supp_dest),
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "manifest_ops.py", "add-section",
+                "--run-dir", str(run_dir), "--source", "supp_01",
+                "--id", "supp_01_01", "--role", "supplement",
+                "--heading", "Supplementary Note 1 | Archival notes",
+                "--supp-kind", "note", "--supp-label", "Supplementary Note 1",
+                "--content", "## Supplementary Note 1 | Archival notes\n\nArchived content.",
+            ).returncode,
+            0,
+        )
+        # Verify manifest_ops automatically refreshed context/manuscript_map.md!
+        refreshed_map = (run_dir / "context/manuscript_map.md").read_text(encoding="utf-8")
+        self.assertIn("`supp_01_01`", refreshed_map)
+        self.assertLess(refreshed_map.index("`results_02`"), refreshed_map.index("`results_01`"))
+
+        # Verify manifest_ops add-source --kind references gets id='refs', prefix 99_, role='references' (no supp_01 collision!)
+        run_norefs = self.tmp / "run_norefs"
+        self.assertEqual(run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(paths["draft"]), "--out", str(run_norefs)).returncode, 0)
+        new_refs_dest = self.tmp / "new_subdir/REFERENCES_NEW.md"
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "manifest_ops.py", "add-source",
+                "--run-dir", str(run_norefs), "--kind", "references", "--path", str(new_refs_dest),
+            ).returncode,
+            0,
+        )
+        m_nr = json.loads((run_norefs / "manifest.json").read_text(encoding="utf-8"))
+        ref_src = next(s for s in m_nr["sources"] if s["kind"] == "references")
+        self.assertEqual(ref_src["id"], "refs")
+        self.assertEqual(ref_src["assembled_file"], "assembled/99_REFERENCES_NEW.md")
+        ref_sec = next(s for s in m_nr["sections"] if s["source_id"] == "refs")
+        self.assertEqual(ref_sec["role"], "references")
+
+        # Strip trailing blank line from results_02 to test blank-line boundary protection on assembly!
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        r2_p = run_dir / next(s["file"] for s in manifest["sections"] if s["id"] == "results_02")
+        r2_p.write_text(r2_p.read_text(encoding="utf-8").rstrip("\n") + "\n", encoding="utf-8")
+
+        # Assemble staged
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir)).returncode, 0)
+        asm_draft = run_dir / "assembled/00_draft.md"
+        asm_refs = run_dir / "assembled/99_REFERENCES.md"
+        asm_txt = asm_draft.read_text(encoding="utf-8")
+        # Verify blank line separated results_02 and results_01 (`\n\n### Structural`)!
+        self.assertIn("\n\n### Structural embeddings outperform sequence homology", asm_txt)
+        # Verify results_02 now appears before results_01!
+        self.assertLess(asm_txt.index("### Receptor-binding swaps"), asm_txt.index("### Structural embeddings"))
+
+        # Run renumber_manuscript on STAGED assembled files (simulating Phase 3 after coherence!)
+        r_rn = run_py(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(asm_draft), "--refs", str(asm_refs), "--renumber-citations",
+        )
+        self.assertEqual(r_rn.returncode, 0, msg=r_rn.stdout + r_rn.stderr)
+        renumbered_sha = sha256(asm_draft)
+
+        # Record audit hashes (before Phase 4)
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--write-audit-hashes").returncode,
+            0,
+        )
+
+        # Legacy --apply MUST abort when audit hashes exist (preventing re-assembly from wiping renumbering!)
+        r_legacy = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--apply")
+        self.assertNotEqual(r_legacy.returncode, 0)
+        self.assertIn("Use --apply-staged", r_legacy.stderr)
+
+        # Tampering with staged file after --write-audit-hashes MUST cause --apply-staged to abort!
+        orig_asm = asm_draft.read_bytes()
+        asm_draft.write_bytes(orig_asm + b"TAMPER")
+        r_tamp = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--apply-staged")
+        self.assertNotEqual(r_tamp.returncode, 0)
+        self.assertIn("changed after audit hash", r_tamp.stdout)
+        asm_draft.write_bytes(orig_asm)
+
+        # Real --apply-staged preserves exact renumbered bytes, preserves 0o640 mode, and creates new_subdir/SUPPLEMENTARY_NEW.md!
+        r_app = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--apply-staged")
+        self.assertEqual(r_app.returncode, 0, msg=r_app.stdout + r_app.stderr)
+        self.assertEqual(sha256(paths["draft"]), renumbered_sha)
+        self.assertEqual(stat.S_IMODE(paths["draft"].stat().st_mode), 0o640)
+        self.assertTrue(new_supp_dest.is_file())
+        self.assertIn("Archived content.", new_supp_dest.read_text(encoding="utf-8"))
+
+    # 6. Renumberer torture test: prose numbers after Note, unmentioned Note tail, thematic H2 refs, YAML/math/CI/ref-links, post-Refs
+    def test_renumber_torture_notes_thematic_refs_math_yaml(self) -> None:
+        paths = self._write_synthetic_bundle()
+        # Inject the exact prose-number trap that broke v1 (`12,400 phages`, `2 independent cohorts`, `Notes 1 and 2`)
+        d_txt = paths["draft"].read_text(encoding="utf-8")
+        d_txt = d_txt.replace("[1]. Here", "[6]. Here").replace("[6].\n", "[1].\n")
+        d_txt = d_txt.replace(
+            "Supplementary Note 1",
+            "Supplementary Note 2",
+        ).replace(
+            "Supplementary Note 2) [1].",
+            "Supplementary Note 1) [1]. In Supplementary Note 2, 12,400 phages and 34% of hosts were screened. "
+            "See Supplementary Note 1 and 2 independent cohorts. See Supplementary Notes 1 and 2.",
+        )
+        paths["draft"].write_text(d_txt, encoding="utf-8")
+        # Add a preamble TOC citing Supplementary Notes to verify the TOC order advisory fires
+        s_txt = paths["supp"].read_text(encoding="utf-8").replace(
+            "# Supplementary Information\n",
+            "# Supplementary Information\n\n- Supplementary Note 1 | Replicate sensitivity\n- Supplementary Note 2 | Clade catalog\n",
+        )
+        paths["supp"].write_text(s_txt, encoding="utf-8")
+
+        r = run_py(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(paths["draft"]),
+            "--refs", str(paths["refs"]),
+            "--supp", str(paths["supp"]),
+            "--renumber-citations", "--renumber-supp-notes",
+        )
+        self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+        self.assertIn("BIJECTION VERIFIED", r.stdout)
+        self.assertIn("NOTE BIJECTION VERIFIED", r.stdout)
+        self.assertIn("ADVISORY [SUPPLEMENTARY.md]: preamble/TOC references Supplementary Note(s)", r.stdout)
+
+        nd = paths["draft"].read_text(encoding="utf-8")
+        ns = paths["supp"].read_text(encoding="utf-8")
+        # Empirical numbers MUST NOT be corrupted!
+        self.assertIn("In Supplementary Note 1, 12,400 phages and 34% of hosts were screened.", nd)
+        self.assertIn("See Supplementary Note 2 and 2 independent cohorts.", nd)
+        # Sorted "and" list (`1 and 2`, never `2 and 1`)!
+        self.assertIn("See Supplementary Notes 1 and 2.", nd)
+        # YAML, math, multi-backtick, ref-link, and 60-char CI MUST remain untouched!
+        self.assertIn("tags: [2, 1]", nd)
+        self.assertIn("$x[2] + y[1]$", nd)
+        self.assertIn("$$A[2, 1] = 0$$", nd)
+        self.assertIn("``foo `bar` [2]``", nd)
+        self.assertIn("[Zenodo][2]", nd)
+        self.assertIn("15.0 ms [12, 18].", nd)
+        # Unmentioned Note 3 kept collision-free as Note 3, and Note 1/2 swapped cleanly
+        self.assertIn("## Supplementary Note 1 | Tail chimaerism clade catalog", ns)
+        self.assertIn("## Supplementary Note 2 | Replicate sensitivity analyses", ns)
+        self.assertIn("## Supplementary Note 3 | Unmentioned archival verification", ns)
+        self.assertLess(ns.index("## Supplementary Note 1"), ns.index("## Supplementary Note 2"))
+        self.assertLess(ns.index("## Supplementary Note 2"), ns.index("## Supplementary Note 3"))
+        # Supplement citations synced cleanly (`[6]` -> `[1]` inside Note 1!)
+        self.assertIn("29 host-jump clades [1].", ns)
+
+        # Thematic H2 headings inside REFERENCES.md MUST fail closed (never drag H2 between refs 1 & 2!)
+        th_draft = self.tmp / "th_draft.md"
+        th_refs = self.tmp / "th_refs.md"
+        th_draft.write_text("# T\n\n## Results\n\nSecond [2] then first [1].\n", encoding="utf-8")
+        th_refs.write_text("# Refs\n\n## Group A\n\n1. Alpha (2024).\n\n## Group B\n\n2. Beta (2024).\n", encoding="utf-8")
+        r_th = run_py(PA_SCRIPTS / "renumber_manuscript.py", "--draft", str(th_draft), "--refs", str(th_refs), "--renumber-citations")
+        self.assertNotEqual(r_th.returncode, 0)
+        self.assertIn("thematic subheadings", r_th.stdout)
+
+        # Alternate `[1]` reference format + embedded ## References followed by ## Methods (Nature order!)
+        emb = self.tmp / "emb.md"
+        emb.write_text(
+            "# T\n\n## Results\n\nClaim B [2]. Claim A [1].\n\n"
+            "## References\n\n[1] Alpha Paper (2024).\n[2] Beta Paper (2024).\n\n"
+            "## Methods\n\nMethod cites Beta [2] and Alpha [1].\n",
+            encoding="utf-8",
+        )
+        r_emb = run_py(PA_SCRIPTS / "renumber_manuscript.py", "--draft", str(emb), "--renumber-citations")
+        self.assertEqual(r_emb.returncode, 0, msg=r_emb.stdout + r_emb.stderr)
+        emb_new = emb.read_text(encoding="utf-8")
+        self.assertIn("Claim B [1]. Claim A [2].", emb_new)
+        self.assertIn("[1] Beta Paper (2024).", emb_new)
+        self.assertIn("[2] Alpha Paper (2024).", emb_new)
+        self.assertIn("Method cites Beta [1] and Alpha [2].", emb_new)
+
+    # 7. audit_numbers --strict-architect & check_integrity (--old-refs, --section-check, short-draft guard)
+    def test_strict_architect_and_integrity_modes(self) -> None:
+        paths = self._write_synthetic_bundle()
+
+        # 7a. Mutating 84.2% -> 84.7% when 84.2% also exists in SUPPLEMENTARY.md:
+        # --strict-conservation exits 0, but --strict-architect MUST EXIT 1!
+        mut = self.tmp / "mutated_draft.md"
+        mut.write_text(paths["draft"].read_text(encoding="utf-8").replace("84.2%", "84.7%"), encoding="utf-8")
+        r_cons = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-conservation",
+            "--old", str(paths["draft"]), "--new", str(mut),
+            "--old-supp", str(paths["supp"]), "--supp", str(paths["supp"]),
+        )
+        self.assertEqual(r_cons.returncode, 0)
+        r_arch = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(paths["draft"]), "--new", str(mut),
+            "--old-supp", str(paths["supp"]), "--supp", str(paths["supp"]),
+        )
+        self.assertNotEqual(r_arch.returncode, 0, msg="--strict-architect failed to block mutated 84.7%!")
+
+        # Promoting 91.5% from SUPPLEMENTARY.md -> --strict-architect MUST PASS (exit 0)!
+        promo = self.tmp / "promo_draft.md"
+        promo.write_text(paths["draft"].read_text(encoding="utf-8").replace("Fig. 2a", "reaching 91.5% in external validation, Fig. 2a"), encoding="utf-8")
+        r_promo = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(paths["draft"]), "--new", str(promo),
+            "--old-supp", str(paths["supp"]), "--supp", str(paths["supp"]),
+        )
+        self.assertEqual(r_promo.returncode, 0, msg=r_promo.stdout + r_promo.stderr)
+
+        # 7b. check_integrity --old-refs passes after citation gap compaction ([1, 3] -> [1, 2])!
+        d_old = self.tmp / "d_old.md"
+        r_old = self.tmp / "r_old.md"
+        d_new = self.tmp / "d_new.md"
+        r_new = self.tmp / "r_new.md"
+        d_old.write_text("# T\n\n## Results\n\nAlpha [1] and Gamma [3].\n", encoding="utf-8")
+        r_old.write_text("1. Alpha paper.\n2. Uncited Beta.\n3. Gamma paper.\n", encoding="utf-8")
+        d_new.write_text("# T\n\n## Results\n\nAlpha [1] and Gamma [2].\n", encoding="utf-8")
+        r_new.write_text("1. Alpha paper.\n2. Gamma paper.\n3. Uncited Beta.\n", encoding="utf-8")
+        r_ci = run_py(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(d_old), "--new", str(d_new),
+            "--old-refs", str(r_old), "--refs", str(r_new),
+        )
+        self.assertEqual(r_ci.returncode, 0, msg=r_ci.stdout + r_ci.stderr)
+
+        # 7c. check_integrity --section-check: fails on unbalanced backtick, passes cleanly on `### Methods comparison...`
+        sec_ok = self.tmp / "sec_ok.md"
+        sec_ok.write_text("### Methods comparison of embeddings\n\nEmbedding accuracy reached 84.2% [5].\n", encoding="utf-8")
+        r_sok = run_py(PA_SCRIPTS / "check_integrity.py", "--section-check", "--new", str(sec_ok))
+        self.assertEqual(r_sok.returncode, 0, msg=r_sok.stdout + r_sok.stderr)
+        self.assertNotIn("0 body words", r_sok.stdout)
+        self.assertNotIn("Out-of-order", r_sok.stdout)
+
+        sec_bad = self.tmp / "sec_bad.md"
+        sec_bad.write_text("### Results\n\nBroken `backtick here.\n", encoding="utf-8")
+        r_sbad = run_py(PA_SCRIPTS / "check_integrity.py", "--section-check", "--new", str(sec_bad))
+        self.assertNotEqual(r_sbad.returncode, 0)
+
+        # 7d. Short standalone Abstract (<5 sentences) does NOT false-trigger /paper-architect advisory in preflight!
+        short_abs = self.tmp / "short_abs.md"
+        short_abs.write_text("## Abstract\n\nAcross 12,400 genomes, 44 HMMs, 19 clades, and 5 folds, accuracy hit 84.2% (95% CI 82.1–86.3%).\n", encoding="utf-8")
+        r_abs = run_py(PA_SCRIPTS / "check_integrity.py", "--preflight", "--new", str(short_abs))
+        self.assertEqual(r_abs.returncode, 0)
+        self.assertNotIn("CONSIDER /paper-architect", r_abs.stdout)
+
+    # 8. Reverse Outline, Resumable Material Passport (flock concurrency + resume tampering), and REVISION_DIFF.md export
+    def test_reverse_outline_passport_and_revision_diff(self) -> None:
+        paths = self._write_synthetic_bundle()
+        # Inject an inline image + caption in Results to verify Reverse Outline skips both cleanly
+        d_txt = paths["draft"].read_text(encoding="utf-8")
+        d_txt = d_txt.replace(
+            "### Receptor-binding swaps",
+            "![Fig. 1](figs/fig1.png)\n\n**Fig. 1 | Inline figure caption that must be skipped.** Panel a details.\n\n### Receptor-binding swaps",
+        )
+        paths["draft"].write_text(d_txt, encoding="utf-8")
+
+        run_dir = self.tmp / "run_enh"
+        r_sp = run_py(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(paths["draft"]),
+            "--supp", str(paths["supp"]),
+            "--refs", str(paths["refs"]),
+            "--figure-spec", str(paths["figspec"]),
+            "--out", str(run_dir),
+        )
+        self.assertEqual(r_sp.returncode, 0, msg=r_sp.stdout + r_sp.stderr)
+
+        # 8a. Verify baseline Reverse Outline
+        ro_base_p = run_dir / "context/reverse_outline_baseline.md"
+        self.assertTrue(ro_base_p.is_file())
+        ro_base = ro_base_p.read_text(encoding="utf-8")
+        self.assertIn("**Title:** Phage receptor architecture governs host range", ro_base)
+        self.assertIn("## `abstract`", ro_base)
+        self.assertIn("## `results_01`", ro_base)
+        self.assertIn("[¶1,", ro_base)
+        for forbidden in ("Fake heading inside fenced code block", "tags: [2, 1]", "Commented Out", "Inline figure caption", "![Fig. 1]"):
+            self.assertNotIn(forbidden, ro_base)
+
+        # 8b. Verify passport.json init, set-phase, concurrent flock mark-section, status, and verify-resume tamper detection
+        pp_path = run_dir / "passport.json"
+        self.assertTrue(pp_path.is_file())
+        pp_data = json.loads(pp_path.read_text(encoding="utf-8"))
+        self.assertEqual(pp_data["phase"], "phase_0_split_done")
+
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "passport.py", "set-phase",
+                "--run-dir", str(run_dir), "--phase", "gate_1_confirmed",
+                "--venue", "Nature", "--archetype", "Biological Discovery",
+                "--spelling", "uk", "--renumber-policy", "allowed",
+            ).returncode,
+            0,
+        )
+        bp_path = run_dir / "MASTER_BLUEPRINT.md"
+        bp_path.write_text("# Master Blueprint\n\n## Canonical Glossary\n- PLM: protein language model\n", encoding="utf-8")
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "passport.py", "set-phase",
+                "--run-dir", str(run_dir), "--phase", "gate_2_approved",
+                "--blueprint-path", str(bp_path),
+            ).returncode,
+            0,
+        )
+
+        # Concurrent 6-process mark-section stress test (verifies flock + atomic replace)
+        manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        editable_ids = [s["id"] for s in manifest["sections"] if s["editable"]]
+        self.assertGreaterEqual(len(editable_ids), 6)
+        target_six = editable_ids[:6]
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable, str(PA_SCRIPTS / "passport.py"), "mark-section",
+                    "--run-dir", str(run_dir), "--section", sid, "--agent", f"worker-{idx}",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for idx, sid in enumerate(target_six, start=1)
+        ]
+        for p in procs:
+            out, err = p.communicate(timeout=20)
+            self.assertEqual(p.returncode, 0, msg=out + err)
+
+        # Unknown section ID must fail closed
+        r_bad_sec = run_py(
+            PA_SCRIPTS / "passport.py", "mark-section",
+            "--run-dir", str(run_dir), "--section", "nonexistent_sec", "--agent", "worker-x",
+        )
+        self.assertNotEqual(r_bad_sec.returncode, 0)
+
+        # status --json reports exact completed vs pending counts
+        r_st = run_py(PA_SCRIPTS / "passport.py", "status", "--run-dir", str(run_dir), "--json")
+        self.assertEqual(r_st.returncode, 0, msg=r_st.stdout + r_st.stderr)
+        st_json = json.loads(r_st.stdout)
+        self.assertEqual(st_json["completed_count"], 6)
+        self.assertEqual(len(st_json["pending_sections"]), len(editable_ids) - 6)
+        for sid in target_six:
+            self.assertNotIn(sid, st_json["pending_sections"])
+
+        # verify-resume passes cleanly before any external tampering
+        r_vr_ok = run_py(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(run_dir))
+        self.assertEqual(r_vr_ok.returncode, 0, msg=r_vr_ok.stdout + r_vr_ok.stderr)
+
+        # Tampering with MASTER_BLUEPRINT.md must block resume!
+        orig_bp = bp_path.read_bytes()
+        bp_path.write_bytes(orig_bp + b"\nUnapproved edit\n")
+        r_vr_bp = run_py(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(run_dir))
+        self.assertNotEqual(r_vr_bp.returncode, 0)
+        self.assertIn("MASTER_BLUEPRINT.md changed", r_vr_bp.stderr)
+        bp_path.write_bytes(orig_bp)
+
+        # Tampering with live draft file must block resume!
+        orig_draft = paths["draft"].read_bytes()
+        paths["draft"].write_bytes(orig_draft + b"\nExternal coauthor edit\n")
+        r_vr_live = run_py(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(run_dir))
+        self.assertNotEqual(r_vr_live.returncode, 0)
+        self.assertIn("Live file modified externally", r_vr_live.stderr)
+        paths["draft"].write_bytes(orig_draft)
+        self.assertEqual(run_py(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(run_dir)).returncode, 0)
+
+        # 8c. Create sibling COVER_LETTER.md quoting original Title, update Title + results_01, assemble -> verify Reverse Outline diff, verify_shadow, Companion Sync Check, and auto-passport!
+        cover_p = paths["draft"].parent / "COVER_LETTER.md"
+        cover_p.write_text(
+            "# Cover Letter\n\nWe submit \"Phage receptor architecture governs host range\" featuring Fig. 1 and Fig. 2.\n",
+            encoding="utf-8",
+        )
+        fm_p = run_dir / next(s["file"] for s in manifest["sections"] if s["id"] == "frontmatter")
+        fm_p.write_text(
+            fm_p.read_text(encoding="utf-8").replace(
+                "# Phage receptor architecture governs host range",
+                "# Structural receptor modularity governs phage host range",
+            ),
+            encoding="utf-8",
+        )
+        r1_p = run_dir / next(s["file"] for s in manifest["sections"] if s["id"] == "results_01")
+        r1_orig = r1_p.read_text(encoding="utf-8")
+        r1_p.write_text(
+            r1_orig.replace(
+                "Across 12,400 phage genomes, protein language model (PLM) embeddings achieved 84.2% accuracy",
+                "Frozen protein language model (PLM) embeddings accurately predicted host family across 12,400 phage genomes, reaching 84.2% accuracy",
+            ),
+            encoding="utf-8",
+        )
+        r_asm = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir))
+        self.assertEqual(r_asm.returncode, 0, msg=r_asm.stdout + r_asm.stderr)
+
+        ro_diff_p = run_dir / "context/reverse_outline_diff.md"
+        self.assertTrue(ro_diff_p.is_file())
+        ro_diff = ro_diff_p.read_text(encoding="utf-8")
+        self.assertIn("-- **[¶1,", ro_diff)
+        self.assertIn("+- **[¶1,", ro_diff)
+        self.assertIn("Frozen protein language model (PLM)", ro_diff)
+
+        # Simulate Phase 3 renumbering on staged assembled/ + combined --write-audit-hashes --stage-verify-shadow
+        asm_draft = run_dir / "assembled/00_draft.md"
+        asm_refs = run_dir / "assembled/99_REFERENCES.md"
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "renumber_manuscript.py",
+                "--draft", str(asm_draft), "--refs", str(asm_refs),
+                "--supp", str(run_dir / "assembled/01_SUPPLEMENTARY.md"),
+                "--renumber-citations",
+            ).returncode,
+            0,
+        )
+        staged_sha = sha256(asm_draft)
+        r_lock = run_py(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir), "--write-audit-hashes", "--stage-verify-shadow",
+        )
+        self.assertEqual(r_lock.returncode, 0, msg=r_lock.stdout + r_lock.stderr)
+        self.assertEqual(sha256(asm_draft), staged_sha)
+        shadow_dir = run_dir / "verify_shadow" / paths["draft"].parent.name
+        self.assertTrue((shadow_dir / "COVER_LETTER.md").is_file())
+        self.assertEqual(sha256(shadow_dir / "draft.md"), staged_sha)
+
+        # Combined --apply-staged --write-revision-diff applies exact bytes, auto-updates passport.json, and runs Companion Sync Check!
+        r_comb = run_py(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir), "--apply-staged", "--write-revision-diff",
+        )
+        self.assertEqual(r_comb.returncode, 0, msg=r_comb.stdout + r_comb.stderr)
+        self.assertEqual(sha256(paths["draft"]), staged_sha)
+        rev_diff = (run_dir / "REVISION_DIFF.md").read_text(encoding="utf-8")
+        self.assertIn("## File Summary (Baseline -> Assembled)", rev_diff)
+        self.assertIn("## Section Architecture & Density Delta (Baseline -> Final)", rev_diff)
+        self.assertIn("| `results_01` | results |", rev_diff)
+        self.assertIn("## Reverse Outline Comparison (Before -> After)", rev_diff)
+        self.assertIn("## Cross-Section Transfer Ledger", rev_diff)
+        self.assertIn("## Companion Sync Check (Read-Only)", rev_diff)
+        self.assertIn("COVER_LETTER.md", rev_diff)
+        self.assertIn("Title updated", rev_diff)
+        self.assertIn("## Per-File Word Diffs", rev_diff)
+        self.assertIn("Frozen", rev_diff)
+
+        # Custom --write-revision-diff output path works too
+        custom_diff = self.tmp / "coauthor_diff.md"
+        r_rd2 = run_py(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir), "--write-revision-diff", str(custom_diff),
+        )
+        self.assertEqual(r_rd2.returncode, 0, msg=r_rd2.stdout + r_rd2.stderr)
+        self.assertTrue(custom_diff.is_file())
+
+        # passport.json was automatically updated by --apply-staged!
+        pp_final = json.loads(pp_path.read_text(encoding="utf-8"))
+        self.assertEqual(pp_final["phase"], "applied")
+        self.assertTrue(pp_final["applied"])
+        self.assertEqual(pp_final["audit_verdict"], "PASS")
+        # verify-resume stays OK after applied (live files now match assembled, not baseline)
+        self.assertEqual(run_py(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(run_dir)).returncode, 0)
+
+    # 9. Template {{placeholder}} conservation, majority-vote legends, blockquotes, orphan legends, monoliths & one-off acronyms
+    def test_templates_smart_legends_monoliths_and_one_off_acronyms(self) -> None:
+        # 9a. Templated manuscript: split detection, template-aware density, Transfer Ledger {{token}} verification, check_integrity conservation
+        tpl_draft = self.tmp / "tpl.template.md"
+        tpl_supp = self.tmp / "tpl_supp.template.md"
+        tpl_draft.write_text(
+            "# Templated Study\n\n## Abstract\n\nAccuracy reached {{acc_main}} across cohorts.\n\n"
+            "## Results\n\n### Primary evaluation\n\n"
+            "Model reached {{acc_main}} ({{ci_main}}) on discovery, {{acc_ext}} ({{ci_ext}}) on external, and {{acc_rep}} ({{ci_rep}}) on replicates (Fig. 1a).\n\n"
+            "Secondary ablation gave {{abl_a}} versus {{abl_b}}, {{abl_c}}, {{abl_d}}, and {{abl_e}}.\n\n"
+            "Third check scored {{chk_1}}, {{chk_2}}, {{chk_3}}, {{chk_4}}, and {{chk_5}}.\n\n"
+            "Fourth check scored {{chk_6}}, {{chk_7}}, {{chk_8}}, {{chk_9}}, and {{chk_10}}.\n\n"
+            "Fifth check scored {{chk_11}}, {{chk_12}}, {{chk_13}}, {{chk_14}}, and {{chk_15}}.\n\n"
+            "{{compfig:1}}\n\n"
+            "**Fig. 1 | Inline templated caption.** Panel a shows {{acc_main}}.\n",
+            encoding="utf-8",
+        )
+        tpl_supp.write_text(
+            "# Supplement\n\n## Supplementary Note 1 | Ablations\n\nBaseline ablation summary.\n",
+            encoding="utf-8",
+        )
+        run_tpl = self.tmp / "run_tpl"
+        r_sp = run_py(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(tpl_draft), "--supp", str(tpl_supp), "--out", str(run_tpl),
+        )
+        self.assertEqual(r_sp.returncode, 0, msg=r_sp.stdout + r_sp.stderr)
+        m_tpl = json.loads((run_tpl / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(m_tpl["layout_flags"]["has_template_tokens"])
+        self.assertTrue(m_tpl["layout_flags"]["inline_figures_in_results"])
+        r1_rec = next(s for s in m_tpl["sections"] if s["id"] == "results_01")
+        self.assertGreater(r1_rec["metrics"]["numbers_per_sentence"], 4.5)
+        self.assertTrue(r1_rec["metrics"]["crowded"])
+        ro_tpl = (run_tpl / "context/reverse_outline_baseline.md").read_text(encoding="utf-8")
+        self.assertNotIn("{{compfig:1}}", ro_tpl)
+        self.assertNotIn("Inline templated caption", ro_tpl)
+
+        # Transfer Ledger verifies {{placeholder}} tokens (even with 0 literal digits!)
+        excerpt_tpl = "Secondary ablation gave {{abl_a}} versus {{abl_b}}, {{abl_c}}, {{abl_d}}, and {{abl_e}}."
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "transfer_ledger.py", "propose",
+                "--run-dir", str(run_tpl), "--id", "T01", "--kind", "demote_to_supp",
+                "--from", "results_01", "--to", "supp_01_01",
+                "--summary", "Move templated ablations", "--excerpt", excerpt_tpl,
+            ).returncode,
+            0,
+        )
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_tpl), "--id", "T01", "--status", "approved").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_tpl), "--id", "T01", "--event", "sent", "--agent", "r1").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_tpl), "--id", "T01", "--event", "received", "--agent", "s1").returncode, 0)
+        # Missing {{abl_a}}..{{abl_e}} in target section MUST FAIL!
+        r_tl_fail = run_py(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run_tpl))
+        self.assertNotEqual(r_tl_fail.returncode, 0)
+        self.assertIn("{{abl_a}}", r_tl_fail.stdout)
+        # Move sentence cleanly into supp_01_01 -> Transfer Ledger & check_integrity BOTH PASS!
+        r1_f = run_tpl / r1_rec["file"]
+        s1_f = run_tpl / next(s["file"] for s in m_tpl["sections"] if s["id"] == "supp_01_01")
+        r1_f.write_text(r1_f.read_text(encoding="utf-8").replace(excerpt_tpl, "Ablations stayed stable (Supplementary Note 1)."), encoding="utf-8")
+        s1_f.write_text(s1_f.read_text(encoding="utf-8") + "\n" + excerpt_tpl + "\n", encoding="utf-8")
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_tpl), "--check-ledger").returncode, 0)
+
+        asm_d = run_tpl / "assembled/00_tpl.template.md"
+        asm_s = run_tpl / "assembled/01_tpl_supp.template.md"
+        r_ci_ok = run_py(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(tpl_draft), "--new", str(asm_d),
+            "--old-supp", str(tpl_supp), "--supp", str(asm_s),
+        )
+        self.assertEqual(r_ci_ok.returncode, 0, msg=r_ci_ok.stdout + r_ci_ok.stderr)
+
+        # Mutating {{acc_main}} -> {{acc_typo}} MUST FAIL as BLOCKER!
+        bad_tpl = self.tmp / "bad_tpl.template.md"
+        bad_tpl.write_text(asm_d.read_text(encoding="utf-8").replace("{{acc_main}}", "{{acc_typo}}"), encoding="utf-8")
+        r_ci_bad = run_py(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(tpl_draft), "--new", str(bad_tpl),
+            "--old-supp", str(tpl_supp), "--supp", str(asm_s),
+        )
+        self.assertNotEqual(r_ci_bad.returncode, 0)
+        self.assertIn("Dropped template placeholder", r_ci_bad.stdout)
+        self.assertIn("Unknown/mutated template placeholder", r_ci_bad.stdout)
+
+        # Unclosed {{broken in --section-check MUST FAIL!
+        unclosed = self.tmp / "unclosed.md"
+        unclosed.write_text("### Results\n\nBroken {{acc_main token here.\n", encoding="utf-8")
+        r_unc = run_py(PA_SCRIPTS / "check_integrity.py", "--section-check", "--new", str(unclosed))
+        self.assertNotEqual(r_unc.returncode, 0)
+        self.assertIn("unbalanced_template_braces", r_unc.stdout)
+
+        # 9b. Smart majority-vote legend ownership, blockquote filtering, orphan legend, monoliths, list items & one-off acronyms
+        mono_para = " ".join(f"word{i}" for i in range(215)) + "."
+        wall_1s = " ".join(f"token{i}" for i in range(58)) + "."
+        smart_d = self.tmp / "smart.md"
+        smart_d.write_text(
+            "# Smart Split Test\n\n## Introduction\n\n"
+            "We analyze clustered regularly interspaced short palindromic repeats (CRISPR), "
+            "protein language models (PLMs), and quantitative zeta xeno yields (QZXY). "
+            "PLMs generalize well, and PLMs scale across cohorts.\n\n"
+            "## Results\n\n### First subsection\n\n"
+            "> **Editorial note:** Retaining Figs. 1 and 2 in this version.\n\n"
+            "Primary signal appears in Fig. 1a and Fig. 1b (passing preview of Fig. 2a).\n\n"
+            f"{mono_para}\n\n"
+            "### Second subsection\n\n"
+            f"{wall_1s}\n\n"
+            "Detailed breakdown in Fig. 2a, Fig. 2b, and Fig. 2c:\n\n"
+            "1. **Regime 1:** First regime description.\n"
+            "2. **Regime 2:** Second regime description.\n\n"
+            "## Main Figure Legends\n\n"
+            "**Fig. 1 | First figure.** Panel a.\n\n"
+            "**Fig. 2 | Second figure.** Panels a–c.\n\n"
+            "## Extended Data Figure Legends\n\n"
+            "**Extended Data Fig. 9 | Orphan extended figure.** Uncited panel.\n",
+            encoding="utf-8",
+        )
+        run_sm = self.tmp / "run_smart"
+        r_sm = run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(smart_d), "--out", str(run_sm))
+        self.assertEqual(r_sm.returncode, 0, msg=r_sm.stdout + r_sm.stderr)
+        m_sm = json.loads((run_sm / "manifest.json").read_text(encoding="utf-8"))
+        # Majority vote gives legend_main_02 to results_02 (3 mentions vs 1 in results_01)!
+        self.assertEqual(m_sm["figure_pairing"]["results_01"]["owned_legend_sections"], ["legend_main_01"])
+        self.assertEqual(m_sm["figure_pairing"]["results_01"]["readonly_legend_sections"], ["legend_main_02"])
+        self.assertEqual(m_sm["figure_pairing"]["results_02"]["owned_legend_sections"], ["legend_main_02"])
+        # Orphan Extended Data Fig. 9 detected!
+        self.assertEqual([u["figure_key"] for u in m_sm["unassigned_legends"]], ["Extended Data Fig. 9"])
+        # One-off acronym flags QZXY ONLY (skips universal CRISPR and 3-use PLM)!
+        oo_names = [x["acronym"] for x in m_sm["one_off_acronyms"]]
+        self.assertIn("QZXY", oo_names)
+        self.assertNotIn("CRISPR", oo_names)
+        self.assertNotIn("PLMs", oo_names)
+        # Reverse Outline tags Blockquote, MONOLITH >200w, 1-SENT WALL, and clean numbered list items
+        ro_sm = (run_sm / "context/reverse_outline_baseline.md").read_text(encoding="utf-8")
+        self.assertIn("_[Blockquote / Note,", ro_sm)
+        self.assertIn("MONOLITH >200w", ro_sm)
+        self.assertIn("1-SENT WALL", ro_sm)
+        self.assertIn("1. **Regime 1:** First regime description.", ro_sm)
+        self.assertIn("2. **Regime 2:** Second regime description.", ro_sm)
+
+        # 9c. Portable sibling template source detection (docs/<study>/draft.md -> src/<study>/draft.template.md)
+        docs_dir = self.tmp / "proj/docs/demo_study"
+        src_dir = self.tmp / "proj/src/demo_study"
+        docs_dir.mkdir(parents=True)
+        src_dir.mkdir(parents=True)
+        ren_draft = docs_dir / "draft.md"
+        tpl_src = src_dir / "draft.template.md"
+        ren_draft.write_text("# Rendered Draft\n\n## Results\n\nAccuracy reached 88.4%.\n", encoding="utf-8")
+        tpl_src.write_text("# Rendered Draft\n\n## Results\n\nAccuracy reached {{acc_main}}.\n", encoding="utf-8")
+        run_det = self.tmp / "run_det"
+        r_det = run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(ren_draft), "--out", str(run_det))
+        self.assertEqual(r_det.returncode, 0, msg=r_det.stdout + r_det.stderr)
+        m_det = json.loads((run_det / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m_det["detected_template_source"], str(tpl_src.resolve()))
+        self.assertIn("Template source detected", (run_det / "context/manuscript_map.md").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

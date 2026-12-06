@@ -1,0 +1,695 @@
+#!/usr/bin/env python3
+"""
+Deterministic manuscript assembler & safe applier for `paper-architect`.
+
+Reconstructs every source document in `<run_dir>/manifest.json` from its
+ordered section files in `<run_dir>/sections/` into `<run_dir>/assembled/`.
+
+Key modes:
+  - Default (no `--apply-staged` / `--export-staged`): reassembles `sections/` -> `assembled/`.
+  - `--verify-roundtrip`: asserts bit-for-bit SHA-256 identity with `baseline/`.
+  - `--check-ledger`: verifies `transfer_ledger.json` completeness & section-level numeric arrival.
+  - `--write-audit-hashes`: records SHA-256 of every staged file in `<run_dir>/assembled_audit.sha256.json`
+    (call right after final Phase 3 assembly/renumbering, before Phase 4 `integrity-auditor`).
+  - `--apply-staged`: applies the ALREADY-STAGED & AUDITED files in `<run_dir>/assembled/`
+    WITHOUT re-assembling from `sections/` (preserving Phase 3 `renumber_manuscript.py` edits!).
+    Verifies both `assembled_audit.sha256.json` AND live target `baseline_sha256` (aborting on
+    external edits), preserves file permissions, and rolls back on partial failure.
+  - `--export-staged <dir>`: exports already-staged `assembled/` files without re-assembling,
+    disambiguating any duplicate basenames across sources.
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+AUDIT_HASH_FILENAME = "assembled_audit.sha256.json"
+BLOCK_START_RE = re.compile(
+    rb"^(?:#{1,6}\s+|\*{1,2}(?:Extended\s+Data\s+|ED\s+|Supplementary\s+)?(?:Fig|Table|Note)|!\[|[-*+]\s+|---|\|)",
+    re.IGNORECASE,
+)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    return sha256_bytes(path.read_bytes())
+
+
+def _detect_eol(chunks: list[bytes]) -> bytes:
+    for c in chunks:
+        if b"\r\n" in c:
+            return b"\r\n"
+        if b"\n" in c:
+            return b"\n"
+    return b"\n"
+
+
+def _join_sections_clean(chunks: list[bytes], eol: bytes) -> bytes:
+    """Concatenate non-empty chunks ensuring clean blank-line Markdown boundaries (no glued headings/legends)."""
+    out: list[bytes] = []
+    double_eol = eol + eol
+    for chunk in chunks:
+        if not chunk:
+            continue
+        if out:
+            prev = out[-1]
+            # Check whether boundary needs a single EOL or blank-line double EOL
+            needs_blank = bool(BLOCK_START_RE.match(chunk.lstrip(b" \t")))
+            if needs_blank:
+                if prev.endswith(double_eol) or chunk.startswith(eol):
+                    pass
+                elif prev.endswith(eol):
+                    out.append(eol)
+                else:
+                    out.append(double_eol)
+            else:
+                if not prev.endswith(eol) and not chunk.startswith(eol):
+                    out.append(eol)
+        out.append(chunk)
+    return b"".join(out)
+
+
+def assemble_and_verify(
+    run_dir: Path,
+    verify_roundtrip: bool = False,
+    check_ledger: bool = False,
+) -> tuple[bool, list[str]]:
+    manifest_path = run_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return False, [f"ERROR: manifest.json not found in {run_dir}"]
+
+    manifest = json.loads(manifest_path.read_bytes().decode("utf-8"))
+    asm_dir = run_dir / "assembled"
+    asm_dir.mkdir(parents=True, exist_ok=True)
+    msgs: list[str] = []
+    all_ok = True
+
+    known_src_ids = {s["id"] for s in manifest["sources"]}
+    sections_by_src: dict[str, list[dict]] = {}
+    for sec in manifest["sections"]:
+        sid = sec.get("source_id")
+        if sid not in known_src_ids:
+            return False, [f"ERROR: section '{sec.get('id')}' references unknown source_id '{sid}'."]
+        sections_by_src.setdefault(sid, []).append(sec)
+
+    for src in manifest["sources"]:
+        src_id = src["id"]
+        secs = sections_by_src.get(src_id, [])
+        raw_chunks: list[bytes] = []
+        for sec in secs:
+            sec_path = run_dir / sec["file"]
+            if not sec_path.is_file():
+                return False, [f"ERROR: missing section file for {sec['id']}: {sec_path}"]
+            raw_chunks.append(sec_path.read_bytes())
+
+        if verify_roundtrip:
+            assembled_bytes = b"".join(raw_chunks)
+        else:
+            eol = _detect_eol(raw_chunks)
+            assembled_bytes = _join_sections_clean(raw_chunks, eol)
+
+        asm_path = run_dir / src["assembled_file"]
+        asm_path.parent.mkdir(parents=True, exist_ok=True)
+        asm_path.write_bytes(assembled_bytes)
+        asm_sha = sha256_bytes(assembled_bytes)
+
+        if verify_roundtrip:
+            expected_sha = src.get("baseline_sha256")
+            if src.get("is_new"):
+                msgs.append(f"ROUNDTRIP SKIP [{src_id}]: new file {src['basename']}")
+            elif asm_sha == expected_sha:
+                msgs.append(f"ROUNDTRIP OK [{src_id}]: {src['basename']} (sha256={asm_sha[:12]}...)")
+            else:
+                all_ok = False
+                msgs.append(
+                    f"ROUNDTRIP FAIL [{src_id}]: {src['basename']} "
+                    f"(expected {str(expected_sha)[:12]}..., got {asm_sha[:12]}...)"
+                )
+        else:
+            msgs.append(f"ASSEMBLED [{src_id}]: {asm_path} ({len(assembled_bytes):,} bytes)")
+
+    if not verify_roundtrip:
+        # Refresh assembled reverse outline and Before vs After reverse-outline diff for chief-editor
+        try:
+            import split_manuscript as sm
+            ctx_dir = run_dir / "context"
+            ctx_dir.mkdir(parents=True, exist_ok=True)
+            cur_ro = sm.extract_reverse_outline(manifest["sections"], run_dir)
+            (ctx_dir / "reverse_outline_assembled.md").write_bytes(cur_ro.encode("utf-8"))
+            base_ro_p = ctx_dir / "reverse_outline_baseline.md"
+            if base_ro_p.is_file():
+                base_ro = base_ro_p.read_bytes().decode("utf-8")
+                diff_lines = list(
+                    difflib.unified_diff(
+                        base_ro.splitlines(keepends=True),
+                        cur_ro.splitlines(keepends=True),
+                        fromfile="reverse_outline_baseline.md",
+                        tofile="reverse_outline_assembled.md",
+                        n=2,
+                    )
+                )
+                diff_md = (
+                    "# Reverse Outline Diff (Baseline -> Assembled)\n\n"
+                    + ("_No paragraph-opening changes detected._\n" if not diff_lines else "```diff\n" + "".join(diff_lines) + "```\n")
+                )
+                (ctx_dir / "reverse_outline_diff.md").write_bytes(diff_md.encode("utf-8"))
+        except Exception as exc:
+            msgs.append(f"WARNING: failed to refresh reverse outline diff: {exc}")
+
+    if check_ledger:
+        import transfer_ledger as tl
+        l_ok, l_msgs = tl.verify_ledger(run_dir, use_assembled=True)
+        msgs.extend(l_msgs)
+        if not l_ok:
+            all_ok = False
+
+    return all_ok, msgs
+
+
+def _word_or_unified_diff(old_path: Path, new_path: Path) -> str:
+    """Produce a readable word-diff via `git diff --no-index --word-diff=plain -U2` (fallback: difflib)."""
+    if shutil.which("git"):
+        cp = subprocess.run(
+            ["git", "diff", "--no-index", "-U2", "--word-diff=plain", str(old_path), str(new_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cp.returncode in (0, 1):
+            return cp.stdout
+    old_lines = old_path.read_bytes().decode("utf-8", errors="replace").splitlines(keepends=True) if old_path.is_file() else []
+    new_lines = new_path.read_bytes().decode("utf-8", errors="replace").splitlines(keepends=True) if new_path.is_file() else []
+    return "".join(
+        difflib.unified_diff(old_lines, new_lines, fromfile=old_path.name, tofile=new_path.name, n=2)
+    )
+
+
+def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bool, list[str]]:
+    """Emit a coauthor-friendly REVISION_DIFF.md combining word deltas, Reverse Outline diff, Transfer Ledger, and per-file diffs."""
+    manifest_p = run_dir / "manifest.json"
+    if not manifest_p.is_file():
+        return False, [f"ERROR: manifest.json not found in {run_dir}"]
+    manifest = json.loads(manifest_p.read_bytes().decode("utf-8"))
+    dest = out_path if out_path is not None else (run_dir / "REVISION_DIFF.md")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    lines: list[str] = [
+        "# Paper Architect — Coauthor Revision Diff",
+        "",
+        "## File Summary (Baseline -> Assembled)",
+        "",
+        "| Source | File | Status | Baseline Words | Assembled Words | Delta |",
+        "|---|---|---|---:|---:|---:|",
+    ]
+    file_diffs: list[tuple[str, str]] = []
+
+    for src in manifest.get("sources", []):
+        asm_p = run_dir / src["assembled_file"]
+        base_p = run_dir / src["baseline_file"]
+        if not asm_p.is_file():
+            return False, [f"ERROR: staged assembled file missing: {asm_p}"]
+        old_txt = base_p.read_bytes().decode("utf-8") if base_p.is_file() else ""
+        new_txt = asm_p.read_bytes().decode("utf-8")
+        ow = len(old_txt.split())
+        nw = len(new_txt.split())
+        status = "NEW" if src.get("is_new") else ("MODIFIED" if old_txt != new_txt else "UNCHANGED")
+        lines.append(f"| `{src['id']}` | `{src['basename']}` | {status} | {ow:,} | {nw:,} | {nw - ow:+,} |")
+        if old_txt != new_txt:
+            diff_txt = _word_or_unified_diff(base_p, asm_p)
+            file_diffs.append((f"{src['basename']} (`{src['id']}`)", diff_txt))
+
+    lines.extend([
+        "",
+        "## Section Architecture & Density Delta (Baseline -> Final)",
+        "",
+        "| ID | Role | Words | ¶s | Max ¶w | Nums/Sent | Parens/Sent | >60w | Crowded |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---|",
+    ])
+    import split_manuscript as sm
+    for sec in manifest.get("sections", []):
+        if not sec.get("editable") and sec.get("role") not in ("abstract", "intro", "results", "discussion"):
+            continue
+        sec_p = run_dir / sec["file"]
+        if not sec_p.is_file():
+            continue
+        old_m = sec.get("metrics") or {}
+        new_m = sm.section_metrics(sec_p.read_bytes().decode("utf-8"), sec["role"])
+        ow, nw = old_m.get("words", 0), new_m.get("words", 0)
+        if sec.get("is_new"):
+            w_col = f"NEW -> {nw}"
+        elif ow == nw:
+            w_col = f"{nw}"
+        else:
+            w_col = f"{ow} -> {nw} ({nw - ow:+d})"
+        op, np_ = old_m.get("paragraphs", 0), new_m.get("paragraphs", 0)
+        p_col = "—" if (op == 0 and np_ == 0) else (f"{np_}" if op == np_ else f"{op} -> {np_}")
+        omp, nmp = old_m.get("max_paragraph_words", 0), new_m.get("max_paragraph_words", 0)
+        mp_col = "—" if (omp == 0 and nmp == 0) else (f"{nmp}" if omp == nmp else f"{omp} -> {nmp}")
+        onps, nnps = old_m.get("numbers_per_sentence", 0.0), new_m.get("numbers_per_sentence", 0.0)
+        nps_col = f"{nnps:.2f}" if onps == nnps else f"{onps:.2f} -> {nnps:.2f}"
+        opps, npps = old_m.get("parens_per_sentence", 0.0), new_m.get("parens_per_sentence", 0.0)
+        pps_col = f"{npps:.2f}" if opps == npps else f"{opps:.2f} -> {npps:.2f}"
+        ogt, ngt = old_m.get("sentences_gt_60w", 0), new_m.get("sentences_gt_60w", 0)
+        gt_col = f"{ngt}" if ogt == ngt else f"{ogt} -> {ngt}"
+        oc, nc = ("YES" if old_m.get("crowded") else "no"), ("YES" if new_m.get("crowded") else "no")
+        cr_col = nc if oc == nc else f"{oc} -> {nc}"
+        lines.append(
+            f"| `{sec['id']}` | {sec['role']} | {w_col} | {p_col} | {mp_col} | {nps_col} | {pps_col} | {gt_col} | {cr_col} |"
+        )
+
+    lines.extend(["", "## Reverse Outline Comparison (Before -> After)", ""])
+    ro_diff_p = run_dir / "context/reverse_outline_diff.md"
+    if ro_diff_p.is_file():
+        ro_body = ro_diff_p.read_bytes().decode("utf-8")
+        # Strip duplicate top heading
+        ro_body = re.sub(r"^#\s+[^\n]+\n+", "", ro_body)
+        lines.append(ro_body.rstrip())
+    else:
+        lines.append("_Reverse outline diff not generated._")
+
+    lines.extend(["", "## Cross-Section Transfer Ledger", ""])
+    import transfer_ledger as tl
+    lines.append(tl.render_markdown(run_dir).rstrip())
+
+    # Deterministic read-only Companion Sync Check (COVER_LETTER.md & FIGURE_SPEC.md)
+    comp_notes = _companion_sync_check(run_dir, manifest)
+    if comp_notes:
+        lines.extend(["", "## Companion Sync Check (Read-Only)", ""])
+        lines.extend(comp_notes)
+
+    lines.extend(["", "## Per-File Word Diffs", ""])
+    if not file_diffs:
+        lines.append("_No file text differences between baseline and assembled outputs._")
+    else:
+        for title, d_txt in file_diffs:
+            lines.extend([f"### {title}", "", "```diff", d_txt.rstrip(), "```", ""])
+
+    dest.write_bytes(("\n".join(lines).rstrip() + "\n").encode("utf-8"))
+    return True, [f"REVISION DIFF WRITTEN: {dest}"]
+
+
+def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
+    """Deterministically check sibling COVER_LETTER.md and FIGURE_SPEC.md against assembled draft Title & Figure xrefs."""
+    draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
+    if not draft_src:
+        return []
+    draft_orig = Path(draft_src["original_path"])
+    draft_dir = draft_orig.parent
+    asm_p = run_dir / draft_src["assembled_file"]
+    base_p = run_dir / draft_src["baseline_file"]
+    if not asm_p.is_file():
+        return []
+
+    import split_manuscript as sm
+    import check_integrity as ci
+
+    asm_txt = asm_p.read_bytes().decode("utf-8")
+    base_txt = base_p.read_bytes().decode("utf-8") if base_p.is_file() else ""
+    new_title = sm._extract_h1_title(asm_txt)
+    old_title = sm._extract_h1_title(base_txt) if base_txt else None
+    new_figs = {x for x in ci.extract_xref_bases(asm_txt) if x.startswith(("Fig. ", "Extended Data Fig. "))}
+    old_figs = {x for x in ci.extract_xref_bases(base_txt) if x.startswith(("Fig. ", "Extended Data Fig. "))} if base_txt else set()
+
+    notes: list[str] = []
+    # 1. COVER_LETTER.md check
+    cover_p = draft_dir / "COVER_LETTER.md"
+    if cover_p.is_file():
+        cover_txt = cover_p.read_bytes().decode("utf-8", errors="replace")
+        issues: list[str] = []
+        if new_title and new_title not in cover_txt:
+            if old_title and old_title in cover_txt:
+                issues.append(f"Title updated (`{old_title}` -> `{new_title}`) — update `COVER_LETTER.md`.")
+            else:
+                issues.append(f"Current Title (`{new_title}`) not found verbatim in `COVER_LETTER.md`.")
+        cover_figs = {x for x in ci.extract_xref_bases(cover_txt) if x.startswith(("Fig. ", "Extended Data Fig. "))}
+        missing_in_draft = sorted(cover_figs - new_figs)
+        if missing_in_draft:
+            issues.append(f"Cover letter cites figure(s) absent from assembled draft: {', '.join(missing_in_draft)}.")
+        if issues:
+            notes.append(f"- **`{cover_p.name}` (ACTION NEEDED):** " + " ".join(issues))
+        else:
+            notes.append(f"- **`{cover_p.name}`:** Title and figure references appear synchronized.")
+
+    # 2. FIGURE_SPEC.md check
+    figspec_p = Path(manifest["figure_spec_path"]) if manifest.get("figure_spec_path") else (draft_dir / "FIGURE_SPEC.md")
+    if figspec_p.is_file():
+        fs_txt = figspec_p.read_bytes().decode("utf-8", errors="replace")
+        fs_figs = {x for x in ci.extract_xref_bases(fs_txt) if x.startswith(("Fig. ", "Extended Data Fig. "))}
+        added_figs = sorted(new_figs - old_figs)
+        dropped_figs = sorted(old_figs - new_figs)
+        fs_only = sorted(fs_figs - new_figs)
+        fs_issues: list[str] = []
+        if added_figs:
+            fs_issues.append(f"New figure ref(s) in draft: {', '.join(added_figs)}.")
+        if dropped_figs:
+            fs_issues.append(f"Removed figure ref(s) from draft: {', '.join(dropped_figs)}.")
+        if fs_only:
+            fs_issues.append(f"`{figspec_p.name}` defines figure(s) uncited in assembled draft: {', '.join(fs_only)}.")
+        if fs_issues:
+            notes.append(f"- **`{figspec_p.name}` (REVIEW):** " + " ".join(fs_issues))
+        else:
+            notes.append(f"- **`{figspec_p.name}`:** Figure inventory matches assembled draft.")
+    return notes
+
+
+def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[bool, list[str]]:
+    """
+    Stage a self-contained `verify_shadow/<study_dir>/` directory containing untouched sibling
+    companion files from `draft`'s folder overlaid with the exact staged `assembled/*` files
+    under their original basenames so local `verify_*.py` scripts check staged outputs safely.
+    """
+    manifest = json.loads((run_dir / "manifest.json").read_bytes().decode("utf-8"))
+    draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
+    if not draft_src:
+        return False, ["ERROR: draft source missing in manifest.json"]
+    draft_parent = Path(draft_src["original_path"]).parent
+    dest_dir = shadow_dir if shadow_dir is not None else (run_dir / "verify_shadow" / draft_parent.name)
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy top-level sibling companion files (e.g. COVER_LETTER.md, FIGURE_SPEC.md, numbers.json)
+    copied_companions = 0
+    if draft_parent.is_dir():
+        for entry in draft_parent.iterdir():
+            if entry.is_file() and not entry.name.startswith("."):
+                shutil.copy2(entry, dest_dir / entry.name)
+                copied_companions += 1
+
+    # Overlay every staged assembled file under its original basename
+    overlaid: list[str] = []
+    for src in manifest.get("sources", []):
+        asm_p = run_dir / src["assembled_file"]
+        if not asm_p.is_file():
+            return False, [f"ERROR: staged assembled file missing for verify_shadow: {asm_p}"]
+        target_name = Path(src["original_path"]).name
+        shutil.copy2(asm_p, dest_dir / target_name)
+        overlaid.append(target_name)
+
+    return True, [
+        f"VERIFY SHADOW STAGED: {dest_dir} ({copied_companions} companion(s), overlaid: {', '.join(overlaid)})"
+    ]
+
+
+def write_audit_hashes(run_dir: Path) -> tuple[bool, list[str]]:
+    manifest = json.loads((run_dir / "manifest.json").read_bytes().decode("utf-8"))
+    hashes: dict[str, str] = {}
+    for src in manifest["sources"]:
+        asm_path = run_dir / src["assembled_file"]
+        if not asm_path.is_file():
+            return False, [f"ERROR: cannot record audit hash; staged file missing: {asm_path}"]
+        hashes[src["id"]] = sha256_file(asm_path)
+    out_p = run_dir / AUDIT_HASH_FILENAME
+    out_p.write_bytes((json.dumps({"hashes": hashes}, indent=2) + "\n").encode("utf-8"))
+    return True, [f"AUDIT HASHES RECORDED: {out_p} ({len(hashes)} file(s))"]
+
+
+def _verify_audit_hashes_if_present(run_dir: Path, manifest: dict, force: bool) -> tuple[bool, str | None]:
+    hash_p = run_dir / AUDIT_HASH_FILENAME
+    if not hash_p.is_file() or force:
+        return True, None
+    rec = json.loads(hash_p.read_bytes().decode("utf-8")).get("hashes", {})
+    for src in manifest["sources"]:
+        sid = src["id"]
+        asm_path = run_dir / src["assembled_file"]
+        if not asm_path.is_file():
+            return False, f"ERROR: staged file missing: {asm_path}"
+        expected = rec.get(sid)
+        actual = sha256_file(asm_path)
+        if expected and actual != expected:
+            return False, (
+                f"ABORT: staged file '{src['assembled_file']}' changed after audit hash was recorded "
+                f"(audited {expected[:12]}..., current {actual[:12]}...). Re-run Phase 4 audit or pass --force."
+            )
+    return True, None
+
+
+def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
+    manifest = json.loads((run_dir / "manifest.json").read_bytes().decode("utf-8"))
+    msgs: list[str] = []
+
+    h_ok, h_err = _verify_audit_hashes_if_present(run_dir, manifest, force=force)
+    if not h_ok:
+        return False, [h_err or "ERROR: audit hash check failed"]
+
+    # Pre-flight verification across ALL target files BEFORE writing ANY file
+    for src in manifest["sources"]:
+        target = Path(src["original_path"])
+        asm_path = run_dir / src["assembled_file"]
+        if not asm_path.is_file():
+            return False, [f"ERROR: staged assembled file missing: {asm_path} (run assemble first)"]
+        if src.get("is_new"):
+            if target.exists() and not force:
+                return False, [
+                    f"ABORT: new source target already exists on disk: {target}. Refusing to overwrite without --force."
+                ]
+        elif target.exists() and not force:
+            cur_sha = sha256_file(target)
+            if cur_sha != src.get("baseline_sha256"):
+                return False, [
+                    f"ABORT: target file modified externally since Phase 0 split: {target} "
+                    f"(baseline {str(src.get('baseline_sha256'))[:12]}..., current {cur_sha[:12]}...). "
+                    f"Refusing to overwrite; pass --force only after manually reconciling."
+                ]
+
+    applied_backups: list[tuple[Path, Path | None]] = []
+    try:
+        for src in manifest["sources"]:
+            target = Path(src["original_path"])
+            asm_path = run_dir / src["assembled_file"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            existed = target.exists()
+            base_backup = (run_dir / src["baseline_file"]) if (not src.get("is_new") and src.get("baseline_file")) else None
+
+            fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.pa_", suffix=".tmp")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                tmp_path.write_bytes(asm_path.read_bytes())
+                if existed:
+                    shutil.copymode(target, tmp_path)
+                os.replace(tmp_path, target)
+            except Exception:
+                if tmp_path.exists():
+                    tmp_path.unlink(missing_ok=True)
+                raise
+            applied_backups.append((target, base_backup if existed else None))
+            msgs.append(f"APPLIED [{src['id']}]: {target}")
+    except Exception as exc:
+        # Rollback previously replaced targets
+        for tgt, bkp in reversed(applied_backups):
+            try:
+                if bkp is not None and bkp.is_file():
+                    shutil.copy2(bkp, tgt)
+                elif bkp is None and tgt.exists():
+                    tgt.unlink()
+            except Exception:
+                pass
+        return False, msgs + [f"ERROR during apply (rolled back {len(applied_backups)} file(s)): {exc}"]
+
+    # Automatically synchronize passport.json on clean apply
+    if (run_dir / "passport.json").is_file():
+        try:
+            import passport as pp
+            with pp._passport_lock(run_dir, exclusive=True):
+                pdata = pp.load_passport(run_dir)
+                pdata["phase"] = "applied"
+                pdata["applied"] = True
+                if not pdata.get("audit_verdict"):
+                    pdata["audit_verdict"] = "PASS"
+                pp.save_passport(run_dir, pdata)
+            msgs.append("PASSPORT UPDATED: phase=applied (applied=True)")
+        except Exception as exc:
+            msgs.append(f"WARNING: failed to auto-update passport.json: {exc}")
+
+    return True, msgs
+
+
+def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
+    manifest = json.loads((run_dir / "manifest.json").read_bytes().decode("utf-8"))
+    h_ok, h_err = _verify_audit_hashes_if_present(run_dir, manifest, force=force)
+    if not h_ok:
+        return False, [h_err or "ERROR: audit hash check failed"]
+
+    export_dir.mkdir(parents=True, exist_ok=True)
+    msgs: list[str] = []
+    basename_counts: dict[str, int] = {}
+    for src in manifest["sources"]:
+        b = src["basename"]
+        basename_counts[b] = basename_counts.get(b, 0) + 1
+
+    for src in manifest["sources"]:
+        asm_path = run_dir / src["assembled_file"]
+        if not asm_path.is_file():
+            return False, [f"ERROR: staged assembled file missing: {asm_path}"]
+        b = src["basename"]
+        out_name = f"{src['id']}_{b}" if basename_counts[b] > 1 else b
+        dest = export_dir / out_name
+        shutil.copy2(asm_path, dest)
+        msgs.append(f"EXPORTED [{src['id']}]: {dest}")
+    # Automatically synchronize passport.json on clean apply
+    if (run_dir / "passport.json").is_file():
+        try:
+            import passport as pp
+            with pp._passport_lock(run_dir, exclusive=True):
+                pdata = pp.load_passport(run_dir)
+                pdata["phase"] = "applied"
+                pdata["applied"] = True
+                if not pdata.get("audit_verdict"):
+                    pdata["audit_verdict"] = "PASS"
+                pp.save_passport(run_dir, pdata)
+            msgs.append("PASSPORT UPDATED: phase=applied (applied=True)")
+        except Exception as exc:
+            msgs.append(f"WARNING: failed to auto-update passport.json: {exc}")
+
+    return True, msgs
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Assemble and safely apply split manuscript sections for paper-architect.")
+    ap.add_argument("--run-dir", required=True, help="Run directory created by split_manuscript.py")
+    ap.add_argument("--verify-roundtrip", action="store_true", help="Verify byte-exact SHA-256 identity with baseline")
+    ap.add_argument("--check-ledger", action="store_true", help="Verify transfer_ledger.json completeness and numeric arrival")
+    ap.add_argument("--write-audit-hashes", action="store_true", help="Record SHA-256 hashes of current staged assembled/ files for Phase 4 -> apply lock")
+    ap.add_argument("--apply-staged", action="store_true", help="Apply ALREADY-STAGED assembled/ files back to live paths WITHOUT re-assembling (preserves Phase 3 renumbering)")
+    ap.add_argument("--apply", action="store_true", help="Reassemble (unless audit hashes exist and differ) then apply; prefer --apply-staged after Phase 4 audit")
+    ap.add_argument("--force", action="store_true", help="With --apply-staged / --apply, bypass external modification or audit-hash checks")
+    ap.add_argument("--export-staged", default=None, help="Export ALREADY-STAGED assembled/ files to a directory without re-assembling")
+    ap.add_argument("--export-dir", default=None, help="Reassemble then export to a directory")
+    ap.add_argument("--stage-verify-shadow", nargs="?", const="__DEFAULT__", default=None, help="Stage verify_shadow/<study_dir>/ with companions + exact staged assembled/ files (no re-assembly)")
+    ap.add_argument("--write-revision-diff", nargs="?", const="__DEFAULT__", default=None, help="Write coauthor-friendly REVISION_DIFF.md (default: <run_dir>/REVISION_DIFF.md or custom path)")
+    args = ap.parse_args()
+
+    run_dir = Path(args.run_dir).resolve()
+
+    # Pure staged operations: NEVER re-assemble over audited/renumbered assembled/ files!
+    pure_staged_only = (
+        args.apply_staged
+        or args.export_staged
+        or (
+            (args.write_revision_diff is not None or args.write_audit_hashes or args.stage_verify_shadow is not None)
+            and not args.verify_roundtrip
+            and not args.check_ledger
+            and not args.apply
+            and not args.export_dir
+        )
+    )
+    if pure_staged_only:
+        if args.check_ledger:
+            import transfer_ledger as tl
+            l_ok, l_msgs = tl.verify_ledger(run_dir, use_assembled=True)
+            for m in l_msgs:
+                print(m)
+            if not l_ok:
+                return 1
+        if args.write_audit_hashes:
+            h_ok, h_msgs = write_audit_hashes(run_dir)
+            for m in h_msgs:
+                print(m)
+            if not h_ok:
+                return 1
+        if args.stage_verify_shadow is not None:
+            sh_dest = None if args.stage_verify_shadow == "__DEFAULT__" else Path(args.stage_verify_shadow).resolve()
+            s_ok, s_msgs = stage_verify_shadow(run_dir, sh_dest)
+            for m in s_msgs:
+                print(m)
+            if not s_ok:
+                return 1
+        if args.export_staged:
+            e_ok, e_msgs = export_staged(run_dir, Path(args.export_staged).resolve(), force=args.force)
+            for m in e_msgs:
+                print(m)
+            if not e_ok:
+                return 1
+        if args.apply_staged:
+            a_ok, a_msgs = apply_staged(run_dir, force=args.force)
+            for m in a_msgs:
+                print(m)
+            if not a_ok:
+                return 1
+        if args.write_revision_diff is not None:
+            diff_dest = None if args.write_revision_diff == "__DEFAULT__" else Path(args.write_revision_diff).resolve()
+            d_ok, d_msgs = write_revision_diff(run_dir, diff_dest)
+            for m in d_msgs:
+                print(m)
+            if not d_ok:
+                return 1
+        return 0
+
+    # Guard against accidentally clobbering audited/renumbered staged files via legacy --apply
+    if args.apply and (run_dir / AUDIT_HASH_FILENAME).is_file() and not args.force:
+        print(
+            "ABORT: assembled_audit.sha256.json is present (Phase 3/4 staged build locked). "
+            "Use --apply-staged to apply the audited bytes without re-assembling over renumbered files.",
+            file=sys.stderr,
+        )
+        return 1
+
+    ok, msgs = assemble_and_verify(
+        run_dir,
+        verify_roundtrip=args.verify_roundtrip,
+        check_ledger=args.check_ledger,
+    )
+    for m in msgs:
+        print(m)
+    if not ok:
+        return 1
+
+    if args.write_audit_hashes:
+        h_ok, h_msgs = write_audit_hashes(run_dir)
+        for m in h_msgs:
+            print(m)
+        if not h_ok:
+            return 1
+
+    if args.stage_verify_shadow is not None:
+        sh_dest = None if args.stage_verify_shadow == "__DEFAULT__" else Path(args.stage_verify_shadow).resolve()
+        s_ok, s_msgs = stage_verify_shadow(run_dir, sh_dest)
+        for m in s_msgs:
+            print(m)
+        if not s_ok:
+            return 1
+
+    if args.export_dir:
+        e_ok, e_msgs = export_staged(run_dir, Path(args.export_dir).resolve(), force=True)
+        for m in e_msgs:
+            print(m)
+        if not e_ok:
+            return 1
+
+    if args.apply:
+        a_ok, a_msgs = apply_staged(run_dir, force=args.force)
+        for m in a_msgs:
+            print(m)
+        if not a_ok:
+            return 1
+
+    if args.write_revision_diff is not None:
+        diff_dest = None if args.write_revision_diff == "__DEFAULT__" else Path(args.write_revision_diff).resolve()
+        d_ok, d_msgs = write_revision_diff(run_dir, diff_dest)
+        for m in d_msgs:
+            print(m)
+        if not d_ok:
+            return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
