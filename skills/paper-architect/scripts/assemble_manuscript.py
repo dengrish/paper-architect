@@ -521,22 +521,30 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
     dest_dir.mkdir(parents=True, exist_ok=True)
     sentinel.write_bytes(b"paper-architect verify_shadow directory\n")
 
-    # Copy top-level sibling companion files (e.g. COVER_LETTER.md, FIGURE_SPEC.md, numbers.json)
+    # Copy top-level sibling companion files (e.g. COVER_LETTER.md, FIGURE_SPEC.md, numbers.json),
+    # excluding non-submitted archive files (`kind == "archive"`).
+    archive_orig_paths = {
+        Path(s["original_path"]).resolve()
+        for s in manifest.get("sources", [])
+        if s.get("kind") == "archive"
+    }
     copied_companions = 0
     companion_targets: set[Path] = set()
     if draft_parent.is_dir():
         for entry in draft_parent.iterdir():
-            if entry.is_file() and not entry.name.startswith("."):
+            if entry.is_file() and not entry.name.startswith(".") and entry.resolve() not in archive_orig_paths:
                 dst_comp = (dest_dir / entry.name).resolve()
                 shutil.copy2(entry, dst_comp)
                 companion_targets.add(dst_comp)
                 copied_companions += 1
 
-    # Overlay every staged assembled file: preserve relative paths inside draft_parent first,
-    # then place external sources without clobbering existing sources OR companions.
+    # Overlay every submitted staged assembled file (`kind != "archive"`): preserve relative paths
+    # inside draft_parent first, then place external sources without clobbering existing sources OR companions.
     in_tree_srcs: list[tuple[dict, Path]] = []
     ext_srcs: list[tuple[dict, Path]] = []
     for src in manifest.get("sources", []):
+        if src.get("kind") == "archive":
+            continue
         orig_p = Path(src["original_path"]).resolve()
         if _is_rel_path(orig_p, draft_parent):
             in_tree_srcs.append((src, orig_p))

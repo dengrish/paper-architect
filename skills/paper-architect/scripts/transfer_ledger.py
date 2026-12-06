@@ -3,7 +3,7 @@
 Concurrency-safe, section-verified Transfer Ledger CLI for `paper-architect`.
 
 Tracks every cross-section result transfer (`move`, `demote_to_supp`,
-`promote_to_main`, `copy_promote`) by immutable `T-ID`:
+`promote_to_main`, `copy_promote`, `cut_to_archive`) by immutable `T-ID`:
   - Uses `fcntl.flock` (`LOCK_EX` for writes, `LOCK_SH` for reads) and atomic
     `tempfile` + `os.fsync` + `os.replace` so parallel swarm workers calling
     `mark` simultaneously never lose updates or corrupt JSON.
@@ -33,7 +33,7 @@ import _pa_shared as ps
 import audit_numbers as an
 import check_integrity as ci
 
-VALID_KINDS = ("move", "demote_to_supp", "promote_to_main", "copy_promote")
+VALID_KINDS = ("move", "demote_to_supp", "promote_to_main", "copy_promote", "cut_to_archive")
 now_iso = ps.now_iso
 
 
@@ -180,6 +180,15 @@ def verify_ledger(
                 ok = t_ok = False
                 msgs.append(f"LEDGER FAIL [{tid}]: target section file missing on disk: {dst_sec_path}")
                 continue
+            if kind == "cut_to_archive":
+                dst_src_meta = src_by_id.get(sec_by_id[dst_sec]["source_id"], {})
+                if dst_src_meta.get("kind") != "archive" and sec_by_id[dst_sec].get("role") not in ("archive", "archive_preamble"):
+                    ok = t_ok = False
+                    msgs.append(
+                        f"LEDGER FAIL [{tid}]: cut_to_archive target '{dst_sec}' must belong to an archive source (e.g. CUT_FINDINGS.md), "
+                        f"not '{dst_src_meta.get('kind', 'unknown')}'."
+                    )
+                    continue
 
             # Build required token counts (backwards-compatible with v1 extracted_numbers list)
             req_counts: dict[str, int] = t.get("extracted_number_counts") or {

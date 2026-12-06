@@ -1124,6 +1124,7 @@ def main() -> int:
     ap.add_argument("--draft", required=True, help="Path to main manuscript Markdown file")
     ap.add_argument("--supp", action="append", default=[], help="Companion supplementary Markdown file(s)")
     ap.add_argument("--refs", default=None, help="Optional external REFERENCES.md file")
+    ap.add_argument("--archive", action="append", default=[], help="Optional existing non-submitted cut/reserved findings archive file(s) (e.g. CUT_FINDINGS.md)")
     ap.add_argument("--figure-spec", default=None, help="Optional read-only FIGURE_SPEC.md file")
     ap.add_argument("--out", required=True, help="Output run directory (created if missing)")
     ap.add_argument("--no-verify", action="store_true", help="Skip automatic SHA-256 round-trip check")
@@ -1158,6 +1159,18 @@ def main() -> int:
             print(f"ERROR: duplicate source path supplied for --refs: {refs_path}", file=sys.stderr)
             return 2
         seen_paths.add(refs_path)
+
+    archive_paths: list[Path] = []
+    for apath in args.archive:
+        p = Path(apath).resolve()
+        if not p.is_file():
+            print(f"ERROR: archive file not found: {p}", file=sys.stderr)
+            return 2
+        if p in seen_paths:
+            print(f"ERROR: duplicate source path supplied for --archive: {p}", file=sys.stderr)
+            return 2
+        seen_paths.add(p)
+        archive_paths.append(p)
 
     out_dir = Path(args.out).resolve()
     base_dir = out_dir / "baseline"
@@ -1231,6 +1244,76 @@ def main() -> int:
             "metrics": section_metrics(refs_text, "references"),
             "preview": first_prose_preview(refs_text),
         })
+
+    # 3b. Existing Cut/Reserved Findings Archive(s) (non-submitted)
+    for a_idx, arch_path in enumerate(archive_paths, start=1):
+        arch_src_id = "archive" if a_idx == 1 else f"archive_{a_idx:02d}"
+        arch_base_name = f"98_{arch_path.name}" if a_idx == 1 else f"98_{a_idx:02d}_{arch_path.name}"
+        arch_base = base_dir / arch_base_name
+        shutil.copy2(arch_path, arch_base)
+        sources.append({
+            "id": arch_src_id,
+            "kind": "archive",
+            "original_path": str(arch_path),
+            "basename": arch_path.name,
+            "baseline_file": f"baseline/{arch_base_name}",
+            "assembled_file": f"assembled/{arch_base_name}",
+            "baseline_sha256": sha256_file(arch_path),
+            "is_new": False,
+        })
+        arch_text = read_utf8_exact(arch_path)
+        arch_lines = arch_text.splitlines(keepends=True)
+        h2_pos = scan_headings(arch_lines, level=2, skip_yaml=True)
+        if not h2_pos:
+            a_fname = alloc.alloc_file(f"10_{arch_src_id}_00_preamble.md")
+            write_utf8_exact(sec_dir / a_fname, arch_text)
+            all_sections.append({
+                "id": alloc.alloc_id(f"{arch_src_id}_00_preamble"),
+                "source_id": arch_src_id,
+                "file": f"sections/{a_fname}",
+                "role": "archive_preamble",
+                "heading": f"{arch_path.name} (cut/reserved archive)",
+                "start_line": 1,
+                "end_line": len(arch_lines),
+                "editable": True,
+                "metrics": section_metrics(arch_text, "archive_preamble"),
+                "preview": first_prose_preview(arch_text),
+            })
+        else:
+            if h2_pos[0][0] > 0:
+                pre_txt = "".join(arch_lines[: h2_pos[0][0]])
+                a_fname = alloc.alloc_file(f"10_{arch_src_id}_00_preamble.md")
+                write_utf8_exact(sec_dir / a_fname, pre_txt)
+                all_sections.append({
+                    "id": alloc.alloc_id(f"{arch_src_id}_00_preamble"),
+                    "source_id": arch_src_id,
+                    "file": f"sections/{a_fname}",
+                    "role": "archive_preamble",
+                    "heading": f"{arch_path.name} (cut/reserved archive)",
+                    "start_line": 1,
+                    "end_line": h2_pos[0][0],
+                    "editable": True,
+                    "metrics": section_metrics(pre_txt, "archive_preamble"),
+                    "preview": first_prose_preview(pre_txt),
+                })
+            for hi, (st, h_title) in enumerate(h2_pos):
+                en = h2_pos[hi + 1][0] if hi + 1 < len(h2_pos) else len(arch_lines)
+                chunk_txt = "".join(arch_lines[st:en])
+                sec_id = alloc.alloc_id(f"{arch_src_id}_{hi + 1:02d}")
+                a_fname = alloc.alloc_file(f"10_{sec_id}_{slugify(h_title, 28)}.md")
+                write_utf8_exact(sec_dir / a_fname, chunk_txt)
+                all_sections.append({
+                    "id": sec_id,
+                    "source_id": arch_src_id,
+                    "file": f"sections/{a_fname}",
+                    "role": "archive",
+                    "heading": h_title,
+                    "start_line": st + 1,
+                    "end_line": en,
+                    "editable": True,
+                    "metrics": section_metrics(chunk_txt, "archive"),
+                    "preview": first_prose_preview(chunk_txt),
+                })
 
     # 4. Snapshot immutable per-section baselines for safe Phase-4 section revert (`manifest_ops.py revert-section`)
     base_sec_dir = out_dir / "baseline_sections"

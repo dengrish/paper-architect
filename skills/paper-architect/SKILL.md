@@ -28,7 +28,9 @@ and proving **100% lossless numeric and structural conservation**.
    Zero fabrication (log gaps as `[AUTHOR ADVISORY]`); preserve genuine numeric
    conflicts untouched and log `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`; 100%
    lossless conservation of numbers, `{{placeholder}}` template tokens,
-   controls, `NS` flags, and caveats (`audit_numbers.py --strict-architect`,
+   controls, `NS` flags, and caveats across the submitted bundle plus any
+   Gate-2-approved `cut_to_archive` entries in non-submitted `CUT_FINDINGS.md`
+   (never auto-cut; verified by `audit_numbers.py --strict-architect`,
    `check_integrity.py`, `transfer_ledger.py verify`).
 3. **Clean Handoff to `/paper-polish`:** Do not run sentence-by-sentence
    `/sciwrite`/`/humanizer` passes here—maintain clean formal prose (`0` prose
@@ -86,7 +88,8 @@ Load references progressively per the Role → Rubric table in
    PA_RUN=$(mktemp -d /tmp/paper_architect.XXXXXX)   # or persistent path
    python3 "<skill_dir>/scripts/split_manuscript.py" \
      --draft "<draft_path>" [--supp "<supp_path>" ...] \
-     [--refs "<refs_path>"] [--figure-spec "<figure_spec_path>"] \
+     [--refs "<refs_path>"] [--archive "<cut_findings_path>" ...] \
+     [--figure-spec "<figure_spec_path>"] \
      --out "$PA_RUN"
    ```
    Generates `manifest.json`, `baseline/`, `baseline_sections/`,
@@ -120,9 +123,12 @@ Load references progressively per the Role → Rubric table in
    `"$PA_RUN/MASTER_BLUEPRINT.md"` and `transfer_ledger.py render --run-dir
    "$PA_RUN"`, and end turn without `swarm_wait`. After approval:
    - Run approved `manifest_ops.py` mutations (`reorder` / `add-section` /
-     `add-source`, which automatically refresh `context/manuscript_map.md` and
-     `figure_pairing`).
-   - Run `transfer_ledger.py decide --status approved|rejected` on every T-ID.
+     `add-source`, including `--kind archive --path <dir>/CUT_FINDINGS.md` when
+     any `cut_to_archive` entry is approved, which automatically refresh
+     `context/manuscript_map.md` and `figure_pairing`).
+   - Run `transfer_ledger.py decide --status approved|rejected` on every T-ID
+     (authors may approve `cut_to_archive` for any finding—off-thesis, weak,
+     redundant, or saved for peer-review revisions—never auto-cut).
    - Lock Blueprint SHA-256: `passport.py set-phase --run-dir "$PA_RUN" --phase
      gate_2_approved --blueprint-path "$PA_RUN/MASTER_BLUEPRINT.md"`.
    - `kill` read-only `supp-curator`.
@@ -138,10 +144,10 @@ sections already in `completed_sections` on resume; enable per-worker
    finalized opening/closing sentences. Advance `phase_2_wave1a_done`.
 2. **Wave 1B (`@abstract`, `@intro`, `@discussion`):** Align against finalized
    Results under the Pre-Trim Conservation Rule. Advance `phase_2_wave1b_done`.
-3. **Wave 2 (`methods`, `supp`, `references`):** Direct or pooled (`≤ 6`
-   concurrent, Briefs E & F); assign Supplement TOC (`08_supp_*_00_preamble.md`)
-   **last**. Post the `section_id -> worker_name` map on `main` and advance
-   `phase_2_wave2_done`.
+3. **Wave 2 (`methods`, `supp`, `archive` if approved, `references`):** Direct
+   or pooled (`≤ 6` concurrent, Briefs E & F); assign Supplement TOC
+   (`08_supp_*_00_preamble.md`) **last**. Post the `section_id -> worker_name`
+   map on `main` and advance `phase_2_wave2_done`.
 
 ### Phase 3 — Staged Assembly, Coherence & Approved Renumbering
 1. Assemble staged outputs (auto-refreshes `context/reverse_outline_assembled.md`
@@ -170,10 +176,13 @@ sections already in `completed_sections` on resume; enable per-worker
 1. Spawn fresh read-only **`integrity-auditor`** (Brief D) running:
    - **Layer A (Deterministic):** `transfer_ledger.py verify --assembled`,
      `audit_numbers.py --show-all --strict-architect` (draft + each pre-existing
-     modified Supplement), `check_integrity.py --show-all` (`--old-refs` if
-     external refs renumbered), and local `verify_*.py` against `verify_shadow/`.
+     modified Supplement, passing `--archive`/`--old-archive` if an archive
+     source exists), `check_integrity.py --show-all` (`--old-refs` if external
+     refs renumbered; `--archive`/`--old-archive` if archive exists), and local
+     `verify_*.py` against `verify_shadow/` (excludes non-submitted archive).
    - **Layer B (Adversarial Mistake Audit):** 6-point diff check (`baseline/` vs
-     `assembled/`).
+     `assembled/`; blocks any *unapproved* drop while allowing author-approved
+     Gate-2 `cut_to_archive` entries preserved verbatim in `CUT_FINDINGS.md`).
    - **Layer C (Before → After Anti-Churn & Improvement Review):** Per-section
      `IMPROVED` / `NEUTRAL` / `REGRESSED` table (flagging any `REGRESSED` or
      wasteful-churn section as `MAJOR`) + top 2–4 concrete before/after wins +
@@ -212,8 +221,9 @@ sections already in `completed_sections` on resume; enable per-worker
 2. **Headline Metrics & Verification:** 1-line overall draft word / density /
    monolith delta + Layer A/B/C, Transfer Ledger, and `verify_*.py` verdicts.
 3. **Actionable Advisories:** Figure Revision Advisories,
-   `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`, `[AUTHOR ADVISORY]`, and any
-   `ACTION NEEDED` Companion Sync items.
+   `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`, `[AUTHOR ADVISORY]`, any
+   `ACTION NEEDED` Companion Sync items, and a clickable link to
+   `CUT_FINDINGS.md` with archived `T-ID`s if created/updated.
 4. **Handoff Block for `/paper-polish`:** Companion paths (`--supp`, `--refs`,
    `verify_*.py`), locked spelling variety, `"Structure & density locked by
    /paper-architect — suppress Step 0 /paper-architect density re-run advisory"`,

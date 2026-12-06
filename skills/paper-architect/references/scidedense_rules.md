@@ -16,15 +16,18 @@ conservation and zero loss of scientific claims, controls, or caveats**.
 
 ## Hard Invariants
 
-1. **Zero dropped claims, controls, or caveats.** Every finding, primary
+1. **Zero unapproved dropped claims, controls, or caveats.** Every finding,
    negative control, `NS` flag, sensitivity caveat, baseline, and protocol
-   qualifier stays in Main Text (the sole exception is explicitly Gate-2-approved
-   archiving of purely obsolete exploratory dead ends).
+   qualifier stays in the submitted manuscript bundle unless the author
+   explicitly approves moving it out via **Gate-2 `cut_to_archive`** into a
+   non-submitted archive file (`CUT_FINDINGS.md`). Agents **never auto-cut**.
 2. **100% numeric conservation, zero mutation & exact binding.** Every
-   non-redundant lifted number must live in a cited Supplementary Note/Table or
-   Methods section, verified programmatically by `scripts/audit_numbers.py
-   --strict-architect` (zero unaccounted drops AND zero novel unsourced/mutated
-   tokens) and `scripts/transfer_ledger.py verify`.
+   non-redundant lifted number must live in a cited Supplementary Note/Table,
+   Methods section, or (for Gate-2-approved cuts) the non-submitted
+   `CUT_FINDINGS.md` archive, verified programmatically by
+   `scripts/audit_numbers.py --strict-architect` (passing `--archive` /
+   `--old-archive` when an archive exists; zero unaccounted drops AND zero
+   novel unsourced/mutated tokens) and `scripts/transfer_ledger.py verify`.
    - Never collapse distinct thresholds or statistical tests under one shared
      modifier, `*P*`-value, or `[CI]`.
    - Never replace explicit comparators with vague filler (`"outperformed baselines"`
@@ -183,6 +186,22 @@ archived in the Supplement.
   `SUPPLEMENTARY.md` (or new `Supplementary Note`) via `scripts/manifest_ops.py`
   at **Gate 2** before Wave 1A begins, using descriptive scientific headings
   (never meta-editing headings like *"Relocated during de-densification"*).
+- **Cutting or reserving findings (`cut_to_archive` → `CUT_FINDINGS.md`):**
+  During Phase 1, workers may propose cutting or parking findings outside the
+  submitted manuscript bundle (e.g., `off-thesis`, `redundant`,
+  `weak/underpowered`, `saved-for-revision`, or `control/caveat-adjacent`
+  analyses) by proposing a `cut_to_archive` ledger entry. `chief-editor` lists
+  each proposal in `MASTER_BLUEPRINT.md` with its cut category and ripple notes
+  (impacted figures, citations, or retained claims) for **explicit author
+  approval at Gate 2**—agents never auto-cut. Authors may approve cutting or
+  holding back any finding (including secondary controls or extra validations
+  saved for peer-review revisions). On Gate 2 approval, Coordinator registers
+  `CUT_FINDINGS.md` via `scripts/manifest_ops.py add-source --kind archive
+  --path <dir>/CUT_FINDINGS.md` (excluded from `verify_shadow/`). Every
+  archived entry preserves the verbatim prose, numbers, citations, template
+  tokens, and original section path so authors can restore it cleanly in a
+  later run (`split_manuscript.py --archive CUT_FINDINGS.md`, verified via
+  `--old-archive`) or reuse it verbatim during peer-review revisions.
 - **Copy-promoting from Supplement to Main Text:** When a Supplement result
   strengthens a thin Results subsection (`< 1–2` core results) or becomes
   decisive, **default to `copy_promote`** (retaining Supplement provenance

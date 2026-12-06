@@ -44,7 +44,7 @@ Methods/Supplement/References.)*
 | `discussion` | `sections/discussion.md`, `scidedense_rules.md` | `04_discussion.md` | `manuscript_map.md`, `MASTER_BLUEPRINT.md`, finalized Wave 1A Results |
 | `supp-curator` *(Ph 1)* | `sections/supplement.md`, `scidedense_rules.md` | **NONE** (read-only; `kill`ed after Gate 2) | `manuscript_map.md`, `sections/08_supp_*.md` |
 | `methods-* / pool` | `sections/methods.md`, `sections/tables_backmatter.md` | Strictly 1 assigned `05_methods_XX_*.md` at a time | `MASTER_BLUEPRINT.md`, `transfer_ledger.json`, finalized Results |
-| `supp-* / pool` | `sections/supplement.md` | Strictly 1 assigned `08_supp_*.md` at a time (`00_preamble.md` TOC **last**) | `MASTER_BLUEPRINT.md`, `transfer_ledger.json`, `baseline/` |
+| `supp-* / pool` | `sections/supplement.md` | Strictly 1 assigned `08_supp_*.md` or `10_archive_*.md` at a time (`00_preamble.md` TOC **last**) | `MASTER_BLUEPRINT.md`, `transfer_ledger.json`, `baseline/` |
 | `references` | `sections/references.md` | `09_references*.md` (hygiene/advisory; no manual renumbering) | `manuscript_map.md`, `MASTER_BLUEPRINT.md`, finalized `sections/*` |
 | `integrity-auditor` *(Ph 4)* | **NONE** (checks against Blueprint + Layer A/B/C rules) | **NONE** (strictly read-only) | `MASTER_BLUEPRINT.md`, `reverse_outline_diff.md`, `transfer_ledger.json`, `baseline/*`, `assembled/*`, `verify_shadow/*` |
 
@@ -64,7 +64,7 @@ Write <run_dir>/MASTER_BLUEPRINT.md with 4 concise sections:
   1. Thesis, Active Venue Row, Archetype & Altitude: Central Rule-of-One thesis, spelling lock, the SINGLE active venue row/caps pasted from venue_profiles.md, active archetype focus, and Venue Altitude & Anti-Defensive Calibration (venue_profiles.md §3).
   2. Word-Budget Allocation & Subheading Spine: `Section ID | Baseline Words | Target Words | Delta` (summing <= venue/verify_*.py cap), declarative subheadings, Reverse Outline fixes (`MONOLITH >200w`, `1-SENT WALL`, one-off `<3`-use acronyms, `unassigned_legends`), plus exceptions-only Desk-Reject Presentation flags (only flag real hits: buried lede, lab-diary order, weak Fig. 1, orphaned claims, defensive framing, Discussion para-1 gap mismatch).
   3. Author-Locked Canonical Glossary & Claim-Strength Boundaries: `Term/Model/Cohort/Metric | Canonical Spelling | Forbidden Variants | Claim-Strength Ceiling`.
-  4. Structural Actions, Figure Advisories & Transfer Ledger: approved reorders/new Notes, Figure Revision Advisories, and transfers registered with verbatim excerpts from untouched sections/ via (pass `--allow-new-target` for planned Gate-2 new sections):
+  4. Structural Actions, Figure Advisories & Transfer Ledger: approved reorders/new Notes/archive (`CUT_FINDINGS.md`), Figure Revision Advisories, and transfers registered with verbatim excerpts from untouched sections/ via (pass `--allow-new-target` for planned Gate-2 new sections; for `cut_to_archive` proposals—off-thesis, redundant, weak, or held back for peer-review revisions—label the cut category and ripple notes on citations/figures/retained claims so the author can decide at Gate 2; NEVER auto-cut):
      python3 <skill_dir>/scripts/transfer_ledger.py propose --run-dir <run_dir> --id T01 --kind <kind> --from <src_id> --to <dst_id> --summary "..." --excerpt-file <tmp_excerpt> [--allow-new-target]
 Post on channel:"main": "@coordinator [BLUEPRINT] ready at <run_dir>/MASTER_BLUEPRINT.md".
 
@@ -83,7 +83,7 @@ Route surgical [FIX-REQUEST] posts on channel:"main" to owning workers via Coord
 You own ONLY: <owned_section_paths> (DO NOT touch other files; read-only context: <readonly_paths>).
 Read before acting: <skill_dir>/references/sections/<rubric> [+ <skill_dir>/references/scidedense_rules.md for abstract/results/discussion] + <run_dir>/context/manuscript_map.md + your owned & read-only files.
 HARD CONTRACT: All findings, numbers, tests, and sample sizes are ASSUMED CORRECT. Zero fabrication (log gaps as [AUTHOR ADVISORY]); flag numeric conflicts as [AUTHOR ADVISORY: INTERNAL CONTRADICTION]; zero prose em dashes `—` or spaced en dashes ` – ` (never swap dashes for parens); keep `$...$`/`$$...$$` math, citations, and `{{placeholder}}` tokens intact.
-Phase 1 (Read-Only Diagnosis — DO NOT edit): Post "@chief-editor [DIAGNOSIS]" (<=1,500 chars): core takeaway, rubric gaps, monolith/density & headline vs demotion triage, Figure Advisories, and [TRANSFER-PROPOSE] items (cross-area to supp-curator on channel:"main"; max 2 exchanges).
+Phase 1 (Read-Only Diagnosis — DO NOT edit): Post "@chief-editor [DIAGNOSIS]" (<=1,500 chars): core takeaway, rubric gaps, monolith/density & headline vs demotion triage, Figure Advisories, and [TRANSFER-PROPOSE] items (`move`/`demote_to_supp`/`copy_promote`, or `cut_to_archive` for off-thesis, weak/redundant, or revision-reserve findings—never auto-cut; cross-area to supp-curator on channel:"main"; max 2 exchanges).
 Phase 2 (ONLY when paged by @coordinator after Gate 2): Read <run_dir>/MASTER_BLUEPRINT.md (obey §1 active venue/altitude/spelling, §2 budgets, §3 Glossary/claim ceilings) and <run_dir>/transfer_ledger.json. Pull incoming text STRICTLY from transfer_ledger.json["verbatim_excerpt"] (never read live sibling files). Edit owned file(s), mark every T-ID:
   python3 <skill_dir>/scripts/transfer_ledger.py mark --run-dir <run_dir> --id <T-ID> --event sent|received --agent <your_name>
 Run local check (must exit 0):
@@ -105,14 +105,14 @@ You are the independent Integrity Auditor (STRICTLY READ-ONLY — NEVER edit man
 Read <run_dir>/manifest.json (for exact baseline/ & assembled/ paths), <run_dir>/MASTER_BLUEPRINT.md, and <run_dir>/context/reverse_outline_diff.md.
 1. Run Layer A deterministic gates:
    - python3 <skill_dir>/scripts/transfer_ledger.py verify --run-dir <run_dir> --assembled
-   - Draft: python3 <skill_dir>/scripts/audit_numbers.py --show-all --strict-architect --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp <run_dir>/<supp_baseline> ...] [--supp <run_dir>/<supp_assembled> ...]
-   - Each pre-existing modified Supplement: python3 <skill_dir>/scripts/audit_numbers.py --show-all --strict-architect --old <run_dir>/<supp_baseline> --new <run_dir>/<supp_assembled> --old-supp <run_dir>/<draft_baseline> --supp <run_dir>/<draft_assembled>
-   - Integrity (pass --old-refs if external refs were renumbered): python3 <skill_dir>/scripts/check_integrity.py --show-all --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp ...] [--supp ...] [--old-refs <run_dir>/<refs_baseline>] [--refs <run_dir>/<refs_assembled>]
-   - Local verify_*.py against <run_dir>/verify_shadow/<study_dir>/ (if verify_*.py hard-codes a repo DOCS/data path, import it in a read-only Python snippet overriding that path variable in memory to <run_dir>/verify_shadow — confirm printed word counts match assembled/, NOT baseline/!).
+   - Draft: python3 <skill_dir>/scripts/audit_numbers.py --show-all --strict-architect --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp <run_dir>/<supp_baseline> ...] [--supp <run_dir>/<supp_assembled> ...] [--old-archive <run_dir>/<archive_baseline> ...] [--archive <run_dir>/<archive_assembled> ...]
+   - Each pre-existing modified Supplement: python3 <skill_dir>/scripts/audit_numbers.py --show-all --strict-architect --old <run_dir>/<supp_baseline> --new <run_dir>/<supp_assembled> --old-supp <run_dir>/<draft_baseline> --supp <run_dir>/<draft_assembled> [--old-archive <run_dir>/<archive_baseline> ...] [--archive <run_dir>/<archive_assembled> ...]
+   - Integrity (pass --old-refs if external refs were renumbered; pass --archive/--old-archive when an archive source exists): python3 <skill_dir>/scripts/check_integrity.py --show-all --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp ...] [--supp ...] [--old-refs <run_dir>/<refs_baseline>] [--refs <run_dir>/<refs_assembled>] [--old-archive ...] [--archive ...]
+   - Local verify_*.py against <run_dir>/verify_shadow/<study_dir>/ (excludes non-submitted archive files; if verify_*.py hard-codes a repo DOCS/data path, import it in a read-only Python snippet overriding that path variable in memory to <run_dir>/verify_shadow — confirm printed word counts match assembled/, NOT baseline/!).
 2. Run Layer B adversarial mistake review (baseline/ vs assembled/):
    (1) Assumed-Correct Findings Lock (0 altered findings/signs/CIs/tests/denominators/claim strength),
-   (2) Controls & caveats intact (0 buried negative controls/falsifications/NS flags),
-   (3) Transfer Ledger fidelity (exact stats & context preserved),
+   (2) Zero unapproved drops: every claim, negative control, falsification, caveat, and `NS` flag stays in the submitted bundle UNLESS explicitly approved by the author at Gate 2 as `cut_to_archive` and preserved verbatim in `CUT_FINDINGS.md` (NEVER block author-approved cuts or revision reserves—even controls or caveats—once verbatim in `CUT_FINDINGS.md`; log a non-blocking wording advisory only if a retained sentence now needs softened scope, and BLOCK any unapproved silent drop),
+   (3) Transfer Ledger fidelity (exact stats & context preserved, including verbatim `cut_to_archive` arrivals),
    (4) Figure panel anchors, inline images/captions, Table immutability & Supplement pointers intact,
    (5) Zero fabricated methods/citations/numbers (genuine gaps logged as [AUTHOR ADVISORY]),
    (6) Blueprint compliance (Glossary, spelling lock, zero prose em-dash / AI-staging regressions).
@@ -133,7 +133,7 @@ HARD CONTRACT: Assumed-Correct Findings; zero fabrication (log gaps as [AUTHOR A
 OWNERSHIP RULE: Edit ONLY your assigned section (<sec_id> -> <file_path>); once you post `[done]`, it is LOCKED read-only unless explicitly targeted by a Coordinator `[FIX-REQUEST]`.
 For each assigned section:
   1. Re-read <run_dir>/transfer_ledger.json fresh; pull incoming text STRICTLY from verbatim_excerpt; obey MASTER_BLUEPRINT.md §1–§3 (active venue/spelling, budgets, Glossary/claim ceilings).
-  2. Apply your rubric surgically; log newly discovered out-of-scope moves as [AUTHOR ADVISORY] (no unapproved mid-Wave-2 transfers).
+  2. Apply your rubric surgically (for `10_archive_*.md` in `CUT_FINDINGS.md`, paste each Gate-2-approved `cut_to_archive` `verbatim_excerpt` verbatim under a short provenance header with `T-ID`, original section, cut category/reason, and date—never invent or edit stats); log newly discovered out-of-scope moves as [AUTHOR ADVISORY] (no unapproved mid-Wave-2 transfers).
   3. Mark approved T-IDs via transfer_ledger.py mark.
   4. Run check_integrity.py --section-check --new <assigned_file> (must exit 0!) [and if >15 editable sections: passport.py mark-section --run-dir <run_dir> --section <sec_id> --agent <your_name>].
   5. Post on channel:"main": "@coordinator [done] <sec_id>: <summary, T-IDs marked, advisories>".

@@ -995,6 +995,7 @@ def check_citations(
     new_text: str,
     refs_text: str | None,
     old_refs_text: str | None = None,
+    archive_text: str | None = None,
 ) -> dict:
     old_c = parse_citations(old_text)
     new_c = parse_citations(new_text)
@@ -1026,6 +1027,23 @@ def check_citations(
         dropped = dropped_by_body
         renumbered_bijection_ok = len(dropped_by_body) == 0
 
+    archived_in_cut: list[int] = []
+    if dropped and archive_text:
+        arch_cites = set(parse_citations(archive_text))
+        arch_norm = re.sub(r"[^a-z0-9]+", " ", archive_text.lower()).strip()
+        still_dropped: list[int] = []
+        for n in dropped:
+            in_arch = n in arch_cites
+            if not in_arch and n in old_ref_map:
+                ref_norm = re.sub(r"[^a-z0-9]+", " ", old_ref_map[n].lower()).strip()
+                if len(ref_norm) >= 16 and ref_norm in arch_norm:
+                    in_arch = True
+            if in_arch:
+                archived_in_cut.append(n)
+            else:
+                still_dropped.append(n)
+        dropped = still_dropped
+
     ref_ids = set(new_ref_map.keys())
     uncited_refs = []
     old_unresolved = []
@@ -1041,6 +1059,7 @@ def check_citations(
         "new_unique": len(new_seen),
         "new_total_mentions": len(new_c),
         "dropped_from_old": dropped,
+        "archived_in_cut": archived_in_cut,
         "added_vs_old": added,
         "renumbered_bijection_ok": renumbered_bijection_ok,
         "old_out_of_order_count": len(old_ooo),
@@ -1486,6 +1505,7 @@ def check_xrefs(
     supp_text: list[tuple[str, str]] | str | None,
     old_supp_text: list[tuple[str, str]] | str | None = None,
     old_supp_is_new: bool = False,
+    archive_text: str | None = None,
 ) -> dict:
     old_bases = extract_xref_bases(old_text)
     new_bases = extract_xref_bases(new_text)
@@ -1512,6 +1532,11 @@ def check_xrefs(
         | _dropped_xref_set_with_note_bijection(old_narr_bases, new_narr_bases, old_note_map, new_note_map)
         | _dropped_xref_set_with_note_bijection(old_bases, new_bases, old_note_map, new_note_map)
     )
+    archived_xrefs: list[str] = []
+    if dropped_bases and archive_text:
+        arch_bases = extract_xref_bases(archive_text)
+        archived_xrefs = [x for x in dropped_bases if x in arch_bases]
+        dropped_bases = [x for x in dropped_bases if x not in arch_bases]
     if old_supp_is_new:
         old_missing = find_missing_supp_targets(old_bases, supp_text)
         old_had_figs = False
@@ -1531,6 +1556,7 @@ def check_xrefs(
         "old_refs": len(old_bases),
         "new_refs": len(new_bases),
         "dropped_figure_or_supp_refs": dropped_bases,
+        "archived_in_cut": archived_xrefs,
         "old_missing_supp_targets": old_missing,
         "missing_supp_targets": new_missing,
         "old_out_of_order_xrefs": old_ooo_xrefs,
@@ -1776,22 +1802,32 @@ def check_template_tokens(
     old_supp_files: list[tuple[str, str]] | None = None,
     supp_files: list[tuple[str, str]] | None = None,
     old_supp_is_new: bool = False,
+    old_archive_files: list[tuple[str, str]] | None = None,
+    archive_files: list[tuple[str, str]] | None = None,
 ) -> dict:
     """
     Verify zero dropped, mutated, or fabricated `{{placeholder}}` tokens.
     When `old_supp_files` is omitted (read-only `--supp`, e.g. paper-polish), compare draft tokens
     directly so deletions from `draft.template.md` cannot be masked by identical tokens in `--supp`.
     When `--old-supp` is provided (or `old_supp_is_new=True`), verify bundle-wide conservation AND
-    ensure no structural figure/table macro (`{{compfig:...}}`) is dropped from the draft itself.
+    ensure no structural figure/table macro (`{{compfig:...}}`) is dropped from the draft itself
+    unless explicitly archived in `--archive` (`CUT_FINDINGS.md`).
     """
     old_draft = extract_template_tokens(old_text)
     new_draft = extract_template_tokens(new_text)
+    arch_toks = Counter()
+    for _, txt in (archive_files or []):
+        arch_toks.update(extract_template_tokens(txt))
+    old_arch_toks = Counter()
+    for _, txt in (old_archive_files or []):
+        old_arch_toks.update(extract_template_tokens(txt))
 
     if old_supp_files is None and not old_supp_is_new:
         old_all = old_draft
         new_all = new_draft
         dropped = sorted(set(old_all.keys()) - set(new_all.keys()))
-        novel = sorted(set(new_all.keys()) - set(old_all.keys())) if old_all else []
+        allowed_old = set(old_all.keys()) | set(old_arch_toks.keys())
+        novel = sorted(set(new_all.keys()) - allowed_old) if allowed_old else []
     else:
         old_all = Counter(old_draft)
         for _, txt in (old_supp_files or []):
@@ -1804,15 +1840,20 @@ def check_template_tokens(
         old_draft_struct = {t for t in old_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
         new_draft_struct = {t for t in new_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
         dropped = sorted(dropped_set | (old_draft_struct - new_draft_struct))
-        novel = sorted(set(new_all.keys()) - set(old_all.keys())) if old_all else []
+        allowed_old = set(old_all.keys()) | set(old_arch_toks.keys())
+        novel = sorted(set(new_all.keys()) - allowed_old) if allowed_old else []
+
+    archived_in_cut = [t for t in dropped if t in arch_toks]
+    dropped = [t for t in dropped if t not in arch_toks]
 
     return {
-        "has_template_tokens": bool(old_all or new_all),
+        "has_template_tokens": bool(old_all or new_all or arch_toks),
         "old_unique": len(old_all),
         "new_unique": len(new_all),
         "old_total": sum(old_all.values()),
         "new_total": sum(new_all.values()),
         "dropped_tokens": dropped,
+        "archived_in_cut": archived_in_cut,
         "novel_tokens": novel,
     }
 
@@ -2693,6 +2734,8 @@ def main() -> int:
     ap.add_argument("--new", required=True, help="Draft file path or git:<rev>:<path>")
     ap.add_argument("--supp", action="append", default=[], help="Companion supplementary file(s)")
     ap.add_argument("--old-supp", action="append", default=[], help="Optional baseline supplementary file(s) to detect new markup/table regressions in --supp")
+    ap.add_argument("--archive", action="append", default=[], help="Optional non-submitted archive file(s) holding approved cut/reserved findings (e.g. CUT_FINDINGS.md)")
+    ap.add_argument("--old-archive", action="append", default=[], help="Optional baseline archive file(s) if CUT_FINDINGS.md existed before this run")
     ap.add_argument("--refs", default=None, help="Optional REFERENCES.md file")
     ap.add_argument("--old-refs", default=None, help="Optional baseline REFERENCES.md file (enables bijection-aware citation checks after approved renumbering)")
     ap.add_argument("--show-all", action="store_true", help="Print all dense trigger sentences and warnings without truncation")
@@ -2719,11 +2762,20 @@ def main() -> int:
     supp_source = supp_files if args.supp else None
     is_brand_new_supp = bool(args.old_supp) and all(p in ("/dev/null", os.devnull) for p in args.old_supp)
     old_supp_source = None if (old_supp_files is None or is_brand_new_supp) else old_supp_files
+    archive_files = [(Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1], load_text(p)) for p in args.archive]
+    old_archive_files = (
+        None
+        if (is_single_file_mode or not args.old_archive)
+        else [(Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1], load_text(p)) for p in args.old_archive]
+    )
+    archive_joined = "\n\n".join(txt for _, txt in archive_files) if archive_files else None
     refs_text = load_text(args.refs) if args.refs else None
     old_refs_text = load_text(args.old_refs) if args.old_refs else None
 
-    cites = check_citations(old_text, new_text, refs_text, old_refs_text=old_refs_text)
-    xrefs = check_xrefs(old_text, new_text, supp_source, old_supp_text=old_supp_source, old_supp_is_new=is_brand_new_supp)
+    cites = check_citations(old_text, new_text, refs_text, old_refs_text=old_refs_text, archive_text=archive_joined)
+    xrefs = check_xrefs(
+        old_text, new_text, supp_source, old_supp_text=old_supp_source, old_supp_is_new=is_brand_new_supp, archive_text=archive_joined
+    )
     acros = check_acronyms(old_text, new_text)
     tpl_chk = check_template_tokens(
         old_text,
@@ -2731,11 +2783,14 @@ def main() -> int:
         old_supp_files=old_supp_source,
         supp_files=supp_files,
         old_supp_is_new=is_brand_new_supp,
+        old_archive_files=old_archive_files,
+        archive_files=archive_files,
     )
     hyg = check_hygiene(old_text, new_text, is_preflight=is_single_file_mode)
     _hmap = _heading_map(new_text)
     hyg["_first_heading"] = _hmap[0][1] if (len(_hmap) == 1) else ""
     supp_chk = check_supp_integrity(old_supp_files, supp_files)
+    archive_chk = check_supp_integrity(old_archive_files, archive_files) if archive_files else None
     recs = preflight_recommendations(hyg, has_supp=bool(args.supp))
 
     blockers = []
@@ -2744,9 +2799,13 @@ def main() -> int:
 
     if cites["dropped_from_old"]:
         blockers.append(f"Dropped citations vs baseline: {cites['dropped_from_old']}")
+    if cites.get("archived_in_cut"):
+        warnings.append(f"Citations moved to --archive (non-blocking): {cites['archived_in_cut']}")
 
     if not is_single_file_mode and tpl_chk["dropped_tokens"]:
         blockers.append(f"Dropped template placeholder(s) vs baseline: {tpl_chk['dropped_tokens']}")
+    if not is_single_file_mode and tpl_chk.get("archived_in_cut"):
+        warnings.append(f"Template placeholder(s) moved to --archive (non-blocking): {tpl_chk['archived_in_cut']}")
     if not is_single_file_mode and tpl_chk["novel_tokens"]:
         blockers.append(f"Unknown/mutated template placeholder(s) not in baseline: {tpl_chk['novel_tokens']}")
 
@@ -2772,6 +2831,8 @@ def main() -> int:
 
     if xrefs["dropped_figure_or_supp_refs"]:
         blockers.append(f"Dropped Figure/Supplementary cross-refs: {xrefs['dropped_figure_or_supp_refs']}")
+    if xrefs.get("archived_in_cut"):
+        warnings.append(f"Figure/Supplementary cross-refs moved to --archive (non-blocking): {xrefs['archived_in_cut']}")
 
     if xrefs["missing_supp_targets"]:
         newly_missing = sorted(set(xrefs["missing_supp_targets"]) - set(xrefs["old_missing_supp_targets"]))
@@ -2838,6 +2899,19 @@ def main() -> int:
             blockers.append(f"New malformed Markdown table rows in --supp: {supp_chk['new_malformed_tables']}")
         else:
             preexisting.append(f"Malformed Markdown table rows in --supp (pre-existing): {supp_chk['malformed_tables']}")
+
+    if archive_chk is not None:
+        arch_struct_unbal = [x for x in archive_chk["markup_unbalanced"] if not _is_emphasis_markup_issue(x)]
+        arch_new_unbal = (
+            [x for x in archive_chk["new_markup_unbalanced"] if not _is_emphasis_markup_issue(x)]
+            if old_archive_files is not None
+            else arch_struct_unbal
+        )
+        if not args.preflight and arch_new_unbal:
+            blockers.append(f"Unbalanced structural delimiters in --archive: {arch_new_unbal}")
+        arch_new_tbl = archive_chk["new_malformed_tables"] if old_archive_files is not None else archive_chk["malformed_tables"]
+        if not args.preflight and arch_new_tbl:
+            blockers.append(f"Malformed Markdown table rows in --archive: {arch_new_tbl}")
 
     if acros["lost_definitions_still_used"]:
         warnings.append(f"Acronyms defined in baseline but possibly undefined in final (advisory — verify in Layer B): {acros['lost_definitions_still_used']}")

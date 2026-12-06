@@ -28,7 +28,7 @@
 
 - **Assumed-Correct Findings Contract:** Never critiques statistical validity, reruns analyses, invents missing parameters/citations, or alters empirical numbers, signs, tests, or claim strength. Genuine cross-section numeric conflicts are left untouched and logged as `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`.
 - **Zero-Dependency Cross-Platform Python Tooling:** All scripts in `skills/paper-architect/scripts/` use only the Python 3.10+ standard library (shared `_pa_shared.py` for POSIX `fcntl` / Windows `msvcrt` locks, atomic `os.replace()` writes, and BOM/YAML/fence-safe Markdown scanning; `audit_numbers.py` & `check_integrity.py` paired as standalone verification scripts). Tested on Linux, macOS, and Windows.
-- **100% Lossless Transfer Ledger & Conservation:** Every `move`, `demote_to_supp`, `promote_to_main`, or `copy_promote` is tracked by `T-ID` (`SENT` + `RECEIVED`) with exact target-section numeric & `{{placeholder}}` multiplicity verification.
+- **100% Lossless Transfer Ledger & Cut/Reserve Archive:** Every `move`, `demote_to_supp`, `promote_to_main`, `copy_promote`, or Gate-2-approved `cut_to_archive` is tracked by `T-ID` (`SENT` + `RECEIVED`) with exact target-section numeric & `{{placeholder}}` multiplicity verification. Approved cuts or findings held back for peer-review revisions are saved verbatim in a non-submitted `CUT_FINDINGS.md` archive (never auto-cut; excluded from `verify_shadow/`; restorable in later runs via `--archive` / `--old-archive`).
 - **Template-Generated Manuscript Support:** Detects sibling `*.template.md` sources and enforces 100% `{{placeholder}}` conservation (zero dropped, typo'd, fabricated, or unclosed tokens).
 - **Resumable Multi-Session Runs:** Interrupt and resume large 20–50+ section manuscripts via `passport.py verify-resume` + `passport.py status`, detecting any external edits to live files or `MASTER_BLUEPRINT.md`.
 
@@ -46,7 +46,7 @@ git clone https://github.com/dengrish/paper-architect.git ~/.gemini/config/plugi
 Restart or reload plugins in Antigravity, then invoke `/paper-architect` on any Markdown manuscript bundle.
 
 ### Standalone Agent Skill (Claude Code / Codex / Cursor / Gemini CLI)
-Copy or symlink `skills/paper-architect` into your agent's skills directory (for example `~/.claude/skills/paper-architect` or `~/.codex/skills/paper-architect`). When native `swarm` orchestration is unavailable, `/paper-architect` automatically falls back to its hub-and-spoke subagent protocol (`references/editorial_protocol.md` §5).
+Copy or symlink `skills/paper-architect` into your agent's skills directory (for example `~/.claude/skills/paper-architect` or `~/.codex/skills/paper-architect`). When native `swarm` orchestration is unavailable, `/paper-architect` automatically falls back to its hub-and-spoke subagent protocol (`references/editorial_protocol.md` §4).
 
 ---
 
@@ -90,7 +90,7 @@ paper-architect/
     │   ├── audit_numbers.py                   # Numeric conservation & --strict-architect mutation blocker
     │   └── check_integrity.py                 # Citations, xrefs, markup, tables, {{placeholders}} & hygiene
     └── tests/
-        └── test_paper_architect_scripts.py    # 11-suite automated regression test suite
+        └── test_paper_architect_scripts.py    # 13-suite automated regression test suite
 ```
 
 ---

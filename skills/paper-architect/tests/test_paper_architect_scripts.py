@@ -1914,6 +1914,249 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertNotIn("swarm_narrator", ep_txt)
         self.assertIn("hard-codes a repo DOCS/data path", ep_txt)
 
+    # 13. Gate-2-approved cut_to_archive -> non-submitted CUT_FINDINGS.md + verify_shadow exclusion + restore round-trip
+    def test_cut_to_archive_and_restore(self) -> None:
+        proj = self.tmp / "cut_archive_proj"
+        proj.mkdir()
+        draft_p = proj / "draft.template.md"
+        supp_p = proj / "SUPPLEMENTARY.md"
+        cut_p = proj / "CUT_FINDINGS.md"
+        cut_excerpt = (
+            "An exploratory secondary cohort (n = 47) scored 73.4% with {{cut_metric}} "
+            "(Extended Data Fig. 2a) [2].\n\n{{compfig:2}}"
+        )
+        draft_p.write_text(
+            "# Cut Archive Study\n\n## Abstract\n\nCore accuracy reached 88.1% [1].\n\n"
+            "## Results\n\n### Core prediction\n\n"
+            "Core accuracy reached 88.1% across 120 samples (Fig. 1a) [1].\n\n"
+            f"{cut_excerpt}\n\n"
+            "## Main Figure Legends\n\n**Fig. 1 | Main benchmark.** Panel a.\n\n"
+            "## References\n\n1. Alpha Study (2024).\n2. Beta Exploratory Study (2024).\n",
+            encoding="utf-8",
+        )
+        supp_p.write_text(
+            "# Supplementary Information\n\n## Supplementary Note 1 | Baseline\n\nBaseline value 51.0%.\n",
+            encoding="utf-8",
+        )
+
+        # 13a. Split, propose cut_to_archive, reject non-archive target, approve archive target, assemble & verify
+        run1 = self.tmp / "run_cut1"
+        r_sp1 = run_py(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(draft_p), "--supp", str(supp_p), "--out", str(run1),
+        )
+        self.assertEqual(r_sp1.returncode, 0, msg=r_sp1.stdout + r_sp1.stderr)
+
+        # Propose cut_to_archive to planned new archive section (--allow-new-target)
+        r_prop = run_py(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run1), "--id", "T01", "--kind", "cut_to_archive",
+            "--from", "results_01", "--to", "archive_01",
+            "--summary", "Reserve exploratory cohort for peer-review revisions [saved-for-revision]",
+            "--excerpt", cut_excerpt, "--allow-new-target",
+        )
+        self.assertEqual(r_prop.returncode, 0, msg=r_prop.stdout + r_prop.stderr)
+
+        # Verify cut_to_archive targeting a non-archive section (supp_01_01) MUST FAIL transfer_ledger verify!
+        r_bad_prop = run_py(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run1), "--id", "T99", "--kind", "cut_to_archive",
+            "--from", "results_01", "--to", "supp_01_01",
+            "--summary", "Invalid non-archive target", "--excerpt", "Baseline value 51.0%.",
+        )
+        self.assertEqual(r_bad_prop.returncode, 0, msg=r_bad_prop.stdout + r_bad_prop.stderr)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run1), "--id", "T99", "--status", "approved").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run1), "--id", "T99", "--event", "sent", "--agent", "r1").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run1), "--id", "T99", "--event", "received", "--agent", "s1").returncode, 0)
+        r_bad_ver = run_py(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run1))
+        self.assertNotEqual(r_bad_ver.returncode, 0)
+        self.assertIn("must belong to an archive source", r_bad_ver.stdout)
+        # Reject T99 cleanly so only T01 proceeds
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run1), "--id", "T99", "--status", "rejected").returncode, 0)
+
+        # Gate 2: create brand-new CUT_FINDINGS.md archive source + section, then approve T01
+        r_add_src = run_py(
+            PA_SCRIPTS / "manifest_ops.py", "add-source",
+            "--run-dir", str(run1), "--kind", "archive", "--path", str(cut_p),
+        )
+        self.assertEqual(r_add_src.returncode, 0, msg=r_add_src.stdout + r_add_src.stderr)
+        r_add_sec = run_py(
+            PA_SCRIPTS / "manifest_ops.py", "add-section",
+            "--run-dir", str(run1), "--source", "archive", "--id", "archive_01",
+            "--role", "archive", "--heading", "Cut 1: Exploratory secondary cohort (T01)",
+            "--content", (
+                "## Cut 1: Exploratory secondary cohort (T01)\n\n"
+                "- **Origin:** `results_01`\n- **Category:** `saved-for-revision`\n\n"
+                f"{cut_excerpt}\n"
+            ),
+        )
+        self.assertEqual(r_add_sec.returncode, 0, msg=r_add_sec.stdout + r_add_sec.stderr)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run1), "--id", "T01", "--status", "approved").returncode, 0)
+
+        m1 = json.loads((run1 / "manifest.json").read_text(encoding="utf-8"))
+        arch_src = next(s for s in m1["sources"] if s["kind"] == "archive")
+        self.assertEqual(arch_src["id"], "archive")
+        r1_file = run1 / next(s["file"] for s in m1["sections"] if s["id"] == "results_01")
+        r1_file.write_text(
+            r1_file.read_text(encoding="utf-8").replace(f"\n\n{cut_excerpt}", ""),
+            encoding="utf-8",
+        )
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run1), "--id", "T01", "--event", "sent", "--agent", "results-1").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run1), "--id", "T01", "--event", "received", "--agent", "supp-1").returncode, 0)
+
+        r_asm1 = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run1), "--check-ledger")
+        self.assertEqual(r_asm1.returncode, 0, msg=r_asm1.stdout + r_asm1.stderr)
+        r_lock1 = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run1), "--write-audit-hashes", "--stage-verify-shadow")
+        self.assertEqual(r_lock1.returncode, 0, msg=r_lock1.stdout + r_lock1.stderr)
+
+        # verify_shadow MUST contain draft + supp, and MUST EXCLUDE non-submitted CUT_FINDINGS.md!
+        sh1 = run1 / "verify_shadow" / proj.name
+        self.assertTrue((sh1 / "draft.template.md").is_file())
+        self.assertTrue((sh1 / "SUPPLEMENTARY.md").is_file())
+        self.assertFalse((sh1 / "CUT_FINDINGS.md").exists())
+
+        base_d1 = run1 / "baseline/00_draft.template.md"
+        asm_d1 = run1 / "assembled/00_draft.template.md"
+        base_s1 = run1 / "baseline/01_SUPPLEMENTARY.md"
+        asm_s1 = run1 / "assembled/01_SUPPLEMENTARY.md"
+        asm_a1 = run1 / arch_src["assembled_file"]
+        self.assertTrue(asm_a1.is_file())
+
+        # audit_numbers --strict-architect PASSES with --archive, FAILS without --archive, FAILS on fabricated number!
+        r_an_ok = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect", "--json",
+            "--old", str(base_d1), "--new", str(asm_d1),
+            "--old-supp", str(base_s1), "--supp", str(asm_s1),
+            "--archive", str(asm_a1),
+        )
+        self.assertEqual(r_an_ok.returncode, 0, msg=r_an_ok.stdout + r_an_ok.stderr)
+        an_rep = json.loads(r_an_ok.stdout)
+        cons1 = an_rep["conservation"]
+        self.assertEqual(cons1["unaccounted"], [])
+        self.assertEqual(cons1["added_or_mutated"], [])
+        cut_toks = {item["token"] for item in cons1["archived_in_cut_details"]}
+        self.assertIn("73.4%", cut_toks)
+        self.assertIn("47", cut_toks)
+
+        r_an_no_arch = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(base_d1), "--new", str(asm_d1),
+            "--old-supp", str(base_s1), "--supp", str(asm_s1),
+        )
+        self.assertNotEqual(r_an_no_arch.returncode, 0)
+
+        fab_d = self.tmp / "fab_draft.md"
+        fab_a = self.tmp / "fab_archive.md"
+        fab_d.write_text(
+            asm_d1.read_text(encoding="utf-8").replace(
+                "across 120 samples (Fig. 1a) [1].",
+                "across 120 samples with fabricated 99.9% (Fig. 1a) [1].",
+            ),
+            encoding="utf-8",
+        )
+        fab_a.write_text(asm_a1.read_text(encoding="utf-8") + "\nFabricated 99.9%.\n", encoding="utf-8")
+        r_an_fab = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(base_d1), "--new", str(fab_d),
+            "--old-supp", str(base_s1), "--supp", str(asm_s1),
+            "--archive", str(fab_a),
+        )
+        self.assertNotEqual(r_an_fab.returncode, 0)
+
+        # check_integrity PASSES with --archive (archived_in_cut warnings, 0 BLOCKER), FAILS without --archive or on broken table!
+        r_ci_ok = run_py(
+            PA_SCRIPTS / "check_integrity.py", "--json",
+            "--old", str(base_d1), "--new", str(asm_d1),
+            "--old-supp", str(base_s1), "--supp", str(asm_s1),
+            "--archive", str(asm_a1),
+        )
+        self.assertEqual(r_ci_ok.returncode, 0, msg=r_ci_ok.stdout + r_ci_ok.stderr)
+        ci_rep = json.loads(r_ci_ok.stdout)
+        self.assertEqual(ci_rep["blockers"], [])
+        self.assertIn(2, ci_rep["citations"]["archived_in_cut"])
+        self.assertIn("Extended Data Fig. 2", ci_rep["cross_references"]["archived_in_cut"])
+        self.assertIn("{{cut_metric}}", ci_rep["template_tokens"]["archived_in_cut"])
+        self.assertIn("{{compfig:2}}", ci_rep["template_tokens"]["archived_in_cut"])
+
+        r_ci_no_arch = run_py(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(base_d1), "--new", str(asm_d1),
+            "--old-supp", str(base_s1), "--supp", str(asm_s1),
+        )
+        self.assertNotEqual(r_ci_no_arch.returncode, 0)
+
+        bad_arch = self.tmp / "bad_table_archive.md"
+        bad_arch.write_text(asm_a1.read_text(encoding="utf-8") + "\n| A | B |\n|---|---|\n| 1 | 2 | 3 |\n", encoding="utf-8")
+        r_ci_bad_tbl = run_py(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(base_d1), "--new", str(asm_d1),
+            "--old-supp", str(base_s1), "--supp", str(asm_s1),
+            "--archive", str(bad_arch),
+        )
+        self.assertNotEqual(r_ci_bad_tbl.returncode, 0)
+        self.assertIn("Malformed Markdown table rows in --archive", r_ci_bad_tbl.stdout)
+
+        # Apply staged -> creates live CUT_FINDINGS.md cleanly
+        r_app1 = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run1), "--apply-staged", "--write-revision-diff")
+        self.assertEqual(r_app1.returncode, 0, msg=r_app1.stdout + r_app1.stderr)
+        self.assertTrue(cut_p.is_file())
+        self.assertIn("73.4%", cut_p.read_text(encoding="utf-8"))
+        self.assertNotIn("73.4%", draft_p.read_text(encoding="utf-8"))
+
+        # 13b. Second-run RESTORE flow: split with pre-existing --archive, restore finding into draft, verify via --old-archive!
+        run2 = self.tmp / "run_restore2"
+        r_sp2 = run_py(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(draft_p), "--supp", str(supp_p), "--archive", str(cut_p), "--out", str(run2),
+        )
+        self.assertEqual(r_sp2.returncode, 0, msg=r_sp2.stdout + r_sp2.stderr)
+        m2 = json.loads((run2 / "manifest.json").read_text(encoding="utf-8"))
+        arch_src2 = next(s for s in m2["sources"] if s["kind"] == "archive")
+        self.assertIn("archive_01", [s["id"] for s in m2["sections"]])
+
+        # Restore cut_excerpt back into draft results_01 and clear archive_01 body
+        r1_f2 = run2 / next(s["file"] for s in m2["sections"] if s["id"] == "results_01")
+        a1_f2 = run2 / next(s["file"] for s in m2["sections"] if s["id"] == "archive_01")
+        r1_f2.write_text(r1_f2.read_text(encoding="utf-8").rstrip("\n") + f"\n\n{cut_excerpt}\n", encoding="utf-8")
+        a1_f2.write_text("## Cut 1: Exploratory secondary cohort (T01)\n\n_Restored to Main Text._\n", encoding="utf-8")
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run2)).returncode, 0)
+
+        # verify_shadow MUST STILL exclude pre-existing CUT_FINDINGS.md even though it now exists in draft_parent!
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run2), "--stage-verify-shadow").returncode,
+            0,
+        )
+        self.assertFalse((run2 / "verify_shadow" / proj.name / "CUT_FINDINGS.md").exists())
+
+        base_d2 = run2 / "baseline/00_draft.template.md"
+        asm_d2 = run2 / "assembled/00_draft.template.md"
+        base_s2 = run2 / "baseline/01_SUPPLEMENTARY.md"
+        asm_s2 = run2 / "assembled/01_SUPPLEMENTARY.md"
+        base_a2 = run2 / arch_src2["baseline_file"]
+        asm_a2 = run2 / arch_src2["assembled_file"]
+
+        r_an_rest = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect", "--json",
+            "--old", str(base_d2), "--new", str(asm_d2),
+            "--old-supp", str(base_s2), "--supp", str(asm_s2),
+            "--old-archive", str(base_a2), "--archive", str(asm_a2),
+        )
+        self.assertEqual(r_an_rest.returncode, 0, msg=r_an_rest.stdout + r_an_rest.stderr)
+        rest_rep = json.loads(r_an_rest.stdout)
+        rest_added = rest_rep["conservation"]["added_or_mutated"]
+        rest_from_arch = {item["token"] for item in rest_added if item.get("from_old_archive")}
+        self.assertIn("73.4%", rest_from_arch)
+        self.assertIn("47", rest_from_arch)
+        self.assertTrue(all(item.get("from_old_archive") for item in rest_added))
+
+        r_ci_rest = run_py(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(base_d2), "--new", str(asm_d2),
+            "--old-supp", str(base_s2), "--supp", str(asm_s2),
+            "--old-archive", str(base_a2), "--archive", str(asm_a2),
+        )
+        self.assertEqual(r_ci_rest.returncode, 0, msg=r_ci_rest.stdout + r_ci_rest.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

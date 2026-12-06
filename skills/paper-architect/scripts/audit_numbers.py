@@ -596,20 +596,22 @@ def main() -> int:
     ap.add_argument("--new", required=True, help="After file path or git:<rev>:<path>")
     ap.add_argument("--supp", action="append", default=[], help="Companion supplementary file(s)")
     ap.add_argument("--old-supp", action="append", default=[], help="Optional baseline supplementary file(s) for multiset diffing")
+    ap.add_argument("--archive", action="append", default=[], help="Optional non-submitted archive file(s) holding approved cut/reserved findings (e.g. CUT_FINDINGS.md)")
+    ap.add_argument("--old-archive", action="append", default=[], help="Optional baseline archive file(s) if CUT_FINDINGS.md existed before this run (allows restoring cut numbers)")
     ap.add_argument(
         "--strict-conservation",
         action="store_true",
-        help="Exit 1 if any removed number is unaccounted (neither in --new nor in --supp)",
+        help="Exit 1 if any removed number is unaccounted (neither in --new, --supp, nor --archive)",
     )
     ap.add_argument(
         "--strict-no-add",
         action="store_true",
-        help="Exit 1 if any unaccounted drop, new/mutated number, or unarchived (NOT in supp) partial occurrence drop appears",
+        help="Exit 1 if any unaccounted drop, new/mutated number, or unarchived (NOT in supp/archive) partial occurrence drop appears",
     )
     ap.add_argument(
         "--strict-architect",
         action="store_true",
-        help="Exit 1 if any unaccounted drop OR any novel added/mutated number not present in --supp/--old-supp appears",
+        help="Exit 1 if any unaccounted drop OR any novel added/mutated number not present in --supp/--old-supp/--old-archive appears",
     )
     ap.add_argument("--show-all", action="store_true", help="Print all higher-precision matches, Supplement contexts, and partial count drops")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
@@ -619,6 +621,8 @@ def main() -> int:
     new_text = load_text(args.new)
     supp_texts = [load_text(p) for p in args.supp]
     old_supp_texts = [load_text(p) for p in args.old_supp] if args.old_supp else None
+    archive_texts = [load_text(p) for p in args.archive]
+    old_archive_texts = [load_text(p) for p in args.old_archive] if args.old_archive else None
 
     old_metrics = prose_metrics(old_text, body_only=False)
     new_metrics = prose_metrics(new_text, body_only=False)
@@ -629,16 +633,23 @@ def main() -> int:
     new_nums = extract_numbers_with_context(new_text)
     supp_nums = extract_numbers_from_files(supp_texts)
     old_supp_nums = extract_numbers_from_files(old_supp_texts) if old_supp_texts is not None else None
+    archive_nums = extract_numbers_from_files(archive_texts)
+    old_archive_nums = extract_numbers_from_files(old_archive_texts) if old_archive_texts is not None else None
 
     old_relaxed = {relaxed_key(k) for k in old_nums}
     new_relaxed = {relaxed_key(k) for k in new_nums}
     supp_relaxed = {relaxed_key(k) for k in supp_nums}
+    archive_relaxed = {relaxed_key(k) for k in archive_nums}
+    old_archive_relaxed = {relaxed_key(k) for k in old_archive_nums} if old_archive_nums is not None else set()
     supp_rk_ctxs: dict[str, list[str]] = {}
     supp_rk_counts: Counter[str] = Counter()
     for t, ctxs in supp_nums.items():
         rk_s = relaxed_key(t)
         supp_rk_ctxs.setdefault(rk_s, []).extend(ctxs)
         supp_rk_counts[rk_s] += len(ctxs)
+    archive_rk_ctxs: dict[str, list[str]] = {}
+    for t, ctxs in archive_nums.items():
+        archive_rk_ctxs.setdefault(relaxed_key(t), []).extend(ctxs)
     old_supp_rk_counts: Counter[str] | None = None
     old_supp_rk_ctxs: dict[str, list[str]] = {}
     old_supp_round_index: dict[tuple[bool, str], list[tuple[str, Decimal, int]]] = {}
@@ -649,7 +660,9 @@ def main() -> int:
             old_supp_rk_counts[rk_o] += len(ctxs)
             old_supp_rk_ctxs.setdefault(rk_o, []).extend(ctxs)
         old_supp_round_index = build_supp_rounding_index(set(old_supp_nums))
+    old_archive_round_index = build_supp_rounding_index(set(old_archive_nums)) if old_archive_nums is not None else {}
     supp_round_index = build_supp_rounding_index(set(supp_nums))
+    archive_round_index = build_supp_rounding_index(set(archive_nums)) if archive_nums else {}
     old_draft_round_index = build_supp_rounding_index(set(old_nums))
 
     removed_exact = sorted(set(old_nums) - set(new_nums))
@@ -657,6 +670,8 @@ def main() -> int:
     archived_in_supp = []
     archived_in_supp_details = []
     archived_in_supp_rounded = []
+    archived_in_cut = []
+    archived_in_cut_rounded = []
     unaccounted = []
 
     for tok in removed_exact:
@@ -685,11 +700,26 @@ def main() -> int:
                         for m in hp_matches if m in supp_nums
                     ],
                 })
-            else:
-                unaccounted.append({
+            elif tok in archive_nums or rk in archive_relaxed:
+                archived_in_cut.append({
                     "token": tok,
-                    "context": old_nums[tok][0],
+                    "old_context": old_nums[tok][0],
+                    "archive_contexts": archive_rk_ctxs.get(rk, [])[:2],
                 })
+            else:
+                cut_hp = find_higher_precision_supp_matches(tok, archive_round_index) if archive_round_index else []
+                if cut_hp:
+                    archived_in_cut_rounded.append({
+                        "token": tok,
+                        "archive_match": cut_hp[0],
+                        "archive_matches": cut_hp,
+                        "archive_context": archive_nums[cut_hp[0]][0] if cut_hp[0] in archive_nums else "",
+                    })
+                else:
+                    unaccounted.append({
+                        "token": tok,
+                        "context": old_nums[tok][0],
+                    })
 
     added_exact = sorted(set(new_nums) - set(old_nums))
     added_novel = []
@@ -707,9 +737,15 @@ def main() -> int:
                     old_hp_matches = find_higher_precision_supp_matches(tok, old_supp_round_index)
                 from_old_supp = in_old_exact or bool(old_hp_matches)
             in_supp = in_supp_exact or bool(hp_matches) or from_old_supp
+            from_old_archive = False
+            if not in_supp and old_archive_nums is not None:
+                if tok in old_archive_nums or rk in old_archive_relaxed:
+                    from_old_archive = True
+                elif old_archive_round_index and find_higher_precision_supp_matches(tok, old_archive_round_index):
+                    from_old_archive = True
             draft_hp_matches = (
                 []
-                if (in_supp or not old_draft_round_index)
+                if (in_supp or from_old_archive or not old_draft_round_index)
                 else find_higher_precision_supp_matches(tok, old_draft_round_index)
             )
             item = {
@@ -717,6 +753,8 @@ def main() -> int:
                 "in_supp": in_supp,
                 "context": new_nums[tok][0],
             }
+            if from_old_archive:
+                item["from_old_archive"] = True
             if draft_hp_matches:
                 item["from_old_draft_rounded"] = True
                 item["draft_higher_match"] = draft_hp_matches[0]
@@ -737,9 +775,21 @@ def main() -> int:
                 item["supp_contexts"] = [old_supp_nums[m][0] for m in old_hp_matches[:2] if m in old_supp_nums]
             added_novel.append(item)
 
-    partial_drops = find_partial_count_drops(
-        old_text, new_text, old_nums, new_nums, supp_nums, old_supp_nums, supp_round_index
-    )
+    if archive_nums:
+        combined_arch_nums = extract_numbers_from_files(supp_texts + archive_texts)
+        combined_old_arch_nums = (
+            extract_numbers_from_files((old_supp_texts or []) + (old_archive_texts or []))
+            if (old_supp_texts is not None or old_archive_texts is not None)
+            else None
+        )
+        combined_round_idx = build_supp_rounding_index(set(combined_arch_nums))
+        partial_drops = find_partial_count_drops(
+            old_text, new_text, old_nums, new_nums, combined_arch_nums, combined_old_arch_nums, combined_round_idx
+        )
+    else:
+        partial_drops = find_partial_count_drops(
+            old_text, new_text, old_nums, new_nums, supp_nums, old_supp_nums, supp_round_index
+        )
 
     report = {
         "before": {**old_metrics, "unique_numeric_tokens": len(old_nums)},
@@ -762,6 +812,10 @@ def main() -> int:
             "archived_in_supp_details": archived_in_supp_details,
             "archived_in_supp_rounded_count": len(archived_in_supp_rounded),
             "archived_in_supp_rounded": archived_in_supp_rounded,
+            "archived_in_cut": len(archived_in_cut),
+            "archived_in_cut_details": archived_in_cut,
+            "archived_in_cut_rounded_count": len(archived_in_cut_rounded),
+            "archived_in_cut_rounded": archived_in_cut_rounded,
             "unaccounted_count": len(unaccounted),
             "unaccounted": unaccounted,
             "added_or_mutated_count": len(added_novel),
@@ -815,6 +869,10 @@ def main() -> int:
                     print(f"      {'':14s}    {extra['match']}{e_ctx}")
                 if c_limit is not None and len(ctxs) > c_limit:
                     print(f"      {'':14s}    (+{len(ctxs) - c_limit} more; pass --show-all for all)")
+        if args.archive:
+            print(f"  Archived in cut file:      {c['archived_in_cut']}")
+            if c["archived_in_cut_rounded_count"]:
+                print(f"  Archived in cut (higher):  {c['archived_in_cut_rounded_count']}")
         print(f"  Unaccounted (review!):     {c['unaccounted_count']}")
         for item in c["unaccounted"]:
             print(f"    - {item['token']:14s} | ...{item['context']}...")
@@ -825,6 +883,8 @@ def main() -> int:
                 tag = f" [{src} (higher: {item['supp_higher_match']})]"
             elif item.get("in_supp"):
                 tag = f" [{src}]"
+            elif item.get("from_old_archive"):
+                tag = " [restored from old archive]"
             elif item.get("draft_higher_match"):
                 tag = f" [rounded from draft (higher: {item['draft_higher_match']})]"
             else:
@@ -867,7 +927,13 @@ def main() -> int:
     if args.strict_conservation and unaccounted:
         return 1
     if args.strict_architect and (
-        unaccounted or any(not item.get("in_supp") and not item.get("from_old_draft_rounded") for item in added_novel)
+        unaccounted
+        or any(
+            not item.get("in_supp")
+            and not item.get("from_old_archive")
+            and not item.get("from_old_draft_rounded")
+            for item in added_novel
+        )
     ):
         return 1
     if args.strict_no_add and (unaccounted or added_novel or any(not d["in_supp"] for d in partial_drops)):

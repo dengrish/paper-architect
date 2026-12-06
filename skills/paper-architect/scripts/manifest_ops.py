@@ -127,7 +127,13 @@ def cmd_add_section(
             insert_idx = last_idx + 1
 
         existing_files = {Path(s["file"]).name for s in secs}
-        base_fname = f"08_{sec_id}_{sm.slugify(heading, 28)}.md" if role == "supplement" else f"06_{sec_id}_{sm.slugify(heading, 28)}.md"
+        if role == "supplement":
+            prefix_num = "08"
+        elif role in ("archive", "archive_preamble"):
+            prefix_num = "10"
+        else:
+            prefix_num = "06"
+        base_fname = f"{prefix_num}_{sec_id}_{sm.slugify(heading, 28)}.md"
         fname = base_fname
         n = 2
         while fname in existing_files:
@@ -174,7 +180,7 @@ def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str) -> i
         if resolved.exists():
             print(
                 f"ERROR: target path already exists on disk: {resolved}. "
-                f"Pass existing companion files to split_manuscript.py (--supp / --refs) instead of add-source.",
+                f"Pass existing companion files to split_manuscript.py (--supp / --refs / --archive) instead of add-source.",
                 file=sys.stderr,
             )
             return 1
@@ -193,6 +199,28 @@ def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str) -> i
             init_role = "references"
             init_heading = bname
             init_body = f"# {title or 'References'}\n\n"
+        elif kind == "archive":
+            if "archive" not in existing_ids:
+                src_id = "archive"
+                base_file = f"baseline/98_{bname}"
+                asm_file = f"assembled/98_{bname}"
+            else:
+                next_a = 2
+                while f"archive_{next_a:02d}" in existing_ids:
+                    next_a += 1
+                src_id = f"archive_{next_a:02d}"
+                base_file = f"baseline/98_{next_a:02d}_{bname}"
+                asm_file = f"assembled/98_{next_a:02d}_{bname}"
+            init_sec_id = f"{src_id}_00_preamble"
+            init_fname = f"10_{src_id}_00_preamble.md"
+            init_role = "archive_preamble"
+            init_heading = f"{bname} (cut/reserved archive)"
+            arch_title = title or "Cut & Reserved Findings Archive"
+            init_body = (
+                f"# {arch_title}\n\n"
+                "> Non-submitted archive of Gate-2-approved findings cut or held back for revisions.\n"
+                "> Each entry preserves verbatim prose, numbers, citations, and original location for easy restoration.\n\n"
+            )
         else:
             next_idx = 1
             while f"supp_{next_idx:02d}" in existing_ids:
@@ -204,7 +232,7 @@ def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str) -> i
             init_fname = f"08_{src_id}_00_preamble.md"
             init_role = "supplement_preamble"
             init_heading = f"{bname} (preamble/TOC)"
-            init_body = f"# {title}\n\n"
+            init_body = f"# {title or 'Supplementary Information'}\n\n"
 
         # Create empty baseline sentinel so audit_numbers.py --old-supp works cleanly
         (run_dir / base_file).parent.mkdir(parents=True, exist_ok=True)
@@ -346,11 +374,11 @@ def main() -> int:
     p_as.add_argument("--supp-kind", default=None)
     p_as.add_argument("--supp-label", default=None)
 
-    p_src = sub.add_parser("add-source", help="Register a brand-new companion file (e.g. new SUPPLEMENTARY.md)")
+    p_src = sub.add_parser("add-source", help="Register a brand-new companion file (e.g. SUPPLEMENTARY.md or CUT_FINDINGS.md)")
     p_src.add_argument("--run-dir", required=True)
-    p_src.add_argument("--kind", default="supplement", choices=("supplement", "references"))
+    p_src.add_argument("--kind", default="supplement", choices=("supplement", "references", "archive"))
     p_src.add_argument("--path", required=True, help="Target destination file path on disk")
-    p_src.add_argument("--title", default="Supplementary Information")
+    p_src.add_argument("--title", default=None)
 
     p_rev = sub.add_parser("revert-section", help="Safely restore a section to its Phase-0 baseline bytes (transfer-guarded)")
     p_rev.add_argument("--run-dir", required=True)
