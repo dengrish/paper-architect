@@ -22,7 +22,6 @@ Hard guarantees:
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import shutil
 import sys
@@ -52,8 +51,10 @@ LEGEND_ITEM_START_RE = re.compile(
 )
 
 SUPP_ID_RE = re.compile(
-    r"^(?:\*{1,2}|_{1,2})?(?:Supplementary|Supporting|Supp\.?)\s+"
-    r"(Table|Note|Fig(?:ure)?\.?|Methods?|Text|Data|Information)\s*(S?\d+)",
+    r"^(?:\*{1,2}|_{1,2})?(?:"
+    r"(?:Supplementary|Supporting|Supp\.?)\s+(Table|Note|Fig(?:ure)?\.?|Methods?|Text|Data|Information)\s*(S?\d+)"
+    r"|(Table|Note|Fig(?:ure)?\.?)\s+(S\d+)"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -80,12 +81,7 @@ TEMPLATE_FIG_LINE_RE = re.compile(
 read_utf8_exact = ps.read_utf8_exact
 write_utf8_exact = ps.write_utf8_exact
 sha256_file = ps.sha256_file
-_yaml_frontmatter_end_line = ps.yaml_frontmatter_end_line
-
-
-def _strip_closing_atx(text: str) -> str:
-    """Strip CommonMark optional closing ATX hashes (` ###`) without damaging trailing `C#`."""
-    return re.sub(r"(?:[ \t]+#+)?[ \t]*$", "", text.strip())
+_strip_closing_atx = ps.strip_closing_atx
 
 
 def slugify(text: str, max_len: int = 36) -> str:
@@ -117,7 +113,7 @@ def classify_h2(heading: str) -> str:
         return "figure_legends_ed"
     if re.match(r"^(?:main\s+)?figure\s+legends?\b|^figures?$", hl):
         return "figure_legends_main"
-    if re.match(r"^(?:main\s+)?tables?\b", hl):
+    if re.match(r"^(?:main\s+)?tables?\b|^key\s+resources\s+table\b", hl):
         return "tables"
     if re.match(r"^(?:references|bibliography)\b", hl):
         return "references"
@@ -153,8 +149,8 @@ def scan_headings(lines: list[str], level: int, skip_yaml: bool = False) -> list
     return results
 
 
-def _parse_legend_marker(line_no_eol: str, default_ed: bool) -> tuple[str, bool] | None:
-    """Return (canonical_key, is_table) if line opens a Main/ED Figure or ED Table legend."""
+def _parse_legend_marker(line_no_eol: str, default_ed: bool) -> tuple[str, bool, bool] | None:
+    """Return `(canonical_key, is_table, is_plain)` if line opens a Main/ED Figure or ED Table legend."""
     m = LEGEND_ITEM_START_RE.match(line_no_eol)
     if not m:
         return None
@@ -165,11 +161,12 @@ def _parse_legend_marker(line_no_eol: str, default_ed: bool) -> tuple[str, bool]
             num = m.group(grp_base + 2)
             is_table = kind_tok.lower().startswith("table")
             is_ed = bool(ed_tok) or default_ed
+            is_plain = (grp_base == 10)
             if is_table:
                 key = f"Extended Data Table {num}" if is_ed else f"Table {num}"
             else:
                 key = f"Extended Data Fig. {num}" if is_ed else f"Fig. {num}"
-            return key, is_table
+            return key, is_table, is_plain
     return None
 
 
@@ -181,15 +178,25 @@ def split_legend_block(
     Split a Figure Legends / Extended Data block into header + per-figure/table chunks.
     Returns list of (rel_start, rel_end, label, item_key, is_table).
     Groups adjacent `![Fig. K](...)` and `**Fig. K.**` referring to the exact same item_key.
+    Plain-text markers (`Fig. 2.`) only split at paragraph boundaries when no structured markers exist.
     """
-    starts: list[tuple[int, str, bool]] = []
+    raw_starts: list[tuple[int, str, bool, bool]] = []
     for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=False):
         parsed = _parse_legend_marker(s, default_ed=default_ed)
         if parsed:
-            item_key, is_table = parsed
-            if starts and starts[-1][1] == item_key:
+            item_key, is_table, is_plain = parsed
+            if is_plain and idx > 0 and lines[idx - 1].strip():
                 continue
-            starts.append((idx, item_key, is_table))
+            raw_starts.append((idx, item_key, is_table, is_plain))
+
+    has_structured = any(not is_plain for _, _, _, is_plain in raw_starts)
+    starts: list[tuple[int, str, bool]] = []
+    for idx, item_key, is_table, is_plain in raw_starts:
+        if has_structured and is_plain:
+            continue
+        if starts and starts[-1][1] == item_key:
+            continue
+        starts.append((idx, item_key, is_table))
 
     if len(starts) < 2:
         item_key = starts[0][1] if starts else None
@@ -279,10 +286,15 @@ def _safe_body_density(text: str, role: str) -> dict:
     """Run compute_density without letting Results H3s like `### Methods comparison` trigger NON_BODY_HEADING_RE."""
     if role == "results":
         lines = text.splitlines(keepends=True)
-        if lines and lines[0].startswith("### "):
-            title = ci._clean_heading_text(lines[0][4:].strip())
-            if ci.NON_BODY_HEADING_RE.match(title):
-                text = "### Results subsection\n" + "".join(lines[1:])
+        for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+            if not s.strip():
+                continue
+            if s.startswith("### "):
+                title = ci._clean_heading_text(s[4:].strip())
+                if ci.NON_BODY_HEADING_RE.match(title):
+                    lines[idx] = "### Results subsection\n"
+                    text = "".join(lines)
+            break
     return ci.compute_density(text)
 
 
@@ -433,7 +445,7 @@ def slice_figure_spec(spec_path: Path, ctx_dir: Path) -> dict[str, str]:
     if not markers:
         out_p = ctx_dir / "figure_spec_full.md"
         write_utf8_exact(out_p, "".join(lines))
-        return {"*": str(out_p.relative_to(ctx_dir.parent))}
+        return {"*": out_p.relative_to(ctx_dir.parent).as_posix()}
 
     for k, (st, fkey) in enumerate(markers):
         end = markers[k + 1][0] if k + 1 < len(markers) else len(lines)
@@ -451,7 +463,7 @@ def slice_figure_spec(spec_path: Path, ctx_dir: Path) -> dict[str, str]:
             write_utf8_exact(out_p, read_utf8_exact(out_p) + "\n" + chunk_txt)
         else:
             write_utf8_exact(out_p, chunk_txt)
-        fig_map[fkey] = str(out_p.relative_to(ctx_dir.parent))
+        fig_map[fkey] = out_p.relative_to(ctx_dir.parent).as_posix()
     return fig_map
 
 
@@ -710,8 +722,8 @@ def _parse_supp_label(heading: str) -> tuple[str, str | None]:
     m = SUPP_ID_RE.match(clean)
     if not m:
         return "section", None
-    raw_kind = m.group(1).lower().rstrip(".")
-    num = m.group(2)
+    raw_kind = (m.group(1) or m.group(3)).lower().rstrip(".")
+    num = m.group(2) or m.group(4)
     if raw_kind.startswith("fig"):
         return "figure", f"Supplementary Fig. {num}"
     if raw_kind.startswith("table"):
@@ -1196,6 +1208,7 @@ def main() -> int:
     ap.add_argument("--archive", action="append", default=[], help="Optional existing non-submitted cut/reserved findings archive file(s) (e.g. CUT_FINDINGS.md)")
     ap.add_argument("--figure-spec", default=None, help="Optional read-only FIGURE_SPEC.md file")
     ap.add_argument("--out", required=True, help="Output run directory (created if missing)")
+    ap.add_argument("--overwrite", action="store_true", help="Clean and overwrite an existing run directory containing manifest.json")
     ap.add_argument("--no-verify", action="store_true", help="Skip automatic SHA-256 round-trip check")
     args = ap.parse_args()
 
@@ -1242,6 +1255,20 @@ def main() -> int:
         archive_paths.append(p)
 
     out_dir = Path(args.out).resolve()
+    if (out_dir / "manifest.json").exists():
+        if not args.overwrite:
+            print(
+                f"ERROR: run directory already contains manifest.json: {out_dir}. "
+                f"Use a fresh --out directory or pass --overwrite to replace it cleanly.",
+                file=sys.stderr,
+            )
+            return 2
+        for sub in ("baseline", "baseline_sections", "sections", "assembled", "context", "verify_shadow"):
+            sp_sub = out_dir / sub
+            if sp_sub.is_dir():
+                shutil.rmtree(sp_sub)
+        for stale_f in ("manifest.json", "transfer_ledger.json", "passport.json", "assembled_audit.sha256.json"):
+            (out_dir / stale_f).unlink(missing_ok=True)
     base_dir = out_dir / "baseline"
     sec_dir = out_dir / "sections"
     ctx_dir = out_dir / "context"

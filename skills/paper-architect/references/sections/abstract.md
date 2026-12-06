@@ -2,7 +2,7 @@
 
 The Title and Abstract must deliver a **complete, self-contained miniature story** accessible outside the narrow subspecialty, honoring the active venue cap and altitude pasted into `MASTER_BLUEPRINT.md` §1.
 
-> **Frontmatter Lock:** On `00_frontmatter.md`, edit **ONLY** the Title (`# Title` and matching YAML `title:`) and any Gate-2-approved Companion Frontmatter blocks (`Running Title`, `Highlights`, `eTOC blurb`, `One-sentence summary`, `Author Summary`) in `MASTER_BLUEPRINT.md`—never author names, affiliations, footnotes, or other YAML fields.
+> **Frontmatter Lock:** On `00_frontmatter.md`, edit **ONLY** the Title (`# Title` and matching YAML `title:`) and any Gate-2-approved Companion Frontmatter blocks (`Running Title`, `Highlights`, `eTOC blurb`, `One-sentence summary`, `Author Summary`) in `MASTER_BLUEPRINT.md` (and any assigned `06_other_*` `## Highlights` / `## Author Summary` section)—never author names, affiliations, footnotes, or other YAML fields.
 
 ---
 
@@ -32,8 +32,7 @@ When `manifest.json` flags `has_unheaded_intro: true` (`01_abstract.md` holds ¶
 - Apply **this rubric to ¶1** and **`sections/introduction.md` to ¶2..N**.
 
 ## 4. Computational Biology Specifics, Companion Frontmatter & Transfers
-- Distinguish in silico discovery from external/wet-lab validation cleanly.
-- **Pre-Trim Conservation & Precision:** Keep headline scale and primary effect sizes; never drop an Abstract-unique number in Wave 1B unless already verified in Results/Tables/Methods/Supplement or registered as a Gate-2-approved `move` or `cut_to_archive`. Valid precision rounding (`84.2%` vs. `84.18%` in Table/SI) is fine; leave genuine numeric conflicts untouched and log `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`.
+- Distinguish in silico discovery from external/wet-lab validation cleanly, and follow the active venue citation rule in `MASTER_BLUEPRINT.md` §1 (referenced Summary Paragraph in *Nature* flagship—never drop a sole citation—vs. unreferenced Abstract elsewhere).
 - **Acronym austerity:** Include an acronym in the Abstract ONLY if universal (`DNA`, `RNA`, `CRISPR`, `AI`) OR reused ≥ 2 times inside the Abstract. Before removing a single-use acronym, verify Main Text still expands it on first use.
-- **Companion Frontmatter *(if present in frontmatter/blueprint)*:** Running Title `≤ 50c`; *Cell* `Highlights` (3–4 punchy bullets `≤ 85c`, zero acronyms) & `eTOC blurb` (`≤ 50w`, 3rd-person); *Science* `One-sentence summary` (`≤ 125c`, distinct from Title); *PLOS* `Author Summary` (150–200w accessible lay language distinct from Abstract).
+- **Companion Frontmatter *(if present in frontmatter / `06_other_*` / blueprint)*:** Running Title `≤ 50c`; *Cell* `Highlights` (3–4 punchy bullets `≤ 85c`, zero acronyms) & `eTOC blurb` (`≤ 50w`, 3rd-person); *Science* `One-sentence summary` (`≤ 125c`, distinct from Title); *PNAS* `Significance Statement` (`≤ 120w`); *PLOS* `Author Summary` (150–200w accessible lay language distinct from Abstract).
 - **Transfers:** Pull IN newly promoted Wave 1A Core Headline Results (Wave 1B); propose `move` (`-> intro`/`results_XX`/`methods_XX`/`supp_XX`) or `cut_to_archive` (`-> archive`, never auto-cut) in Phase 1.

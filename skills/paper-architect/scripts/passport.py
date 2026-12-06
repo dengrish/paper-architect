@@ -73,6 +73,7 @@ def default_passport(run_dir: Path) -> dict:
         "audit_verdict": None,
         "applied": False,
         "backup_dir": None,
+        "backup_history": [],
         "created_at": ts,
         "updated_at": ts,
     }
@@ -134,7 +135,9 @@ def cmd_status(run_dir: Path, as_json: bool) -> int:
             print(f"  Pending:  {', '.join(pending[:12])} (+{len(pending) - 12} more)")
         print(f"Audit:      {data.get('audit_verdict') or 'not run'} | renumbered={data.get('renumbered')} | applied={data.get('applied')}")
         if data.get("backup_dir"):
-            print(f"Backup:     {data['backup_dir']}")
+            hist = data.get("backup_history") or []
+            extra_bk = f" (+{len(hist) - 1} earlier)" if len(hist) > 1 else ""
+            print(f"Backup:     {data['backup_dir']}{extra_bk}")
         print(f"Next step:  {summary['next_step']}")
     return 0
 
@@ -160,13 +163,15 @@ def cmd_verify_resume(run_dir: Path) -> int:
             if src.get("is_new"):
                 if target.exists():
                     issues.append(f"New source target already exists on disk: {target}")
-            elif target.exists():
+            elif target.is_file():
                 cur = sha256_file(target)
                 if cur != src.get("baseline_sha256"):
                     issues.append(
                         f"Live file modified externally since Phase 0: {target} "
                         f"(baseline {str(src.get('baseline_sha256'))[:12]}..., current {cur[:12]}...)"
                     )
+            elif target.exists():
+                issues.append(f"Live source path is not a regular file: {target}")
             else:
                 issues.append(f"Live source file missing on disk: {target}")
 
@@ -274,7 +279,7 @@ def main() -> int:
                     print(f"ERROR: blueprint file not found: {bp}", file=sys.stderr)
                     return 1
                 try:
-                    data["blueprint_file"] = str(bp.relative_to(run_dir))
+                    data["blueprint_file"] = bp.relative_to(run_dir).as_posix()
                 except ValueError:
                     data["blueprint_file"] = str(bp)
                 data["blueprint_sha256"] = sha256_file(bp)
@@ -282,8 +287,7 @@ def main() -> int:
                 data["renumbered"] = True
             if args.audit_verdict is not None:
                 data["audit_verdict"] = args.audit_verdict
-            if args.phase == "applied":
-                data["applied"] = True
+            data["applied"] = (args.phase == "applied")
             save_passport(run_dir, data)
         print(f"PASSPORT UPDATED: phase={args.phase}")
         return 0

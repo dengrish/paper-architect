@@ -16,6 +16,7 @@ All mutations use `fcntl.flock` + atomic `os.replace()`.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -112,6 +113,12 @@ def cmd_add_section(
     supp_kind: str | None,
     supp_label: str | None,
 ) -> int:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", sec_id) or ".." in sec_id:
+        print(
+            f"ERROR: invalid section ID '{sec_id}'; must match [A-Za-z0-9][A-Za-z0-9_.-]{{0,63}} without '..'.",
+            file=sys.stderr,
+        )
+        return 1
     with _manifest_lock(run_dir):
         manifest = _load_manifest(run_dir)
         src_by_id = {s["id"]: s for s in manifest["sources"]}
@@ -189,7 +196,7 @@ def cmd_add_section(
         return 0
 
 
-def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str) -> int:
+def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str | None) -> int:
     with _manifest_lock(run_dir):
         manifest = _load_manifest(run_dir)
         resolved = target_path.resolve()
@@ -267,7 +274,13 @@ def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str) -> i
             "is_new": True,
         })
 
-        # Create initial section file
+        # Create initial section file (guarding against section-ID collision)
+        existing_sec_ids = {s["id"] for s in manifest["sections"]}
+        if init_sec_id in existing_sec_ids:
+            n_col = 2
+            while f"{init_sec_id}_{n_col:02d}" in existing_sec_ids:
+                n_col += 1
+            init_sec_id = f"{init_sec_id}_{n_col:02d}"
         existing_files = {Path(s["file"]).name for s in manifest["sections"]}
         fname = _unique_sec_fname(init_fname, existing_files)
         ps.atomic_write_bytes(run_dir / "sections" / fname, init_body.encode("utf-8"))
@@ -313,19 +326,21 @@ def cmd_revert_section(run_dir: Path, sec_id: str, force: bool = False) -> int:
             print(f"ERROR: baseline section snapshot missing: {bsec_path}", file=sys.stderr)
             return 1
 
-        # Guard against breaking approved Transfer Ledger transfers
+        # Guard against breaking approved Transfer Ledger transfers (read under transfer_ledger lock)
         incoming: list[dict] = []
         outgoing: list[dict] = []
         ledger_p = run_dir / "transfer_ledger.json"
         if ledger_p.is_file():
-            ledger = ps.load_json(ledger_p)
-            for t in ledger.get("transfers", []):
-                if t.get("status") not in ("approved", "verified"):
-                    continue
-                if t.get("target_section") == sec_id:
-                    incoming.append(t)
-                if t.get("source_section") == sec_id:
-                    outgoing.append(t)
+            import transfer_ledger as tl
+            with tl._ledger_lock(run_dir, exclusive=False):
+                ledger = tl.load_ledger(run_dir)
+                for t in ledger.get("transfers", []):
+                    if t.get("status") not in ("approved", "verified"):
+                        continue
+                    if t.get("target_section") == sec_id:
+                        incoming.append(t)
+                    if t.get("source_section") == sec_id:
+                        outgoing.append(t)
 
         if incoming and not force:
             tids = ", ".join(t["id"] for t in incoming)
@@ -344,6 +359,30 @@ def cmd_revert_section(run_dir: Path, sec_id: str, force: bool = False) -> int:
         sec["metrics"] = sm.section_metrics(text, sec["role"])
         sec["preview"] = sm.first_prose_preview(text)
         _save_manifest(run_dir, manifest)
+
+        # Clear stale ledger marks for any affected transfers when reverting
+        if ledger_p.is_file() and (incoming or outgoing):
+            import transfer_ledger as tl
+            with tl._ledger_lock(run_dir, exclusive=True):
+                ledger = tl.load_ledger(run_dir)
+                led_changed = False
+                for t in ledger.get("transfers", []):
+                    if t.get("status") not in ("approved", "verified"):
+                        continue
+                    if t.get("target_section") == sec_id and t.get("received_by"):
+                        t["received_by"] = None
+                        t["received_at"] = None
+                        t["status"] = "approved"
+                        t.pop("verified_at", None)
+                        led_changed = True
+                    if t.get("source_section") == sec_id and t.get("kind") != "copy_promote" and t.get("sent_by"):
+                        t["sent_by"] = None
+                        t["sent_at"] = None
+                        t["status"] = "approved"
+                        t.pop("verified_at", None)
+                        led_changed = True
+                if led_changed:
+                    tl.save_ledger(run_dir, ledger)
 
         # Clear stale passport checkpoint for this reverted section if present
         if (run_dir / "passport.json").is_file():
@@ -408,7 +447,7 @@ def main() -> int:
 
     if args.cmd == "add-section":
         if args.content_file:
-            content = Path(args.content_file).read_bytes().decode("utf-8")
+            content = ps.read_utf8_exact(Path(args.content_file))
         elif args.content is not None:
             content = args.content
         else:

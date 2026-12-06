@@ -83,9 +83,10 @@ Load references progressively per the Role → Rubric table in
    locks). If `split_manuscript.py` detects a sibling `*.template.md`
    (`detected_template_source`) or `CUT_FINDINGS.md`
    (`detected_archive_source`), confirm at Gate 1 and re-split into a **fresh**
-   `--out` directory if switching inputs.
+   `--out` directory (or pass `--overwrite`) if switching inputs.
 2. **Split deterministically** (prefer a persistent `--out` directory for 20+
-   section manuscripts; aborts on SHA-256 round-trip mismatch):
+   section manuscripts; aborts if `--out` already has `manifest.json` unless
+   `--overwrite`, and aborts on SHA-256 round-trip mismatch):
    ```bash
    PA_RUN=$(mktemp -d /tmp/paper_architect.XXXXXX)   # or persistent path
    python3 "<skill_dir>/scripts/split_manuscript.py" \
@@ -99,12 +100,15 @@ Load references progressively per the Role → Rubric table in
    `transfer_ledger.json`, and `passport.json`.
 3. **Gate 1 (User Confirmation):** Summarize `context/manuscript_map.md` and
    `context/reverse_outline_baseline.md` (parsed sections, prose + whitespace
-   word counts, layout flags, `detected_template_source`,
+   word counts—noting `01_abstract.md` holds ¶2..N Intro when
+   `has_unheaded_intro` is true—layout flags, `detected_template_source`,
    `detected_archive_source`, density/`MONOLITH >200w`/`MONOLITH 9s+`/`1-SENT
-   WALL`/one-off acronym diagnostics, majority-vote Figure/Legend pairings +
-   `unassigned_legends`, active venue/archetype/spelling/`verify_*.py` locks,
-   Wave-2 mode, and sequential renumbering policy). On approval (skip only if
-   user requested autonomous run):
+   WALL`/one-off & undefined acronym diagnostics, majority-vote Figure/Legend
+   pairings + `unassigned_legends`, active venue/archetype/spelling/`verify_*.py`
+   locks, Wave-2 mode, sequential renumbering policy, and **Apply mode**: live
+   staged apply with automatic persistent backup vs. dry-run review via
+   `--export-staged` + `REVISION_DIFF.md`). On approval (skip only if user
+   requested autonomous run):
    ```bash
    python3 "<skill_dir>/scripts/passport.py" set-phase --run-dir "$PA_RUN" \
      --phase gate_1_confirmed --venue "<venue>" --archetype "<archetype>" \
@@ -116,12 +120,12 @@ Load references progressively per the Role → Rubric table in
    [references/editorial_protocol.md](./references/editorial_protocol.md)
    (spawn only roles present in `manifest.json`, print `open_board`, end Turn 1).
 2. Wave 1 workers diagnose read-only and negotiate transfers (max 2 exchanges).
-   `chief-editor` writes `"$PA_RUN/MASTER_BLUEPRINT.md"` (embedding the single
-   active venue row, Word Budgets, Subheading Spine + exceptions-only
-   Desk-Reject flags, Canonical Glossary & Claim-Strength Boundaries, and
-   Transfer Ledger), registers transfers via `transfer_ledger.py propose` (using
-   `--allow-new-target` for planned Gate-2 new sections), and posts
-   `@coordinator [BLUEPRINT]`. Advance `phase_1_blueprint_ready`.
+   `chief-editor` writes `"$PA_RUN/MASTER_BLUEPRINT.md"` per Brief A (including
+   any proposed `verify_*.py` heading-anchor updates and pre-assigned temporary
+   citation IDs for restored `CUT_FINDINGS.md` citations), registers transfers
+   via `transfer_ledger.py propose` (`--allow-new-target` for planned Gate-2
+   new sections), and posts `@coordinator [BLUEPRINT]`. Advance
+   `phase_1_blueprint_ready`.
 3. **Gate 2 (User Approval):** Present an executive summary + links to
    `"$PA_RUN/MASTER_BLUEPRINT.md"` and `transfer_ledger.py render --run-dir
    "$PA_RUN"`, and end turn without `swarm_wait`. After approval:
@@ -130,33 +134,35 @@ Load references progressively per the Role → Rubric table in
      `CUT_FINDINGS.md`, run **both**
      `add-source --run-dir "$PA_RUN" --kind archive --path <dir>/CUT_FINDINGS.md`
      AND `add-section --run-dir "$PA_RUN" --source archive --id <dst_id> --role archive --heading "<title>"`
-     for each approved `cut_to_archive` target section ID (if a pre-existing
-     `CUT_FINDINGS.md` was already loaded via `--archive`, run **only**
-     `add-section`, never `add-source`).
-   - Run `transfer_ledger.py decide --status approved|rejected` on every T-ID
-     (authors may approve `cut_to_archive` for any finding—off-thesis, weak,
-     redundant, or saved for peer-review revisions—never auto-cut).
+     for each approved `cut_to_archive` target (if loaded via `--archive`, run
+     **only** `add-section`). For a brand-new `SUPPLEMENTARY.md`, `add-source
+     --kind supplement` registers `source_id = supp_01`; when adding an H3 item
+     inside an H2 container, pass `--content "### ..."` and `--after <sec_id>`.
+   - Run `transfer_ledger.py decide --run-dir "$PA_RUN" --id <T-ID> --status
+     approved|rejected` on every T-ID (authors may approve `cut_to_archive` for
+     any finding—never auto-cut).
    - Lock Blueprint SHA-256: `passport.py set-phase --run-dir "$PA_RUN" --phase
      gate_2_approved --blueprint-path "$PA_RUN/MASTER_BLUEPRINT.md"`.
    - `kill` read-only `supp-curator`.
 
 ### Phase 2 — Phased Restructuring & Integrated `scidedense`
-Coordinator owns all wave transitions (never use `@all` for Wave 1A; skip
-sections already in `completed_sections` on resume; enable per-worker
-`passport.py mark-section` only when `>15` editable sections):
+Coordinator owns all wave transitions and assigns every editable section per
+the §2 Ownership Map in [references/editorial_protocol.md](./references/editorial_protocol.md)
+(never use `@all` for Wave 1A; skip sections already in `completed_sections` on
+resume; enable per-worker `passport.py mark-section` only when `>15` editable
+sections):
 1. **Wave 1A (`@results` only):** Include any post-`reorder` changes to
-   `owned_legend_sections` in the wakeup message! Workers edit owned files +
+   `owned_legend_sections` in the wakeup message. Workers edit owned files +
    owned legends, pull strictly from `verbatim_excerpt`, mark `T-ID`s, run
    `check_integrity.py --section-check`, and post `@coordinator [done]` with
    finalized opening/closing sentences. Advance `phase_2_wave1a_done`.
-2. **Wave 1B (`@abstract`, `@intro`, `@discussion`):** Align against finalized
-   Results under the Pre-Trim Conservation Rule (include any
-   `owned_legend_sections` on `intro`, or `abstract` if `has_unheaded_intro`,
-   plus explicit ownership for any `role == "other"` H2 such as
-   `## Highlights` / `## Author Summary` → `abstract` or
-   `## Limitations of the study` → `discussion`). After Wave 1B, skim any
-   demoted first-use acronyms so Wave-2 Methods/Legend owners expand orphaned
-   terms immediately. Advance `phase_2_wave1b_done`.
+2. **Wave 1B (`@abstract`, `@intro`, `@discussion`, plus final `results-K`
+   closing synthesis if `combined_results_discussion`):** Align against
+   finalized Results under Pre-Trim Conservation (including any assigned
+   `owned_legend_sections` or `role == "other"` H2s per §2). After Wave 1B,
+   skim any demoted first-use acronyms so Wave-2 Methods (and Methods-only
+   Legend) owners expand orphaned terms immediately. Advance
+   `phase_2_wave1b_done`.
 3. **Wave 2 (`methods`, `supp`, `archive` if approved, `references`):** First
    run `transfer_ledger.py settle-unchanged --run-dir "$PA_RUN"` so unchanged
    `copy_promote` sources and already-satisfied `demote_to_supp` targets skip
@@ -164,12 +170,13 @@ sections already in `completed_sections` on resume; enable per-worker
    targets AND unsent Wave-2 sources such as `archive` restores or `methods`
    moves; still run any section with Blueprint prose edits, orphaned acronyms,
    or `owned_legend_sections` on `methods-*`, and on `>15`-section runs
-   checkpoint skipped zero-diff Wave-2 sections via `passport.py mark-section
-   --run-dir "$PA_RUN" --section <skipped_csv> --agent coordinator-skip`). Run
-   remaining sections direct or pooled (`≤ 6` concurrent, Briefs E & F;
-   Supplement TOC `08_supp_*_00_preamble.md` **last**; skip `references` if no
-   bibliography edits are needed). Post the `section_id -> worker_name` map on
-   `main` and advance `phase_2_wave2_done`.
+   checkpoint skipped zero-diff Wave-2 sections—including unchanged
+   `archive_preamble`/`methods_header`/`supplement_header`—via `passport.py
+   mark-section --run-dir "$PA_RUN" --section <skipped_csv> --agent
+   coordinator-skip`). Run remaining sections direct or pooled (`≤ 6`
+   concurrent, Briefs E & F; Supplement TOC `08_supp_*_00_preamble.md` **last**;
+   skip `references` if no bibliography edits are needed). Post the
+   `section_id -> worker_name` map on `main` and advance `phase_2_wave2_done`.
 
 ### Phase 3 — Staged Assembly, Coherence & Approved Renumbering
 1. Assemble staged outputs (auto-refreshes `context/reverse_outline_assembled.md`
@@ -179,23 +186,28 @@ sections already in `completed_sections` on resume; enable per-worker
      --run-dir "$PA_RUN" --check-ledger
    ```
 2. Wake `@chief-editor` on `main` to audit `context/reverse_outline_diff.md` +
-   `assembled/*`, routing surgical `[FIX-REQUEST]`s to owners (max **2 rounds**),
-   re-assembling after fixes, and marking `phase_3_coherence_done`.
+   `assembled/*` and route surgical `[FIX-REQUEST]`s to owners (max **2
+   rounds**; on `>15`-section runs, edited workers re-run `passport.py
+   mark-section` so `verify-resume` stays valid). Coordinator re-assembles after
+   fixes and marks `phase_3_coherence_done`.
 3. **ONLY AFTER Phase 3 fixes settle**, run approved `renumber_manuscript.py`
-   on `$PA_RUN/assembled/*`:
+   using the exact prefixed `assembled_file` paths from `manifest.json`
+   (`00_<draft>`, `01_<supp>`, `98_<arch>`, `99_<refs>`):
    ```bash
    python3 "<skill_dir>/scripts/renumber_manuscript.py" \
-     --draft "$PA_RUN/assembled/<draft>" [--refs "$PA_RUN/assembled/<refs>"] \
-     [--supp "$PA_RUN/assembled/<supp>" ...] [--archive "$PA_RUN/assembled/<arch>" ...] \
-     --renumber-citations [--renumber-supp-notes]
+     --draft "$PA_RUN/<draft_assembled>" [--refs "$PA_RUN/<refs_assembled>"] \
+     [--supp "$PA_RUN/<supp_assembled>" ...] [--archive "$PA_RUN/<arch_assembled>" ...] \
+     [--renumber-citations] [--renumber-supp-notes]
    ```
-   *(Supplements with independent embedded `## References` are skipped
-   automatically for Main-Text citation syncing; omit `--archive` if an archive
-   holds cuts from an independent-bibliography Supplement. If `--archive`
-   contains a sole-cited ref or Note removed from live lists, the script skips
-   rewriting the archive with a warning to avoid ID collisions. If
-   `--renumber-supp-notes` prints a Supplement TOC order advisory, update TOC
-   bullet order directly in staged `assembled/*` before locking hashes.)*
+   *(Pass at least one of `--renumber-citations` or `--renumber-supp-notes`; on
+   Author–Year manuscripts omit `--renumber-citations` only. Supplements with
+   independent embedded `## References` are skipped automatically for Main-Text
+   citation syncing; omit `--archive` if an archive holds cuts from an
+   independent-bibliography Supplement. Unmapped deleted ref/Note IDs trigger a
+   collision-guard warning leaving that companion untouched. If
+   `--renumber-supp-notes` prints a TOC order advisory, update TOC bullet order
+   in staged `assembled/*` before locking hashes—and re-apply that TOC order if
+   a Phase-4 retry re-assembles from `sections/*`.)*
 4. Lock staged audit hashes AND stage `$PA_RUN/verify_shadow/<study_dir>/`
    (no re-assembly over renumbered bytes!):
    ```bash
@@ -206,56 +218,50 @@ sections already in `completed_sections` on resume; enable per-worker
    ```
 
 ### Phase 4 — Mandatory Audit, Anti-Churn Review & Safe Staged Apply (Max 2 Rounds)
-1. Spawn fresh read-only **`integrity-auditor`** (Brief D) running:
-   - **Layer A (Deterministic):** `transfer_ledger.py verify --assembled`,
-     `audit_numbers.py --show-all --strict-architect` (draft + each pre-existing
-     modified Supplement, passing `--archive`/`--old-archive` if an archive
-     source exists), `check_integrity.py --show-all` (always pass
-     `--old-refs`/`--refs` whenever an external `refs` source exists; pass
-     `--archive`/`--old-archive` if archive exists), and local
-     `verify_*.py` against `verify_shadow/` (excludes non-submitted archive).
-   - **Layer B (Adversarial Mistake Audit):** 6-point diff check (`baseline/` vs
-     `assembled/`; blocks any *unapproved* drop while allowing author-approved
-     Gate-2 `cut_to_archive` entries preserved verbatim in `CUT_FINDINGS.md`).
-   - **Layer C (Before → After Anti-Churn & Improvement Review):** Per-section
-     `IMPROVED` / `NEUTRAL` / `REGRESSED` table (flagging any `REGRESSED` or
-     wasteful-churn section as `MAJOR`) + top 2–4 concrete before/after wins +
-     remaining presentation caveats.
-2. Require `AUDIT-PASS` (`0 BLOCKER`, `0 MAJOR`, `0 REGRESSED`). On `AUDIT-FAIL`
-   (Coordinator dispatches—never `integrity-auditor`!), either route surgical
-   `[FIX-REQUEST]`s OR revert a regressed section safely from immutable
-   `baseline_sections/`:
-   ```bash
-   python3 "<skill_dir>/scripts/manifest_ops.py" revert-section \
-     --run-dir "$PA_RUN" --section "<sec_id>"
-   ```
-   *(Aborts automatically if `<sec_id>` has approved incoming `T-ID`s; in that
-   case restore baseline prose + cleanly re-insert incoming `verbatim_excerpt`s
-   and locked spelling/glossary.)* Re-assemble, re-run approved renumbering,
-   re-run `--write-audit-hashes --stage-verify-shadow`, and re-audit (max **2
-   rounds**).
+1. Spawn fresh read-only **`integrity-auditor`** (Brief D in
+   [references/editorial_protocol.md](./references/editorial_protocol.md)) to
+   run **Layer A** deterministic gates (draft, pre-existing modified Supplements
+   and pre-existing modified `CUT_FINDINGS.md`, independent SI bibliographies,
+   and `verify_*.py` against `verify_shadow/`), **Layer B** 6-point adversarial
+   mistake review, and **Layer C** Before → After Anti-Churn & Improvement
+   Review (`IMPROVED` / `NEUTRAL` / `REGRESSED`).
+2. Require `AUDIT-PASS` (`0 BLOCKER`, `0 MAJOR`, `0 REGRESSED`).
+   - On `AUDIT-FAIL`, record `passport.py set-phase --run-dir "$PA_RUN" --phase
+     phase_3_staged_locked --audit-verdict FAIL`; Coordinator (never
+     `integrity-auditor`) dispatches surgical `[FIX-REQUEST]`s OR safely reverts
+     a regressed section from `baseline_sections/`:
+     ```bash
+     python3 "<skill_dir>/scripts/manifest_ops.py" revert-section \
+       --run-dir "$PA_RUN" --section "<sec_id>"
+     ```
+     *(Aborts if `<sec_id>` has approved incoming `T-ID`s; if reverting a
+     section with approved **outgoing** moves/cuts, re-apply the removal so
+     content is not duplicated in source and target.)* Re-assemble, re-run
+     approved renumbering (plus any TOC bullet order tweak), re-run
+     `--write-audit-hashes --stage-verify-shadow`, and re-audit (max **2
+     rounds**).
+   - On `AUDIT-PASS`, always record `passport.py set-phase --run-dir "$PA_RUN"
+     --phase phase_3_staged_locked --audit-verdict PASS` (clearing any Round-1
+     `FAIL` verdict before `--apply-staged` or dry-run `--write-revision-diff`).
 3. Save `integrity-auditor`'s Layer C review verbatim to
    `"$PA_RUN/FINAL_REVIEW.md"`, finalize verified ledger statuses
    (`transfer_ledger.py verify --run-dir "$PA_RUN" --assembled --mark-verified`),
    then **apply exact audited bytes + export `REVISION_DIFF.md`** (automatically
-   writes a persistent SHA-256-verified pre-apply backup snapshot under
+   writes a private `0o700`/`0o600` SHA-256-verified pre-apply backup under
    `~/.paper_architect_backups/` before modifying any live file—configurable via
    `--backup-dir <dir>` or opt-out `--no-backup`—and prints a standalone
-   `--restore-backup` command that works even after `/tmp` cleanup; embeds
-   `FINAL_REVIEW.md`, runs Companion Sync Check, and marks `passport.json`
-   `applied=True` + `audit_verdict=PASS` + `backup_dir`; for dry runs without
-   `--apply-staged`, run `passport.py set-phase --run-dir "$PA_RUN" --phase
-   phase_3_staged_locked --audit-verdict PASS` **before** `--write-revision-diff`
-   and optionally pass `--export-staged <dir>` to inspect full staged files
-   without modifying live files):
+   `--restore-backup` command; optional `--remove-created` / `--force` on
+   rollback; for dry runs without `--apply-staged`, run `--write-revision-diff`
+   and optional `--export-staged <dir>`):
    ```bash
    python3 "<skill_dir>/scripts/assemble_manuscript.py" \
      --run-dir "$PA_RUN" --apply-staged --write-revision-diff
    ```
    *(Pass `--write-revision-diff <custom_path>` to write next to the draft.)*
-   Apply any user-approved secondary `verify_*.py` anchor updates, re-run
-   `verify_*.py` live, `kill` task workers (never `monitor` or any user-requested `narrator`), post
-   one closing `[done] <summary>` (no `@`), and deliver the Final Report.
+   Apply any Gate-2-approved secondary `verify_*.py` anchor updates, re-run
+   `verify_*.py` live, `kill` task workers (never `monitor` or any
+   user-requested `narrator`), post one closing `[done] <summary>` (no `@`),
+   and deliver the Final Report.
 
 ## Final Editorial Report Format (Compact — Do Not Re-Print `REVISION_DIFF.md` Tables)
 1. **Before → After Improvement Summary:** Per-section verdict summary, top 2–4
@@ -267,7 +273,7 @@ sections already in `completed_sections` on resume; enable per-worker
    `--restore-backup` command.
 3. **Actionable Advisories:** Figure Revision Advisories,
    `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`, `[AUTHOR ADVISORY]`, any
-   `ACTION NEEDED` Companion Sync items, and a clickable link to
+   `ACTION NEEDED` or `REVIEW` Companion Sync items, and a clickable link to
    `CUT_FINDINGS.md` with archived `T-ID`s if created/updated.
 4. **Handoff Block for `/paper-polish`:** Companion paths (`--supp`, `--refs`,
    `verify_*.py`), locked spelling variety, `"Structure & density locked by

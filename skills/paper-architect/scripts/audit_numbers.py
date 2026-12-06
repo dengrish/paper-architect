@@ -85,8 +85,9 @@ DECADE_AGE_RE = re.compile(
     re.IGNORECASE,
 )
 _ARCHIVE_DATE_META_RE = re.compile(
-    r"(?i)(?:(?:\*{1,2}|_{1,2})?\b(?:Date|Archived(?:\s+on)?|Cut\s+date)(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?\s*)"
-    r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"(?im)(?:^[ \t]*(?:[-*+][ \t]+)?|\|[ \t]*)"
+    r"(?:\*{1,2}|_{1,2})?(?:Date|Archived(?:\s+on)?|Cut\s+date)(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?\s*"
+    r"`?\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?`?(?![0-9])"
 )
 
 # Shared Markdown parsers imported directly from sibling `check_integrity.py` (zero drift)
@@ -395,8 +396,9 @@ def find_partial_count_drops(
                 start = max(0, m.start() - 35)
                 end = min(len(line), m.end() + 35)
                 win = line[max(0, m.start() - 12):min(len(line), m.end() + 12)]
-                old_hunk_counts[norm] += 1
-                old_hunk_locs.setdefault(norm, []).append((i1 + offset + 1, line[start:end].strip(), win))
+                rk_h = relaxed_key(norm)
+                old_hunk_counts[rk_h] += 1
+                old_hunk_locs.setdefault(rk_h, []).append((i1 + offset + 1, line[start:end].strip(), win))
         new_hunk_joined = "\n".join(new_lines[j1:j2])
         new_hunk_counts: Counter[str] = Counter()
         for line in new_lines[j1:j2]:
@@ -405,13 +407,13 @@ def find_partial_count_drops(
             for m in SCI_RE.finditer(line):
                 norm = normalize_token(m.group(0).strip())
                 if norm and norm not in ("-", "+"):
-                    new_hunk_counts[norm] += 1
-        for tok, c_old in old_hunk_counts.items():
-            if c_old > new_hunk_counts.get(tok, 0):
-                locs = old_hunk_locs[tok]
+                    new_hunk_counts[relaxed_key(norm)] += 1
+        for rk_h, c_old in old_hunk_counts.items():
+            if c_old > new_hunk_counts.get(rk_h, 0):
+                locs = old_hunk_locs[rk_h]
                 changed = [loc for loc in locs if loc[2] not in new_hunk_joined]
                 chosen = changed if changed else locs
-                hunk_contexts.setdefault(tok, []).extend((ln, ctx) for ln, ctx, _ in chosen)
+                hunk_contexts.setdefault(rk_h, []).extend((ln, ctx) for ln, ctx, _ in chosen)
 
     old_rk_counts: Counter[str] = Counter()
     old_rk_toks: dict[str, list[str]] = {}
@@ -440,15 +442,10 @@ def find_partial_count_drops(
             continue
         cands = sorted(old_rk_toks[rk])
         rep_tok = next(
-            (t for t in cands if len(old_nums[t]) > len(new_nums.get(t, [])) and t in hunk_contexts),
-            next((t for t in cands if len(old_nums[t]) > len(new_nums.get(t, []))), cands[0]),
+            (t for t in cands if len(old_nums[t]) > len(new_nums.get(t, []))),
+            cands[0],
         )
-        locs = hunk_contexts.get(rep_tok, [])
-        if not locs:
-            for t in cands:
-                if t in hunk_contexts:
-                    locs = hunk_contexts[t]
-                    break
+        locs = hunk_contexts.get(rk, [])
         line_no, ctx = locs[0] if locs else (0, old_nums[rep_tok][0])
         in_supp_exact = rep_tok in supp_nums or supp_rk_counts[rk] > 0
         hp_matches = [] if (in_supp_exact or not supp_round_index) else find_higher_precision_supp_matches(rep_tok, supp_round_index)
@@ -573,12 +570,7 @@ def prose_metrics(text: str, body_only: bool = False) -> dict:
 
 
 def main() -> int:
-    for _stream in (sys.stdout, sys.stderr):
-        if hasattr(_stream, "reconfigure"):
-            try:
-                _stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+    ci._configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Audit prose density and numeric conservation.")
     ap.add_argument("--old", required=True, help="Before file path or git:<rev>:<path>")
     ap.add_argument("--new", required=True, help="After file path or git:<rev>:<path>")

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
@@ -22,6 +25,8 @@ jobs:
             python-version: "3.11"
           - os: ubuntu-latest
             python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
           - os: macos-latest
             python-version: "3.12"
           - os: windows-latest
@@ -37,5 +42,41 @@ jobs:
           import glob, py_compile
           for path in sorted(glob.glob("skills/paper-architect/scripts/*.py") + glob.glob("skills/paper-architect/tests/*.py")):
               py_compile.compile(path, doraise=True)
+      - name: Verify standalone verifier isolation (without _pa_shared.py)
+        shell: python
+        run: |
+          import shutil, subprocess, sys, tempfile
+          from pathlib import Path
+          src = Path("skills/paper-architect/scripts")
+          with tempfile.TemporaryDirectory() as td:
+              tdir = Path(td)
+              for name in ("audit_numbers.py", "check_integrity.py"):
+                  shutil.copy2(src / name, tdir / name)
+              for name in ("audit_numbers.py", "check_integrity.py"):
+                  r = subprocess.run([sys.executable, str(tdir / name), "--help"], capture_output=True, text=True, check=False)
+                  assert r.returncode == 0, f"Standalone {name} --help failed: {r.stderr}"
       - name: Run regression test suite
         run: python -m unittest discover -s skills/paper-architect/tests -v
+      - name: Windows Unicode smoke test without PYTHONUTF8=1
+        if: matrix.os == 'windows-latest'
+        shell: python
+        run: |
+          import os, subprocess, sys, tempfile
+          from pathlib import Path
+          env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
+          sdir = Path("skills/paper-architect/scripts")
+          with tempfile.TemporaryDirectory() as td:
+              tdir = Path(td)
+              draft = tdir / "draft.md"
+              draft.write_text("# Phage α–β study\n\n## Results\n\n### Core\n\nScore ρ = 0.91 (−0.84, P = 10⁻¹²) [2] and [1].\n\n## References\n\n1. A.\n2. B.\n", encoding="utf-8")
+              run_dir = tdir / "run"
+              for cmd in (
+                  [sys.executable, str(sdir / "split_manuscript.py"), "--draft", str(draft), "--out", str(run_dir)],
+                  [sys.executable, str(sdir / "assemble_manuscript.py"), "--run-dir", str(run_dir)],
+                  [sys.executable, str(sdir / "renumber_manuscript.py"), "--draft", str(draft), "--renumber-citations", "--dry-run"],
+                  [sys.executable, str(sdir / "passport.py"), "status", "--run-dir", str(run_dir)],
+                  [sys.executable, str(sdir / "audit_numbers.py"), "--old", str(draft), "--new", str(draft)],
+                  [sys.executable, str(sdir / "check_integrity.py"), "--old", str(draft), "--new", str(draft)],
+              ):
+                  r = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                  assert r.returncode == 0, f"Windows no-PYTHONUTF8 smoke failed ({cmd[1]}): {r.stdout}\n{r.stderr}"

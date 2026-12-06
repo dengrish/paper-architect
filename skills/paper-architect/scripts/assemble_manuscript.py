@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import difflib
+import json
 import os
 import re
 import shutil
@@ -165,10 +166,10 @@ def assemble_and_verify(
             ctx_dir = run_dir / "context"
             ctx_dir.mkdir(parents=True, exist_ok=True)
             cur_ro = sm.extract_reverse_outline(manifest["sections"], run_dir)
-            (ctx_dir / "reverse_outline_assembled.md").write_bytes(cur_ro.encode("utf-8"))
+            ps.atomic_write_bytes(ctx_dir / "reverse_outline_assembled.md", cur_ro.encode("utf-8"))
             base_ro_p = ctx_dir / "reverse_outline_baseline.md"
             if base_ro_p.is_file():
-                base_ro = base_ro_p.read_bytes().decode("utf-8")
+                base_ro = ps.read_utf8_exact(base_ro_p)
                 diff_lines = list(
                     difflib.unified_diff(
                         base_ro.splitlines(keepends=True),
@@ -182,7 +183,7 @@ def assemble_and_verify(
                     "# Reverse Outline Diff (Baseline -> Assembled)\n\n"
                     + ("_No paragraph-opening changes detected._\n" if not diff_lines else "```diff\n" + "".join(diff_lines) + "```\n")
                 )
-                (ctx_dir / "reverse_outline_diff.md").write_bytes(diff_md.encode("utf-8"))
+                ps.atomic_write_bytes(ctx_dir / "reverse_outline_diff.md", diff_md.encode("utf-8"))
         except Exception as exc:
             msgs.append(f"WARNING: failed to refresh reverse outline diff: {exc}")
 
@@ -467,7 +468,7 @@ def _canon_fig_key(prefix: str | None, num: str) -> str:
 
 
 _FIG_HEAD_RE = re.compile(
-    r"^[ \t]{0,3}#{2,4}[ \t]+(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:|\.)\s*(.+?)(?:[ \t]+#+)?[ \t]*$",
+    r"^[ \t]{0,3}#{2,4}[ \t]+(?:Main\s+)?(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:|\.|—|–)\s*(.+?)[ \t]*$",
     re.IGNORECASE,
 )
 
@@ -496,7 +497,7 @@ def _extract_draft_fig_titles(text: str) -> dict[str, str]:
         m = bold_wrap_re.match(clean) or bold_split_re.match(clean) or _FIG_HEAD_RE.match(clean)
         if m:
             key = _canon_fig_key(m.group(1), m.group(2))
-            title = m.group(3).strip()
+            title = ps.strip_closing_atx(m.group(3))
         else:
             ml = bold_label_re.match(clean)
             if not ml:
@@ -517,7 +518,7 @@ def _extract_figspec_titles(text: str) -> dict[str, str]:
 
     titles: dict[str, str] = {}
     bullet_re = re.compile(
-        r"^[ \t]{0,3}[-*+][ \t]+(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:)\s*((?:(?!\*\*|__).)+?)(?:\*\*|__)",
+        r"^[ \t]{0,3}[-*+][ \t]+(?:\*\*|__)(?:Main\s+)?(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:|—|–)\s*((?:(?!\*\*|__).)+?)(?:\*\*|__)",
         re.IGNORECASE,
     )
     trailing_meta_re = re.compile(r"\s*\((?:panels?\b|`)[^)]*\)\s*:?\s*$", re.IGNORECASE)
@@ -526,7 +527,7 @@ def _extract_figspec_titles(text: str) -> dict[str, str]:
         if not m:
             continue
         key = _canon_fig_key(m.group(1), m.group(2))
-        raw_t = trailing_meta_re.sub("", m.group(3).strip()).rstrip(":").strip()
+        raw_t = trailing_meta_re.sub("", ps.strip_closing_atx(m.group(3))).rstrip(":").strip()
         if key not in titles and raw_t:
             titles[key] = raw_t
     return titles
@@ -771,6 +772,20 @@ def _verify_audit_hashes_if_present(run_dir: Path, manifest: dict, force: bool) 
     return True, None
 
 
+def _check_staged_audit_gate(run_dir: Path, manifest: dict, force: bool) -> tuple[bool, str | None]:
+    """Verify staged audit hashes and refuse apply/export when passport.json records audit_verdict=='FAIL'."""
+    h_ok, h_err = _verify_audit_hashes_if_present(run_dir, manifest, force=force)
+    if not h_ok:
+        return False, h_err or "ERROR: audit hash check failed"
+    if not force and (run_dir / "passport.json").is_file():
+        try:
+            if ps.load_json(run_dir / "passport.json").get("audit_verdict") == "FAIL":
+                return False, "ABORT: passport.json records audit_verdict='FAIL'. Fix issues and re-audit (or pass --force)."
+        except Exception:
+            pass
+    return True, None
+
+
 def _default_backup_dir(manifest: dict, run_dir: Path) -> Path:
     """Choose a persistent, collision-free pre-apply backup directory outside `/tmp` and outside the repo."""
     env_root = os.environ.get("PAPER_ARCHITECT_BACKUP_DIR", "").strip()
@@ -788,43 +803,73 @@ def _write_pre_apply_backup(
     manifest: dict,
     writes: list[tuple[Path, bytes]],
     backup_dir: Path,
-) -> tuple[bool, list[str], Path | None]:
+) -> tuple[bool, list[str], Path | None, bool]:
     """
-    Write SHA-256-verified copies of every live file about to be overwritten into `backup_dir`
-    BEFORE any live file is modified. Returns `(ok, msgs, resolved_backup_dir)`.
+    Write private (0o700/0o600 on POSIX), SHA-256-verified copies of every live file about to be
+    overwritten into `backup_dir` BEFORE any live file is modified.
+    Returns `(ok, msgs, resolved_backup_dir, created_new_dir)`.
     """
     bk_dir = backup_dir.resolve()
+    run_root = run_dir.resolve()
+    if bk_dir == run_root or _is_rel_path(bk_dir, run_root):
+        return (
+            False,
+            [f"ABORT: backup directory cannot be inside run_dir ({run_root}): {bk_dir}"],
+            None,
+            False,
+        )
     for target, _ in writes:
         t_res = target.resolve()
-        if bk_dir == t_res or bk_dir == t_res.parent or _is_rel_path(t_res, bk_dir):
+        if _is_rel_path(t_res, bk_dir):
             return (
                 False,
                 [f"ABORT: backup directory cannot be the live manuscript directory or an ancestor of target {t_res}: {bk_dir}"],
                 None,
+                False,
             )
+    if bk_dir.exists() and not bk_dir.is_dir():
+        return False, [f"ABORT: backup path exists and is not a directory: {bk_dir}"], None, False
     if (bk_dir / BACKUP_MANIFEST_FILENAME).exists():
         return (
             False,
             [f"ABORT: refusing to overwrite existing backup snapshot ({bk_dir / BACKUP_MANIFEST_FILENAME}). Choose a fresh --backup-dir."],
             None,
+            False,
+        )
+    if bk_dir.is_dir() and any(bk_dir.iterdir()):
+        return (
+            False,
+            [f"ABORT: refusing to write backup snapshot into non-empty directory: {bk_dir}. Pass an empty or new --backup-dir."],
+            None,
+            False,
         )
 
+    existed_before = bk_dir.exists()
     overwritten_entries: list[dict] = []
     created_entries: list[dict] = []
     try:
         bk_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(bk_dir, 0o700)
         for idx, (src, (target, new_bytes)) in enumerate(zip(manifest["sources"], writes)):
             t_res = target.resolve()
             new_sha = sha256_bytes(new_bytes)
+            old_bytes: bytes | None = None
             if t_res.is_file():
                 old_bytes = t_res.read_bytes()
+            elif not src.get("is_new"):
+                # With --force after an external deletion of a non-new file, preserve its Phase-0 baseline copy
+                base_p = run_dir / src["baseline_file"]
+                if base_p.is_file():
+                    old_bytes = base_p.read_bytes()
+            if old_bytes is not None:
                 old_sha = sha256_bytes(old_bytes)
                 safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(src["id"]))
                 bk_name = f"{idx:02d}_{safe_sid}_{t_res.name}"
                 bk_file = bk_dir / bk_name
-                ps.atomic_write_bytes(bk_file, old_bytes, preserve_mode=False)
+                ps.atomic_write_bytes(bk_file, old_bytes, preserve_mode=False, mode=0o600)
                 if sha256_file(bk_file) != old_sha:
-                    return False, [f"ABORT: backup SHA-256 verification failed for {bk_file}"], None
+                    raise RuntimeError(f"backup SHA-256 verification failed for {bk_file}")
                 overwritten_entries.append({
                     "source_id": src["id"],
                     "original_path": str(t_res),
@@ -839,25 +884,38 @@ def _write_pre_apply_backup(
                     "original_path": str(t_res),
                     "applied_sha256": new_sha,
                 })
-        ps.save_json_atomic(
-            bk_dir / BACKUP_MANIFEST_FILENAME,
-            {
-                "version": 1,
-                "created_at": ps.now_iso(),
-                "run_dir": str(run_dir),
-                "overwritten_files": overwritten_entries,
-                "created_files": created_entries,
-            },
-        )
+        man_bytes = (
+            json.dumps(
+                {
+                    "version": 1,
+                    "created_at": ps.now_iso(),
+                    "run_dir": str(run_dir),
+                    "overwritten_files": overwritten_entries,
+                    "created_files": created_entries,
+                },
+                indent=2,
+            )
+            + "\n"
+        ).encode("utf-8")
+        ps.atomic_write_bytes(bk_dir / BACKUP_MANIFEST_FILENAME, man_bytes, preserve_mode=False, mode=0o600)
     except Exception as exc:
-        return False, [f"ABORT: failed to create pre-apply backup in {bk_dir} (no live files modified): {exc}"], None
+        try:
+            if not existed_before:
+                shutil.rmtree(bk_dir, ignore_errors=True)
+            else:
+                for p_child in bk_dir.iterdir():
+                    if p_child.is_file():
+                        p_child.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False, [f"ABORT: failed to create pre-apply backup in {bk_dir} (no live files modified): {exc}"], None, False
 
     extra = f", {len(created_entries)} new file(s) recorded" if created_entries else ""
     msgs = [
         f"BACKUP SAVED: {bk_dir} ({len(overwritten_entries)} overwritten file(s) backed up{extra})",
         f'RESTORE COMMAND: python3 "{Path(__file__).resolve()}" --restore-backup "{bk_dir}"',
     ]
-    return True, msgs, bk_dir
+    return True, msgs, bk_dir, (not existed_before)
 
 
 def restore_backup(
@@ -867,10 +925,11 @@ def restore_backup(
 ) -> tuple[bool, list[str]]:
     """
     Standalone atomic rollback from a pre-apply backup snapshot (`backup_manifest.json`).
-    Does not require `--run-dir`. Verifies backup SHA-256 hashes and refuses to overwrite
-    newer post-apply manual edits unless `--force` is passed.
+    Does not require `--run-dir`. Verifies backup SHA-256 hashes, refuses to overwrite
+    newer post-apply manual edits unless `--force` is passed, rolls back cleanly on any
+    partial error (including `--remove-created`), and synchronizes `passport.json` if present.
     """
-    bk_dir = backup_dir.resolve()
+    bk_dir = backup_dir.expanduser().resolve()
     man_p = bk_dir / BACKUP_MANIFEST_FILENAME
     if not man_p.is_file():
         return False, [f"ERROR: {BACKUP_MANIFEST_FILENAME} not found in {bk_dir}"]
@@ -878,12 +937,20 @@ def restore_backup(
         bman = ps.load_json(man_p)
     except Exception as exc:
         return False, [f"ERROR: failed to read {man_p}: {exc}"]
+    if not isinstance(bman, dict):
+        return False, [f"ERROR: malformed {BACKUP_MANIFEST_FILENAME} (expected JSON object)."]
 
     overwritten = bman.get("overwritten_files", [])
     created = bman.get("created_files", [])
+    if not isinstance(overwritten, list) or not isinstance(created, list):
+        return False, [f"ERROR: malformed {BACKUP_MANIFEST_FILENAME} (invalid file lists)."]
+
     restores: list[tuple[Path, bytes]] = []
+    pre_restore_live: list[tuple[Path, bytes | None]] = []
     for entry in overwritten:
-        bk_file = (bk_dir / entry["backup_file"]).resolve()
+        if not isinstance(entry, dict) or not all(k in entry for k in ("source_id", "original_path", "backup_file")):
+            return False, [f"ERROR: malformed overwritten_files entry in {BACKUP_MANIFEST_FILENAME}."]
+        bk_file = (bk_dir / str(entry["backup_file"])).resolve()
         if not _is_rel_path(bk_file, bk_dir):
             return False, [f"ABORT: backup entry escapes backup directory: {entry['backup_file']}"]
         if not bk_file.is_file():
@@ -894,52 +961,105 @@ def restore_backup(
                 f"ABORT: backup file failed SHA-256 integrity check: {bk_file} "
                 f"(expected {str(entry.get('pre_apply_sha256'))[:12]}..., got {sha256_bytes(bk_bytes)[:12]}...)"
             ]
-        target = Path(entry["original_path"])
-        if target.is_file() and not force:
-            cur_sha = sha256_file(target)
-            if cur_sha not in (entry.get("applied_sha256"), entry.get("pre_apply_sha256")):
-                return False, [
-                    f"ABORT: live file was modified after --apply-staged: {target} "
-                    f"(applied {str(entry.get('applied_sha256'))[:12]}..., current {cur_sha[:12]}...). "
-                    f"Pass --force to overwrite post-apply edits."
-                ]
+        target = Path(str(entry["original_path"]))
+        if target.exists() and not target.is_file():
+            return False, [f"ABORT: restore target exists and is not a regular file: {target}"]
+        if target.is_file():
+            live_bytes = target.read_bytes()
+            if not force:
+                cur_sha = sha256_bytes(live_bytes)
+                if cur_sha not in (entry.get("applied_sha256"), entry.get("pre_apply_sha256")):
+                    return False, [
+                        f"ABORT: live file was modified after --apply-staged: {target} "
+                        f"(applied {str(entry.get('applied_sha256'))[:12]}..., current {cur_sha[:12]}...). "
+                        f"Pass --force to overwrite post-apply edits."
+                    ]
+            pre_restore_live.append((target, live_bytes))
+        else:
+            pre_restore_live.append((target, None))
         restores.append((target, bk_bytes))
 
-    to_remove: list[tuple[str, Path]] = []
+    to_remove: list[tuple[str, Path, bytes]] = []
+    for entry in created:
+        if not isinstance(entry, dict) or "original_path" not in entry:
+            return False, [f"ERROR: malformed created_files entry in {BACKUP_MANIFEST_FILENAME}."]
     if remove_created:
         for entry in created:
-            target = Path(entry["original_path"])
-            if not target.is_file():
+            target = Path(str(entry["original_path"]))
+            if not target.exists():
                 continue
+            if not target.is_file():
+                return False, [f"ABORT: created target exists and is not a regular file: {target}"]
+            cur_bytes = target.read_bytes()
             if not force:
-                cur_sha = sha256_file(target)
+                cur_sha = sha256_bytes(cur_bytes)
                 if cur_sha != entry.get("applied_sha256"):
                     return False, [
                         f"ABORT: newly created file was modified after --apply-staged: {target}. "
                         f"Pass --force to remove it anyway."
                     ]
-            to_remove.append((entry.get("source_id", "new"), target))
+            to_remove.append((str(entry.get("source_id", "new")), target, cur_bytes))
 
     msgs: list[str] = []
+    unlinked: list[tuple[Path, bytes]] = []
+    wrote_restores = False
     try:
         if restores:
             ps.atomic_write_batch(restores, preserve_mode=True)
-            for entry, (target, _) in zip(overwritten, restores):
-                msgs.append(f"RESTORED [{entry['source_id']}]: {target}")
-        else:
-            msgs.append("RESTORE: no overwritten files recorded in backup manifest.")
+            wrote_restores = True
+        if remove_created:
+            for sid, target, cur_bytes in to_remove:
+                target.unlink()
+                unlinked.append((target, cur_bytes))
     except Exception as exc:
+        # Roll back any unlinked created files AND any overwritten restores so restore is all-or-nothing
+        for u_path, u_bytes in reversed(unlinked):
+            try:
+                ps.atomic_write_bytes(u_path, u_bytes, preserve_mode=False)
+            except Exception:
+                pass
+        if wrote_restores:
+            for r_path, prev_bytes in reversed(pre_restore_live):
+                try:
+                    if prev_bytes is None:
+                        r_path.unlink(missing_ok=True)
+                    else:
+                        ps.atomic_write_bytes(r_path, prev_bytes, preserve_mode=True)
+                except Exception:
+                    pass
         return False, msgs + [f"ERROR during restore (rolled back cleanly): {exc}"]
 
+    if restores:
+        for entry, (target, _) in zip(overwritten, restores):
+            msgs.append(f"RESTORED [{entry['source_id']}]: {target}")
+    else:
+        msgs.append("RESTORE: no overwritten files recorded in backup manifest.")
+
     if remove_created:
-        for sid, target in to_remove:
-            target.unlink(missing_ok=True)
+        for sid, target, _ in to_remove:
             msgs.append(f"REMOVED CREATED [{sid}]: {target}")
     else:
         for entry in created:
-            target = Path(entry["original_path"])
+            target = Path(str(entry["original_path"]))
             if target.is_file():
                 msgs.append(f"NOTE: newly created file left intact (pass --remove-created to delete): {target}")
+
+    # Synchronize passport.json if the originating run_dir still exists and points to this backup
+    raw_run = bman.get("run_dir")
+    if isinstance(raw_run, str) and raw_run:
+        orig_run = Path(raw_run)
+        if (orig_run / "passport.json").is_file():
+            try:
+                import passport as pp
+                with pp._passport_lock(orig_run, exclusive=True):
+                    pdata = pp.load_passport(orig_run)
+                    if pdata.get("applied") and pdata.get("backup_dir") == str(bk_dir):
+                        pdata["applied"] = False
+                        pdata["phase"] = "phase_3_staged_locked"
+                        pp.save_passport(orig_run, pdata)
+                        msgs.append(f"PASSPORT UPDATED: restored -> phase=phase_3_staged_locked (applied=False)")
+            except Exception:
+                pass
 
     return True, msgs
 
@@ -953,33 +1073,31 @@ def apply_staged(
     manifest = ps.load_json(run_dir / "manifest.json")
     msgs: list[str] = []
 
-    h_ok, h_err = _verify_audit_hashes_if_present(run_dir, manifest, force=force)
-    if not h_ok:
-        return False, [h_err or "ERROR: audit hash check failed"]
-
-    # Refuse to apply live if passport.json explicitly recorded a Phase 4 FAIL verdict (unless --force)
-    if not force and (run_dir / "passport.json").is_file():
-        try:
-            if ps.load_json(run_dir / "passport.json").get("audit_verdict") == "FAIL":
-                return False, [
-                    "ABORT: passport.json records audit_verdict='FAIL'. Fix issues and re-audit (or pass --force)."
-                ]
-        except Exception:
-            pass
+    g_ok, g_err = _check_staged_audit_gate(run_dir, manifest, force=force)
+    if not g_ok:
+        return False, [g_err or "ERROR: staged audit check failed"]
 
     # Pre-flight verification across ALL target files BEFORE writing ANY file
     writes: list[tuple[Path, bytes]] = []
     for src in manifest["sources"]:
-        target = Path(src["original_path"])
+        target = Path(src["original_path"]).resolve()
         asm_path = run_dir / src["assembled_file"]
         if not asm_path.is_file():
             return False, [f"ERROR: staged assembled file missing: {asm_path} (run assemble first)"]
+        if target.exists() and not target.is_file():
+            return False, [f"ABORT: target path exists and is not a regular file: {target}"]
         if src.get("is_new"):
             if target.exists() and not force:
                 return False, [
                     f"ABORT: new source target already exists on disk: {target}. Refusing to overwrite without --force."
                 ]
-        elif target.exists() and not force:
+        elif not target.exists():
+            if not force:
+                return False, [
+                    f"ABORT: live target file missing on disk since Phase 0 split: {target}. "
+                    f"Refusing to recreate silently; pass --force only after verifying."
+                ]
+        elif not force:
             cur_sha = sha256_file(target)
             if cur_sha != src.get("baseline_sha256"):
                 return False, [
@@ -990,19 +1108,32 @@ def apply_staged(
         writes.append((target, asm_path.read_bytes()))
 
     saved_backup_dir: Path | None = None
+    bk_created_new = False
+    bk_msgs: list[str] = []
     if backup:
         dest_bk = backup_dir if backup_dir is not None else _default_backup_dir(manifest, run_dir)
-        bk_ok, bk_msgs, saved_backup_dir = _write_pre_apply_backup(run_dir, manifest, writes, dest_bk)
-        msgs.extend(bk_msgs)
+        bk_ok, bk_msgs, saved_backup_dir, bk_created_new = _write_pre_apply_backup(run_dir, manifest, writes, dest_bk)
         if not bk_ok:
-            return False, msgs
+            return False, bk_msgs
 
     try:
         ps.atomic_write_batch(writes, preserve_mode=True)
-        for src, (target, _) in zip(manifest["sources"], writes):
-            msgs.append(f"APPLIED [{src['id']}]: {target}")
     except Exception as exc:
-        return False, msgs + [f"ERROR during apply (rolled back cleanly): {exc}"]
+        if saved_backup_dir is not None:
+            try:
+                if bk_created_new:
+                    shutil.rmtree(saved_backup_dir, ignore_errors=True)
+                else:
+                    for p_child in saved_backup_dir.iterdir():
+                        if p_child.is_file():
+                            p_child.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return False, [f"ERROR during apply (rolled back cleanly): {exc}"]
+
+    msgs.extend(bk_msgs)
+    for src, (target, _) in zip(manifest["sources"], writes):
+        msgs.append(f"APPLIED [{src['id']}]: {target}")
 
     # Automatically synchronize passport.json on clean apply
     has_audit_hashes = (run_dir / AUDIT_HASH_FILENAME).is_file()
@@ -1016,7 +1147,11 @@ def apply_staged(
                 if has_audit_hashes and not force:
                     pdata["audit_verdict"] = "PASS"
                 if saved_backup_dir is not None:
-                    pdata["backup_dir"] = str(saved_backup_dir)
+                    bk_s = str(saved_backup_dir)
+                    pdata["backup_dir"] = bk_s
+                    hist = pdata.setdefault("backup_history", [])
+                    if isinstance(hist, list) and bk_s not in hist:
+                        hist.append(bk_s)
                 pp.save_passport(run_dir, pdata)
             msgs.append("PASSPORT UPDATED: phase=applied (applied=True)")
         except Exception as exc:
@@ -1027,19 +1162,9 @@ def apply_staged(
 
 def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
     manifest = ps.load_json(run_dir / "manifest.json")
-    h_ok, h_err = _verify_audit_hashes_if_present(run_dir, manifest, force=force)
-    if not h_ok:
-        return False, [h_err or "ERROR: audit hash check failed"]
-
-    # Refuse to apply live if passport.json explicitly recorded a Phase 4 FAIL verdict (unless --force)
-    if not force and (run_dir / "passport.json").is_file():
-        try:
-            if ps.load_json(run_dir / "passport.json").get("audit_verdict") == "FAIL":
-                return False, [
-                    "ABORT: passport.json records audit_verdict='FAIL'. Fix issues and re-audit (or pass --force)."
-                ]
-        except Exception:
-            pass
+    g_ok, g_err = _check_staged_audit_gate(run_dir, manifest, force=force)
+    if not g_ok:
+        return False, [g_err or "ERROR: staged audit check failed"]
 
     export_dir.mkdir(parents=True, exist_ok=True)
     msgs: list[str] = []
@@ -1081,7 +1206,10 @@ def main() -> int:
 
     if args.restore_backup is not None:
         if (
-            args.apply_staged
+            args.run_dir
+            or args.backup_dir
+            or args.no_backup
+            or args.apply_staged
             or args.export_staged
             or args.write_audit_hashes
             or args.verify_roundtrip
@@ -1091,7 +1219,7 @@ def main() -> int:
         ):
             ap.error("--restore-backup must be run on its own (optional flags: --force, --remove-created)")
         r_ok, r_msgs = restore_backup(
-            Path(args.restore_backup).resolve(),
+            Path(args.restore_backup).expanduser().resolve(),
             force=args.force,
             remove_created=args.remove_created,
         )
@@ -1099,10 +1227,14 @@ def main() -> int:
             print(m)
         return 0 if r_ok else 1
 
+    if args.remove_created:
+        ap.error("--remove-created can only be used with --restore-backup")
     if not args.run_dir:
         ap.error("--run-dir is required unless --restore-backup is specified")
     if args.backup_dir and args.no_backup:
         ap.error("--backup-dir cannot be combined with --no-backup")
+    if (args.backup_dir or args.no_backup) and not args.apply_staged:
+        ap.error("--backup-dir and --no-backup can only be used with --apply-staged")
 
     # Reject mutually incompatible flag combinations that would bypass tamper locks or silently no-op
     if args.apply_staged and args.write_audit_hashes:
@@ -1158,10 +1290,16 @@ def main() -> int:
         if not s_ok:
             return 1
     if args.export_staged:
-        e_ok, e_msgs = export_staged(run_dir, Path(args.export_staged).resolve(), force=args.force)
+        e_ok, e_msgs = export_staged(run_dir, Path(args.export_staged).expanduser().resolve(), force=args.force)
         for m in e_msgs:
             print(m)
         if not e_ok:
+            return 1
+    diff_dest: Path | None = None
+    if args.write_revision_diff is not None:
+        diff_dest = None if args.write_revision_diff == "__DEFAULT__" else Path(args.write_revision_diff).expanduser().resolve()
+        if diff_dest is not None and diff_dest.exists() and diff_dest.is_dir():
+            print(f"ERROR: --write-revision-diff destination is a directory, not a file: {diff_dest}", file=sys.stderr)
             return 1
     if args.apply_staged:
         bk_dest = Path(args.backup_dir).expanduser().resolve() if args.backup_dir else None
@@ -1176,7 +1314,6 @@ def main() -> int:
         if not a_ok:
             return 1
     if args.write_revision_diff is not None:
-        diff_dest = None if args.write_revision_diff == "__DEFAULT__" else Path(args.write_revision_diff).resolve()
         d_ok, d_msgs = write_revision_diff(run_dir, diff_dest)
         for m in d_msgs:
             print(m)

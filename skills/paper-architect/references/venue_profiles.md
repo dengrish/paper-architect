@@ -30,7 +30,7 @@ High-Impact Computational Biology** and flag caps as advisory.
 | **Reference Policy** | ~50 main refs (Methods separate); SI has own bibliography; sequential numbered | ~50–60 main refs; SI own bibliography; sequential numbered | ~50–60 main refs; SI own bibliography; sequential numbered | ~70 main refs; SI own bibliography; sequential numbered | ~40–60 refs; sequential numbered | Flexible; author–year or numbered | Flexible; sequential numbered |
 | **Companion Frontmatter** | Reporting Summary, Source Data | Reporting Summary, Source Data | Reporting Summary, Code/Data/Weights Availability | Reporting Summary, Peer Review file | One-sentence summary (≤ 125c) + online Structured Abstract | **Highlights** (3–4 bullets ≤ 85c) + **eTOC blurb** (≤ 50w) + Graphical Abstract | **Author Summary** (150–200w) + Running Title (≤ 50c) |
 
-*(Additional journal mapping: *Nature Machine Intelligence* → *Nature Methods* col.; *Cell Genomics* / *Cell Reports* → *Cell* col.; *Bioinformatics* / *Nucleic Acids Research* / *eLife* → *PLOS Comp. Biol.* col.)*
+*(Additional journal mapping: *Nature Machine Intelligence* → *Nature Methods* col.; *Cell Genomics* / *Cell Reports* → *Cell* col.; *Nucleic Acids Research* / *eLife* → *PLOS Comp. Biol.* col.; **PNAS** → *Science* col. with `Significance Statement` ≤ 120w, ~4,000w / 6p, sequential numbered; **Bioinformatics** → *Nature Methods* altitude with Application Notes ≤ 2–4p / ~1,300–2,600w and Original Papers ~4,000–5,000w; **bioRxiv / Preprint** → *PLOS Comp. Biol.* col. with flexible length & no hard cap.)*
 
 ---
 

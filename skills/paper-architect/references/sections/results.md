@@ -9,7 +9,7 @@ Results is a **figure-driven logical argument**, never a chronological lab noteb
 - Reading Title → Abstract Move 4 → Results `###` subheadings in order → Discussion ¶1 must form an unbroken **Skim-Read Spine** using identical terms ("Banana Rule").
 
 ## 2. Paragraph C-C-C Arc, Gopen–Swan Cohesion & Schimel Ladder
-Build each paragraph around **one unified idea** (split any `MONOLITH >200w` or `1-SENT WALL` in `reverse_outline_baseline.md`):
+Build each paragraph around **one unified idea** (split any `MONOLITH >200w`, `MONOLITH 9s+`, or `1-SENT WALL` in `reverse_outline_baseline.md`):
 1. **Context (1 sent):** State the biological/computational question and minimal conceptual approach (`"To test whether X reflects host adaptation rather than shared ancestry, we..."`).
 2. **Content (2–4 sents):** Report primary quantified findings in logical order, **leading with the finding and citing display items in parentheses** (`"X improved cross-family AUROC from 0.71 to 0.86 (Fig. 2a)"`—never `"Figure 2a shows..."`).
 3. **Conclusion (1 sent):** Deliver the interim takeaway + primary control/caveat bound setting up the next paragraph/subsection.
@@ -22,15 +22,18 @@ Build each paragraph around **one unified idea** (split any `MONOLITH >200w` or 
 
 ## 3. Local Synthesis & Combined `Results and Discussion`
 - **Separate Discussion:** Tight 1–2 sentence local mechanistic/SOTA synthesis at paragraph close is welcome when it drives the argument; push extended debates to `discussion`.
-- **Combined `Results and Discussion` (`combined_results_discussion: true`):** Weave literature synthesis into each subsection and ensure the final Results subsection delivers the closing conceptual synthesis, Limitations, and macro horizon.
+- **Combined `Results and Discussion` (`combined_results_discussion: true`):** Weave literature synthesis into each subsection; the final `results-K` worker delivers the closing conceptual synthesis, Limitations, and macro horizon in **Wave 1B** once all sibling Results subsections have settled.
 
-## 4. Integrated `scidedense`, Semantic-Compression Self-Check & Figure–Legend Sync
+## 4a. Integrated `scidedense` & Semantic-Compression Self-Check *(Results Workers Only)*
 - Apply `references/scidedense_rules.md` (Multi-Panel Focus, Rule 1/2/3 triage, Density Triggers/Stopping Rule, and Main-Figure gravity—every retained panel letter keeps a sequential Main-Text anchor unless moved via Gate-2 `cut_to_archive` with a Figure Revision Advisory).
 - **5-Point Semantic-Compression Self-Check *(run before posting `[done]`)*:** (1) keep both sides of every comparator pair and competing-method ranking intact; (2) never drop conditioning subsets or metric labels before numeric thresholds; (3) keep `[N]` citation brackets bound to their original claims; (4) copy Canonical Glossary claim-boundary wording verbatim; (5) verify pronoun antecedents after every sentence split.
-- **Disjoint Legend Ownership:** Edit ONLY `owned_legend_sections` (report any needed adjustments on `readonly_legend_sections` to `@coordinator` in `[done]` rather than messaging peer workers directly). Standalone legends: bold declarative title, panel-by-panel axis definitions, exact `n` + unit of replication (distinct vs. repeated samples), center/dispersion (`mean ± SD`, `median/IQR`, `95% CI`) + box/violin anatomy (center line, box bounds, whiskers, plotted points), exact test names + one-/two-sided + multiple-testing correction + exact *P*-values (or precision floor), `Source data` pointer (*Nature* Portfolio), and structure disclaimers (`pLDDT`), within active legend word cap (flag missing items as `[AUTHOR ADVISORY]`, never fabricate). Log colorblind-unsafe palettes (rainbow/jet, red–green) or misleading axis breaks as **Figure Revision Advisories**.
-- **Inline Figures (`inline_figures_in_results: true`):** Keep every `![Fig. K](...)` path, `{{compfig:...}}` macro, and `**Fig. K | ...**` caption block structurally distinct from body prose.
 - **Main Tables (`readonly_table_sections`):** Summarize key contrasts in prose rather than transcribing rows verbatim; never edit Table cells.
 - **Math & notation:** Keep Results equations strictly conceptual (move derivations to `methods-*`), preserve exact notation (`pp` vs `%`, `n` vs `N`, `r` vs `ρ`, explicit `SD`/`SEM`/`IQR`/`95% CI` with `±`), and strip raw internal pipeline codes (`exp042`, `model_v3_run01`) from prose while preserving provenance in Methods/Supplement.
+
+## 4b. Figure–Legend Alignment & Standalone Legend Checklist *(All Legend Owners)*
+- **Disjoint Legend Ownership:** Edit ONLY `owned_legend_sections` (report needed adjustments on `readonly_legend_sections` to `@coordinator` in `[done]` rather than messaging peer workers directly). If a single-figure legend file retains a leading `##` heading (`## Figure Legends`), **never strip that heading**.
+- **Standalone Legend Checklist:** Bold declarative title, panel-by-panel axis definitions, exact `n` + unit of replication (distinct vs. repeated samples), explicit center/error-bar dispersion (`mean ± SD`, `SEM`, `median/IQR`, `95% CI`) + box/violin anatomy (center line, box bounds, whiskers, plotted points), exact test names + one-/two-sided + multiple-testing correction + exact *P*-values (or precision floor), `Source data` pointer (*Nature* Portfolio), scale bars on microscopy/gel panels, and structure disclaimers (`pLDDT`), within active legend word cap (flag missing items as `[AUTHOR ADVISORY]`, never fabricate). Log colorblind-unsafe palettes (rainbow/jet, red–green) or misleading axis breaks as **Figure Revision Advisories**.
+- **Inline Figures (`inline_figures_in_results: true`):** Keep every `![Fig. K](...)` path, `{{compfig:...}}` macro, and `**Fig. K | ...**` caption block structurally distinct from body prose.
 
 ## 5. Cross-Section Transfers
 - **Push OUT:** `-> results-j` (`move` off-arc findings/controls); `-> supp-*` (`demote_to_supp` Rule-2 stats, sensitivity/ablation ladders, replicate splits, leaving a 1-sentence qualitative takeaway + Supplement pointer); `-> methods-*` (`move` derivations/QC recipes); `-> discussion` (`move` extended literature debates); `-> archive` (`cut_to_archive` off-thesis, weak/redundant, or revision-reserve findings—propose in Phase 1, never auto-cut).

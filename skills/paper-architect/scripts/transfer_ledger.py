@@ -34,7 +34,6 @@ import audit_numbers as an
 import check_integrity as ci
 
 VALID_KINDS = ("move", "demote_to_supp", "promote_to_main", "copy_promote", "cut_to_archive")
-now_iso = ps.now_iso
 
 
 def _ledger_lock(run_dir: Path, exclusive: bool):
@@ -141,10 +140,11 @@ def _excerpt_lexical_overlap(excerpt: str, target_text: str) -> float:
     ex_words = {
         w for w in re.findall(r"[a-z]{4,}", excerpt.lower())
         if w not in _SETTLE_STOPWORDS
-    }
+    } | set(re.findall(r"\b[A-Z]{2,3}\b", excerpt))
     if not ex_words:
-        return 1.0
-    tgt_words = set(re.findall(r"[a-z]{4,}", target_text.lower()))
+        # Fail safe on stat-only excerpts (e.g. `P = 0.001, r = 0.42, n = 150`): require Wave-2 worker review
+        return 0.0
+    tgt_words = set(re.findall(r"[a-z]{4,}", target_text.lower())) | set(re.findall(r"\b[A-Z]{2,3}\b", target_text))
     return len(ex_words & tgt_words) / len(ex_words)
 
 
@@ -178,14 +178,14 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
         def get_text(file_path: Path) -> str:
             key = str(file_path)
             if key not in text_cache:
-                text_cache[key] = file_path.read_bytes().decode("utf-8")
+                text_cache[key] = ps.read_utf8_exact(file_path)
             return text_cache[key]
 
         settled: list[str] = []
         pending_w2: list[str] = []
         changed = False
-        ts = now_iso()
-        w2_roles = ("supplement", "supplement_preamble", "methods", "methods_header", "archive", "archive_preamble")
+        ts = ps.now_iso()
+        w2_roles = ("supplement", "supplement_preamble", "supplement_header", "methods", "methods_header", "archive", "archive_preamble")
 
         # Track cumulative required tokens per target section (pre-seeded with already-received transfers
         # so repeat settle-unchanged calls remain idempotent and two demotions cannot share 1 pre-existing number)
@@ -391,7 +391,7 @@ def verify_ledger(
                 )
 
         if ok and mark_verified:
-            ts = now_iso()
+            ts = ps.now_iso()
             for t in approved:
                 t["status"] = "verified"
                 t["verified_at"] = ts
@@ -481,7 +481,7 @@ def main() -> int:
     if args.cmd == "propose":
         excerpt = ""
         if args.excerpt_file:
-            excerpt = Path(args.excerpt_file).read_bytes().decode("utf-8")
+            excerpt = ps.read_utf8_exact(Path(args.excerpt_file))
         elif args.excerpt is not None:
             excerpt = args.excerpt
         if not excerpt.strip() and not args.allow_empty_numbers:
@@ -490,6 +490,9 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
+        if args.source_section == args.target_section:
+            print(f"ERROR: self-transfer rejected (--from and --to are both '{args.source_section}').", file=sys.stderr)
+            return 1
 
         with _ledger_lock(run_dir, exclusive=True):
             manifest_p = run_dir / "manifest.json"
@@ -497,17 +500,32 @@ def main() -> int:
                 print(f"ERROR: manifest.json missing in {run_dir}.", file=sys.stderr)
                 return 1
             manifest = ps.load_json(manifest_p)
-            valid_ids = {s["id"] for s in manifest["sections"]}
-            if args.source_section not in valid_ids:
+            sec_by_id = {s["id"]: s for s in manifest["sections"]}
+            src_by_id = {s["id"]: s for s in manifest["sources"]}
+            if args.source_section not in sec_by_id:
                 print(f"ERROR: unknown --from section ID '{args.source_section}' (not in manifest.json).", file=sys.stderr)
                 return 1
-            if args.target_section not in valid_ids and not args.allow_new_target:
+            if args.target_section not in sec_by_id and not args.allow_new_target:
                 print(
                     f"ERROR: unknown --to section ID '{args.target_section}' (not in manifest.json; "
                     f"pass --allow-new-target if this section will be created via manifest_ops.py at Gate 2).",
                     file=sys.stderr,
                 )
                 return 1
+            if args.target_section in sec_by_id:
+                dst_kind = src_by_id.get(sec_by_id[args.target_section]["source_id"], {}).get("kind")
+                if args.kind == "cut_to_archive" and dst_kind != "archive":
+                    print(
+                        f"ERROR: cut_to_archive target '{args.target_section}' must belong to an archive source (kind='archive'), not '{dst_kind}'.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if args.kind != "cut_to_archive" and dst_kind == "archive":
+                    print(
+                        f"ERROR: transfer kind '{args.kind}' cannot target archive section '{args.target_section}' (use cut_to_archive).",
+                        file=sys.stderr,
+                    )
+                    return 1
 
             ledger = load_ledger(run_dir)
             if any(t["id"] == args.id for t in ledger["transfers"]):
@@ -530,7 +548,7 @@ def main() -> int:
                 "sent_at": None,
                 "received_by": None,
                 "received_at": None,
-                "created_at": now_iso(),
+                "created_at": ps.now_iso(),
             }
             ledger["transfers"].append(rec)
             save_ledger(run_dir, ledger)
@@ -551,18 +569,37 @@ def main() -> int:
                             print(f"ERROR: manifest.json missing in {run_dir}.", file=sys.stderr)
                             return 1
                         manifest = ps.load_json(manifest_p)
-                        valid_ids = {s["id"] for s in manifest["sections"]}
-                        if t["source_section"] not in valid_ids:
+                        sec_by_id = {s["id"]: s for s in manifest["sections"]}
+                        src_by_id = {s["id"]: s for s in manifest["sources"]}
+                        if t["source_section"] == t["target_section"]:
+                            print(f"ERROR: cannot approve self-transfer '{args.id}' on '{t['source_section']}'.", file=sys.stderr)
+                            return 1
+                        if t["source_section"] not in sec_by_id:
                             print(
                                 f"ERROR: cannot approve transfer '{args.id}': source section '{t['source_section']}' "
                                 f"is not in manifest.json.",
                                 file=sys.stderr,
                             )
                             return 1
-                        if t["target_section"] not in valid_ids:
+                        if t["target_section"] not in sec_by_id:
                             print(
                                 f"ERROR: cannot approve transfer '{args.id}': target section '{t['target_section']}' "
                                 f"is not in manifest.json yet. Run manifest_ops.py add-source / add-section first.",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        dst_kind = src_by_id.get(sec_by_id[t["target_section"]]["source_id"], {}).get("kind")
+                        if t.get("kind") == "cut_to_archive" and dst_kind != "archive":
+                            print(
+                                f"ERROR: cannot approve cut_to_archive '{args.id}': target '{t['target_section']}' "
+                                f"must belong to an archive source (kind='archive'), not '{dst_kind}'.",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        if t.get("kind") != "cut_to_archive" and dst_kind == "archive":
+                            print(
+                                f"ERROR: cannot approve '{args.id}' ({t.get('kind')}): cannot target archive section "
+                                f"'{t['target_section']}' (use cut_to_archive).",
                                 file=sys.stderr,
                             )
                             return 1
@@ -583,12 +620,13 @@ def main() -> int:
                         return 1
                     if t["status"] == "verified":
                         t["status"] = "approved"
+                        t.pop("verified_at", None)
                     if args.event == "sent":
                         t["sent_by"] = args.agent
-                        t["sent_at"] = now_iso()
+                        t["sent_at"] = ps.now_iso()
                     else:
                         t["received_by"] = args.agent
-                        t["received_at"] = now_iso()
+                        t["received_at"] = ps.now_iso()
                     save_ledger(run_dir, ledger)
                     print(f"Transfer {args.id} marked {args.event.upper()} by {args.agent}.")
                     return 0

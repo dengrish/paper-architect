@@ -12,7 +12,7 @@ The Introduction is a tight, high-velocity **3-move funnel** (never a literature
 
 ## 2. Computational Biology Specifics & Transfers
 - **Bridge wet-lab & quantitative audiences:** Define key computational abstractions (representation learning, phylogenetic generalized least squares, zero-shot generalization) in one crisp biological clause on first use.
-- **Gopen & Swan Meso-Cohesion (Topic/Stress & Given–New Chain):** Put familiar linking context in the left-hand Topic Position of each sentence/paragraph and land the biological tension or gap in the right-hand Stress Position, keeping biological/computational entities as active subjects.
+- **Gopen & Swan Meso-Cohesion & Monoliths:** Put familiar linking context in the left-hand Topic Position of each sentence/paragraph, land the biological tension or gap in the right-hand Stress Position, keep biological/computational entities as active subjects, and split any `MONOLITH >200w`, `MONOLITH 9s+`, or `1-SENT WALL` in `reverse_outline_baseline.md`.
 - **Acronyms & leaks:** Expand non-universal acronyms on first Main-Text use (even if expanded in Abstract) and avoid one-off `<3`-use acronyms (`manuscript_map.md`). Keep granular *P*-values, figure walkthroughs, QC thresholds, and hyperparameters out of Introduction.
 - **Transfers (propose in Phase 1):**
   - Push OUT → `methods-*` (dataset curation, software stacks, statistical definitions), `results-*` (granular empirical numbers), `discussion` (extended literature critiques / speculation).

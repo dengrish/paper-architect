@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Shared stdlib-only utilities for `paper-architect` workflow scripts.
 
@@ -48,8 +47,13 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def read_utf8_exact(path: Path) -> str:
-    return path.read_bytes().decode("utf-8")
+def read_utf8_exact(path: Path, errors: str = "strict") -> str:
+    return path.read_bytes().decode("utf-8", errors=errors)
+
+
+def strip_closing_atx(text: str) -> str:
+    """Strip CommonMark optional closing ATX hashes (` ###`) without damaging trailing `C#`."""
+    return re.sub(r"(?:[ \t]+#+)?[ \t]*$", "", text.strip())
 
 
 def write_utf8_exact(path: Path, text: str) -> None:
@@ -65,8 +69,13 @@ def save_json_atomic(path: Path, data: dict) -> None:
     atomic_write_bytes(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
-def atomic_write_bytes(path: Path, data: bytes, preserve_mode: bool = True) -> None:
-    """Atomically write bytes to `path` via temp file + fsync + os.replace with sane permissions."""
+def atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    preserve_mode: bool = True,
+    mode: int | None = None,
+) -> None:
+    """Atomically write bytes to `path` via temp file + fsync + os.replace with explicit/preserved permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
     existed = path.exists()
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -76,7 +85,10 @@ def atomic_write_bytes(path: Path, data: bytes, preserve_mode: bool = True) -> N
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        if existed and preserve_mode:
+        if mode is not None:
+            if os.name != "nt":
+                os.chmod(tmp_p, mode)
+        elif existed and preserve_mode:
             shutil.copymode(path, tmp_p)
         elif os.name != "nt":
             os.chmod(tmp_p, 0o644)
@@ -157,9 +169,14 @@ def yaml_frontmatter_end_line(lines: list[str]) -> int:
 def _strip_line_html_comments(
     line_no_eol: str,
     in_comment: bool,
-    mask_inline_code_fn: Callable[[str], str],
+    mask_inline_code_fn: Callable[[str], str] | None = None,
 ) -> tuple[str, bool]:
-    """Strip HTML comment segments on one line (respecting inline code spans); returns `(remaining_text, new_in_comment)`."""
+    """
+    Strip HTML comment segments on one line in a single left-to-right pass over raw indices
+    (respecting CommonMark inline code spans without letting unmatched backticks inside comments
+    corrupt comment boundaries or offset slices). Returns `(remaining_text, new_in_comment)`.
+    """
+    del mask_inline_code_fn  # retained for signature compatibility; scanner handles inline code directly
     if in_comment:
         end_i = line_no_eol.find("-->")
         if end_i == -1:
@@ -167,29 +184,71 @@ def _strip_line_html_comments(
         rest = line_no_eol[end_i + 3 :]
         if "<!--" not in rest:
             return rest.lstrip(" \t"), False
-        rem, cur = _strip_line_html_comments(rest, False, mask_inline_code_fn)
+        rem, cur = _strip_line_html_comments(rest, False)
         return rem.lstrip(" \t"), cur
 
     if "<!--" not in line_no_eol:
         return line_no_eol, False
-    masked = mask_inline_code_fn(line_no_eol)
+
+    started_with_comment = line_no_eol.lstrip(" \t").startswith("<!--")
     out: list[str] = []
-    pos = 0
+    seg_start = 0
+    i = 0
     n = len(line_no_eol)
-    while pos < n:
-        st_i = masked.find("<!--", pos)
-        if st_i == -1:
-            out.append(line_no_eol[pos:])
-            break
-        out.append(line_no_eol[pos:st_i])
-        # Scan raw line for `-->` so unmatched backticks inside comments cannot hide `-->`
-        end_i = line_no_eol.find("-->", st_i + 4)
-        if end_i == -1:
-            return "".join(out), True
-        pos = end_i + 3
+    no_close_lens: set[int] = set()
+
+    while i < n:
+        if line_no_eol.startswith("<!--", i):
+            out.append(line_no_eol[seg_start:i])
+            end_i = line_no_eol.find("-->", i + 4)
+            if end_i == -1:
+                joined = "".join(out)
+                return (joined.lstrip(" \t") if started_with_comment else joined), True
+            i = end_i + 3
+            seg_start = i
+            continue
+
+        if line_no_eol[i] == "`":
+            bs = 0
+            b = i - 1
+            while b >= 0 and line_no_eol[b] == "\\":
+                bs += 1
+                b -= 1
+            escaped = (bs % 2 == 1)
+            j = i
+            while j < n and line_no_eol[j] == "`":
+                j += 1
+            rlen = j - i
+            if escaped and rlen == 1:
+                i = j
+                continue
+            eff_rlen = (rlen - 1) if escaped else rlen
+            if eff_rlen not in no_close_lens:
+                k = j
+                closed = -1
+                while k < n:
+                    if line_no_eol[k] == "`":
+                        k2 = k
+                        while k2 < n and line_no_eol[k2] == "`":
+                            k2 += 1
+                        if (k2 - k) == eff_rlen:
+                            closed = k2
+                            break
+                        k = k2
+                    else:
+                        k += 1
+                if closed != -1:
+                    i = closed
+                    continue
+                no_close_lens.add(eff_rlen)
+            i = j
+            continue
+
+        i += 1
+
+    out.append(line_no_eol[seg_start:])
     joined = "".join(out)
-    # If a leading comment preceded a heading (`<!-- anchor --> ## Results`), trim leading spaces left by stripping
-    if masked.lstrip(" \t").startswith("<!--"):
+    if started_with_comment:
         joined = joined.lstrip(" \t")
     return joined, False
 

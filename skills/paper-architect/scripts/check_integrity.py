@@ -47,7 +47,6 @@ MD_REF_DEF_RE = re.compile(
 )
 BARE_URL_RE = re.compile(r"https?://[^\s<>)\]]+")
 YAML_FRONTMATTER_RE = re.compile(r"\A\ufeff?---[ \t]*\r?\n.*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.DOTALL)
-HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _HR_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
 TEMPLATE_TOKEN_RE = re.compile(r"\{\{[^{}\n]+\}\}")
 _STRUCTURAL_TEMPLATE_TOKEN_RE = re.compile(
@@ -1127,27 +1126,43 @@ def check_citations(
     eff_new_refs = refs_text if refs_text is not None else _extract_embedded_refs_text(new_text)
     old_ref_map = _extract_ref_entry_map(eff_old_refs) if eff_old_refs else {}
     new_ref_map = _extract_ref_entry_map(eff_new_refs) if eff_new_refs else {}
-    # Verify reference-body bijection per-element across ALL old cited refs present in `old_ref_map`
-    # so deleting `[2]` + compacting `[1, 3] -> [1, 2]`, silently replacing `[1]` with an unrelated
-    # paper, or having 1 pre-existing unresolved `[99]` cannot mask a dropped citation, while still
-    # allowing hygiene edits (e.g. `Nat. Biotechnol.` -> `Nature Biotechnology`) alongside renumbering.
+    # Verify 1-to-1 reference-body bijection per-element across ALL old cited refs present in `old_ref_map`
+    # (consuming each matched new citation slot once) so deleting one of two closely related citations,
+    # compacting `[1, 3] -> [1, 2]`, silently replacing `[1]` with an unrelated paper, or having 1
+    # pre-existing unresolved `[99]` cannot mask a dropped citation, while still allowing hygiene edits
+    # (e.g. `Nat. Biotechnol.` -> `Nature Biotechnology`) alongside renumbering.
     if old_ref_map and new_ref_map:
-        new_cited_bodies = [(m, new_ref_map[m]) for m in sorted(new_seen) if m in new_ref_map]
-        new_cited_exact = {b for _, b in new_cited_bodies}
-        new_cited_norm = {_norm_ref(b) for _, b in new_cited_bodies}
-        dropped_by_body: list[int] = []
-        for n in sorted(old_seen):
-            if n not in old_ref_map:
-                if n not in new_seen:
-                    dropped_by_body.append(n)
-                continue
-            obody = old_ref_map[n]
-            onorm = _norm_ref(obody)
-            if obody in new_cited_exact or onorm in new_cited_norm:
-                continue
-            if any(_ref_body_matches(obody, nbody) for _, nbody in new_cited_bodies):
-                continue
-            dropped_by_body.append(n)
+        avail_new: list[int] = sorted(m for m in new_seen if m in new_ref_map)
+        unmatched_old: list[int] = [n for n in sorted(old_seen) if n in old_ref_map]
+        dropped_by_body: list[int] = [n for n in sorted(old_seen) if n not in old_ref_map and n not in new_seen]
+
+        def _consume_pass(match_fn, same_slot_only: bool) -> None:
+            nonlocal unmatched_old
+            nxt: list[int] = []
+            for n in unmatched_old:
+                ob = old_ref_map[n]
+                if same_slot_only:
+                    if n in avail_new and match_fn(ob, new_ref_map[n]):
+                        avail_new.remove(n)
+                    else:
+                        nxt.append(n)
+                else:
+                    hit = next((m for m in avail_new if match_fn(ob, new_ref_map[m])), None)
+                    if hit is not None:
+                        avail_new.remove(hit)
+                    else:
+                        nxt.append(n)
+            unmatched_old = nxt
+
+        _consume_pass(lambda ob, nb: ob == nb, same_slot_only=True)
+        _consume_pass(lambda ob, nb: _norm_ref(ob) == _norm_ref(nb), same_slot_only=True)
+        _consume_pass(lambda ob, nb: ob == nb, same_slot_only=False)
+        _consume_pass(lambda ob, nb: _norm_ref(ob) == _norm_ref(nb), same_slot_only=False)
+        _consume_pass(_ref_body_matches, same_slot_only=True)
+        _consume_pass(_ref_body_matches, same_slot_only=False)
+
+        dropped_by_body.extend(unmatched_old)
+        dropped_by_body.sort()
         dropped = dropped_by_body
         if raw_dropped or dropped_by_body:
             renumbered_bijection_ok = len(dropped_by_body) == 0
@@ -1528,7 +1543,7 @@ def find_missing_supp_targets(
 
 
 _SUPP_NOTE_DEF_HEADING_RE = re.compile(
-    r"^(#{2,3})\s+(?:\*{1,2}|_{1,2})?(?i:(?:Supplementary|Supporting|Supp\.?)\s+Note\s+)(S?)(\d+)\b(.*)$"
+    r"^[ \t]{0,3}(#{2,3})\s+(?:\*{1,2}|_{1,2})?(?i:(?:Supplementary|Supporting|Supp\.?)\s+Note\s+)(S?)(\d+)\b(.*)$"
 )
 _SUPP_NOTE_INLINE_NORM_RE = re.compile(
     r"\b(?:Supplementary|Supporting|Supp\.?)\s+Notes?\s+S?\d+\b",
@@ -1551,14 +1566,14 @@ def _extract_supp_note_body_map(supp: list[tuple[str, str]] | str) -> dict[str, 
             toggled, fence_char = _fence_toggle(s, fence_char)
             if toggled or fence_char is not None:
                 continue
-            mh = re.match(r"^(#{1,6})\s+", s)
+            mh = re.match(r"^[ \t]{0,3}(#{1,6})\s+", s)
             if mh:
                 all_headings.append((idx, len(mh.group(1))))
             mn = _SUPP_NOTE_DEF_HEADING_RE.match(s)
             if mn:
                 lvl = len(mn.group(1))
-                # Canonicalize without S prefix to match extract_xref_bases() (`Supplementary Note 3`)
-                label = f"Supplementary Note {mn.group(3)}"
+                # Canonicalize without S prefix or leading zeros to match extract_xref_bases() (`Supplementary Note 3`)
+                label = f"Supplementary Note {int(mn.group(3))}"
                 rest = mn.group(4).strip()
                 note_blocks.append((idx, lvl, label, rest))
         for st, lvl, label, rest in note_blocks:
@@ -1878,8 +1893,17 @@ def find_used_before_defined(text: str, defs: dict[str, int]) -> list[dict]:
             masked_lines.append(" " * len(ln))
             continue
         in_para = True
-        masked_lines.append(_mask_inline_code(ln, " ", preserve_len=True))
+        masked_lines.append(ln)
     masked = "".join(masked_lines)
+    # Mask inline `$...$` and display `$$...$$` math spans preserving exact char offsets/line numbers
+    cm_spans = _code_and_math_spans(masked)
+    if cm_spans:
+        buf = list(masked)
+        for cs, ce in cm_spans:
+            for k in range(cs, ce):
+                if buf[k] != "\n":
+                    buf[k] = " "
+        masked = "".join(buf)
 
     skip_short = {
         "OR", "ID", "NO", "IN", "AT", "US", "AM", "PM", "IS", "IT", "AS", "TO",
@@ -1925,7 +1949,7 @@ def extract_one_off_acronyms(text: str, defs: dict[str, int] | None = None) -> l
         defs = extract_defined_acronyms(text)
     if not defs:
         return []
-    clean = _mask_inline_code(_clean_for_acronyms(text), " ")
+    clean = _clean_for_acronyms(text)
     one_offs: list[dict] = []
     for acr in sorted(defs.keys()):
         if any(v in UNIVERSAL_COMPBIO_ACRONYMS for v in acr_variants(acr)):
@@ -2020,21 +2044,19 @@ _UNDEF_ACR_ALLOWLIST = UNIVERSAL_COMPBIO_ACRONYMS | frozenset({
     "PBS", "EDTA", "SDS", "PAGE", "DMSO", "DTT", "BSA", "HEPES", "TRIS",
     "PFU", "CFU", "MOI", "ANI", "AAI", "CDS", "UTR", "PAM", "PAE", "IPTM", "PLDDT",
     "BWA", "MMSEQS", "TCGA", "GTEX", "EGFR", "KRAS", "PTEN", "MYC", "TNF", "IFN",
-    "NCBI", "EMBL", "EBI", "NIH", "NSF", "ERC", "DOE", "DARPA", "WHO", "FDA", "CDC",
+    "EMBL", "EBI", "NIH", "NSF", "ERC", "DOE", "DARPA", "WHO", "FDA", "CDC",
     "GPL", "MIT", "BSD", "HTTP", "HTTPS", "SSH", "SQL", "XML", "HTML", "YAML",
     "ANOVA", "MANOVA", "AIC", "BIC", "MSE", "RMSE", "MAE", "MAP", "MLE", "MAPK", "NLL", "ELBO",
-    "SVM", "KNN", "PCA", "ICA", "SVD", "FFT", "ROC", "PRC", "TPR", "FPR", "MCC",
+    "SVM", "KNN", "ICA", "SVD", "FFT", "ROC", "PRC", "MCC",
     "GFP", "RFP", "YFP", "CFP", "DAPI", "FITC", "HRP",
-    "PFAM", "KEGG", "COG", "PDB", "SRA", "GEO", "ENA",
-    "CPU", "GPU", "TPU", "SSD", "HDD", "RAM", "VRAM", "FLOP", "FLOPS", "POSIX",
+    "PFAM", "KEGG", "COG", "SRA", "GEO", "ENA",
+    "TPU", "SSD", "HDD", "VRAM", "FLOP", "FLOPS", "POSIX",
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-    "SEM", "IQR",
     "FIG", "FIGS", "SUPP", "REF", "REFS", "TAB", "EQS",
     "ALL", "ANY", "NOT", "AND", "THE", "FOR", "YES", "NEW", "OLD", "MAX", "MIN", "AVG", "STD", "SUM",
     "PASS", "FAIL", "WARN", "NOTE", "TODO", "TBD", "FIXME", "CHECK", "MAIN",
-    "AUTHOR", "ADVISORY", "INTERNAL", "CONTRADICTION", "BLOCKER", "MAJOR", "MINOR",
-    "IMPROVED", "NEUTRAL", "REGRESSED", "SENT", "RECEIVED", "LEDGER",
-    "STAR", "CARS", "FAIR", "DOME", "CONSORT", "PRISMA", "ARRIVE", "STROBE", "TRIPOD",
+    "AUTHOR", "MAJOR", "MINOR", "SENT", "LEDGER",
+    "STAR", "CARS", "FAIR", "DOME", "PRISMA", "ARRIVE", "STROBE", "TRIPOD",
     "PHAGE", "HOST", "TEST", "DATA", "CODE", "FILE", "LINE", "SIZE", "TYPE", "NAME",
 })
 
@@ -2056,7 +2078,9 @@ def extract_undefined_acronyms(text: str, defs: dict[str, int]) -> list[dict]:
                 if buf[k] != "\n":
                     buf[k] = " "
         clean = "".join(buf)
-    # Exclude tokens inside `[AUTHOR ADVISORY...]` markers and capitalized section-header words
+    # Exclude template placeholders (`{{BENCH}}`), HTML tags (`<SUP>`), and `[AUTHOR ADVISORY...]` markers
+    clean = TEMPLATE_TOKEN_RE.sub(" ", clean)
+    clean = HTML_INLINE_TAG_RE.sub(" ", clean)
     clean = re.sub(r"\[AUTHOR\s+ADVISORY[^\]]*\]", " ", clean)
     counts: Counter[str] = Counter()
     for m in re.finditer(r"(?<![A-Za-z0-9_\-])([A-Z]{3,6}s?)(?![A-Za-z0-9_\-])", clean):
@@ -2720,6 +2744,16 @@ def _iter_prose_lines(
             in_display_math = False
             reset_para()
             continue
+        if body_only:
+            if not in_fenced_div and FENCED_DIV_OPEN_RE.match(s_strip):
+                in_fenced_div = True
+                in_display_math = False
+                reset_para()
+                continue
+            if in_fenced_div:
+                if FENCED_DIV_CLOSE_RE.match(s_strip):
+                    in_fenced_div = False
+                continue
         if not s_strip:
             in_display_math = False
             if body_only:
@@ -2738,14 +2772,6 @@ def _iter_prose_lines(
             reset_para()
             continue
         if body_only:
-            if not in_fenced_div and FENCED_DIV_OPEN_RE.match(s_strip):
-                in_fenced_div = True
-                reset_para()
-                continue
-            if in_fenced_div:
-                if FENCED_DIV_CLOSE_RE.match(s_strip):
-                    in_fenced_div = False
-                continue
             is_h, skip_level = _update_skip_level(ln, skip_level, skip_heading_re)
             if is_h or s_strip.startswith("#"):
                 reset_para()
@@ -2929,13 +2955,18 @@ def preflight_recommendations(hyg: dict, has_supp: bool) -> dict:
     }
 
 
-def main() -> int:
+def _configure_utf8_stdio() -> None:
+    """Guard stdout/stderr against Windows cp1252 crashes on Unicode scientific symbols."""
     for _stream in (sys.stdout, sys.stderr):
         if hasattr(_stream, "reconfigure"):
             try:
                 _stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+
+
+def main() -> int:
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Pre-flight readiness & Layer-A integrity checker for paper-polish and paper-architect.")
     ap.add_argument("--preflight", action="store_true", help="Pre-flight readiness mode (no --old required)")
     ap.add_argument("--section-check", action="store_true", help="Single-section local check mode (fails on unbalanced markup/tables; suppresses global citation-order noise)")
@@ -2958,9 +2989,16 @@ def main() -> int:
     new_text = load_text(args.new)
     if args.section_check:
         # Prevent Results `### Methods comparison...` from being skipped as a Methods section in single-section checks
-        _lines = new_text.splitlines(keepends=True)
-        if _lines and _lines[0].startswith("### ") and NON_BODY_HEADING_RE.match(_clean_heading_text(_lines[0][4:].strip())):
-            new_text = "### Section\n" + "".join(_lines[1:])
+        # even when preceded by blank lines or HTML comments.
+        _stripped_lines = strip_yaml_frontmatter(new_text).splitlines(keepends=True)
+        _raw_lines = new_text.splitlines(keepends=True)
+        for _li, _sln in enumerate(_stripped_lines):
+            if not _sln.strip():
+                continue
+            if _sln.lstrip().startswith("### ") and NON_BODY_HEADING_RE.match(_clean_heading_text(_sln.lstrip()[4:].strip())):
+                _raw_lines[_li] = "### Section\n"
+                new_text = "".join(_raw_lines)
+            break
     old_text = new_text if is_single_file_mode else load_text(args.old)
     supp_files = [(Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1], load_text(p)) for p in args.supp]
     old_supp_files = (
