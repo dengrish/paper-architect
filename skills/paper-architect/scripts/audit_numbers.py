@@ -39,21 +39,15 @@ import check_integrity as ci
 SUP_EXP_TRANS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
 MINUS_TRANS = str.maketrans({"−": "-", "—": " ", "μ": "µ"})
 
-# Strip non-data superscripts/subscripts on statistical/biological symbols (e.g. *R*², R^2, s^{-1}, *R*<sup>2</sup>, *t*<sub>1/2</sub>)
+# Strip non-data superscripts/subscripts on statistical/biological symbols (reusing sibling `ci` patterns)
 SYMBOL_SUP_UNICODE_RE = re.compile(r"(?<=[A-Za-zα-ωΑ-Ω\*_])[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
-_ASCII_SUB_BEFORE_SUP_RE = re.compile(
-    r"(?:(?<=[A-Za-zα-ωΑ-Ω\*])|(?<=[A-Za-z]\}))_(?:\{(?:[^{}\n]|\{[^{}\n]*\})+\}|[A-Za-z0-9]+)(?=\^)"
-)
-SYMBOL_SUP_ASCII_RE = re.compile(r"(?:(?<=[A-Za-zα-ωΑ-Ω\*])|(?<=[A-Za-z][\}_])|(?<=[A-Za-z]__))\^(?:\{(?:[-+–]?\d+|\d+[-+–])\}|\d+[-+–]|[-+–]?\d+)")
-_HTML_TEN_SUP_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)|(?<=\d[×xX]))10<sup>\s*([-+–]?\d+)\s*</sup>", re.IGNORECASE)
-_HTML_SYMBOL_SUP_RE = re.compile(
-    r"((?:[A-Za-zα-ωΑ-Ω\*]|[A-Za-z]_{1,2}|</(?:i|em|b|strong)>))<sup>\s*(?:[-+–]?\d+|\d+[-+–])\s*</sup>",
-    re.IGNORECASE,
-)
-_HTML_SUB_SPAN_RE = re.compile(r"<sub>(?:(?!</?sub\b)[^\n])*?</sub>", re.IGNORECASE)
+_ASCII_SUB_BEFORE_SUP_RE = ci._INLINE_ASCII_SUB_BEFORE_SUP_RE
+SYMBOL_SUP_ASCII_RE = ci._INLINE_SYMBOL_SUP_RE
+_HTML_TEN_SUP_RE = ci._HTML_TEN_SUP_RE
+_HTML_SYMBOL_SUP_RE = ci._HTML_SYMBOL_SUP_RE
+_HTML_SUB_SPAN_RE = ci._HTML_SUB_SPAN_RE
 
 # Normalize Unicode superscript exponents & LaTeX braces on base 10
-# (e.g. 10⁻⁸⁵ -> 10^-85, 10^{-85} -> 10^-85, 2x10⁻⁵ -> 2x10^-5, 2X10^{-5} -> 2X10^-5, 2\times10^{-5} -> 2×10^-5)
 LATEX_TIMES_RE = re.compile(r"\\times(?![A-Za-z])")
 LATEX_TEN_EXP_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)|(?<=\d[×xX]))10\^\{([-+]?\d+)\}")
 TEN_UNICODE_EXP_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)|(?<=\d[×xX]))10([⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
@@ -63,10 +57,7 @@ _SIMPLE_UNIT = r"(?:%|pp|PFU|CFU|rpm|IU|min|hrs?|k?Da|[kMG]?Hz|[kMG]?Pa|kb|Mb|Gb
 _DENOM_UNIT = r"(?:[kcdmunpfµ][gLlmMsV]|[gLlmMsVhK]|k?Da|mol|min|hrs?|day|wk|yr|bp|kb|Mb|Gb)"
 _UNIT_ALT = rf"(?:{_SIMPLE_UNIT}(?:/{_DENOM_UNIT})?)"
 
-# Matches standalone numeric literals including bare 10^b, a×10^b, aeb, leading-dot decimals (.05, -.12),
-# percentages, fold-changes, and SI/magnitude/bio unit suffixes (302k, 3.49M, 10kb, 50kDa, 10.5mM, 100ng/mL, 10ng/ml, 10µl, 24.9pp, 25X, 10^8PFU/mL, 10,000rpm).
-# Lookahead prevents decimal/comma/exponent truncation on unlisted units while allowing `10.` at sentence end.
-_SCI_INT_PART = r"(?:[1-9]\d{0,2}(?:,\d{3}){1,6}(?!,\d{3}(?!\d))|0\d+(?!,\d{3}(?!\d))|0|\d{4,}|[1-9]\d{0,2}(?!,\d{3}(?!\d)))"
+_SCI_INT_PART = ci._INLINE_INT_PART
 SCI_RE = re.compile(
     r"(?<![A-Za-z0-9.])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)"
     r"(?:"
@@ -82,10 +73,7 @@ UNIT_SUFFIX_RE = re.compile(
 
 LATEX_CITE_RE = re.compile(r"\\cite[a-z]*\{[^}]*\}")
 CODE_FENCE_RE = ci.CODE_FENCE_RE
-YAML_FRONTMATTER_RE = ci.YAML_FRONTMATTER_RE
-HTML_COMMENT_RE = ci.HTML_COMMENT_RE
 MD_LINK_TARGET_RE = ci.MD_LINK_TEXT_RE
-MD_REF_DEF_RE = ci.MD_REF_DEF_RE
 _ANY_MD_REF_DEF_RE = re.compile(
     r"(?m)^[ \t]*\[[^\]\n]+\]:[ \t]*(?:<[^>\n]+>|(?:https?://|mailto:|/|#|\./|\.\./)\S+|\S+\.[A-Za-z]{2,}\S*)(?:[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*\r?$"
 )
@@ -96,15 +84,14 @@ DECADE_AGE_RE = re.compile(
     r"\b(?:1[5-9]\d0|20[0-3]0)s\b|\b(?:their|his|her|early|mid|late)[-\s]+(?:[2-9]0\s*[–\-]\s*)?(?:[2-9]0)s\b",
     re.IGNORECASE,
 )
+_ARCHIVE_DATE_META_RE = re.compile(
+    r"(?im)^[ \t]*(?:[-*+][ \t]+)?(?:\*{1,2}|_{1,2})?(?:Date|Archived(?:\s+on)?|Cut\s+date)(?:\*{1,2}|_{1,2})?\s*:[^\n]*$"
+)
 
 # Shared Markdown parsers imported directly from sibling `check_integrity.py` (zero drift)
 load_text = ci.load_text
 strip_yaml_and_comments = ci.strip_yaml_frontmatter
-_clean_heading_text = ci._clean_heading_text
-_fence_toggle = ci._fence_toggle
 strip_references_section = ci.strip_references_section
-_inline_code_spans = ci._inline_code_spans
-_code_and_math_spans = ci._code_and_math_spans
 _strip_citations_preserving_intervals = ci._strip_citations_preserving_intervals
 count_words = ci.count_words
 split_sentences = ci.split_sentences
@@ -134,29 +121,18 @@ def _normalize_dashes_for_numbers(text: str) -> str:
 
 
 def _mask_display_xrefs(text: str) -> str:
-    """Mask singular and plural Figure/Table/Note/Extended Data cross-references without crossing heading/blank boundaries or collapsing newlines."""
+    """Mask singular and plural Figure/Table/Note/Extended Data cross-references without crossing heading boundaries."""
     def _preserve_nl(m: re.Match) -> str:
         nl = m.group(0).count("\n")
         return "\n" * nl if nl else " "
 
     out: list[str] = []
-    buf: list[str] = []
-
-    def _flush() -> None:
-        if buf:
-            chunk = "".join(buf)
-            chunk = _XREF_PLURAL_RE.sub(_preserve_nl, chunk)
-            chunk = _XREF_SINGULAR_RE.sub(_preserve_nl, chunk)
+    for chunk in ci._split_heading_isolated_chunks(text):
+        if chunk.lstrip().startswith("#"):
             out.append(chunk)
-            buf.clear()
-
-    for ln in text.splitlines(keepends=True):
-        if ln.lstrip().startswith("#"):
-            _flush()
-            out.append(ln)
         else:
-            buf.append(ln)
-    _flush()
+            c = _XREF_PLURAL_RE.sub(_preserve_nl, chunk)
+            out.append(_XREF_SINGULAR_RE.sub(_preserve_nl, c))
     return "".join(out)
 
 
@@ -254,9 +230,10 @@ def preprocess_for_numbers(text: str) -> str:
         flags=re.IGNORECASE,
     )
     t = re.sub(
-        rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})(\$|\*{{1,3}}|_{{1,3}}|`)\s*[–\-]\s*\2({_SCI_NUM_SIGNED})%",
-        r"\1%\2–\2\3%",
+        rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})(\$|\*{{1,3}}|_{{1,3}}|`)\s*[–\-]\s*\2({_SCI_NUM_SIGNED})(%|×|-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z]))",
+        r"\1\4\2–\2\3\4",
         t,
+        flags=re.IGNORECASE,
     )
     t = _propagate_range_units(t)
     # Normalize hyphenated `-fold` (including 2- and 3+-element distributed `2.3-, 3.4-, and 4.5-fold`, `10³- and 10⁴-fold`, and `3.4-fold-8.6-fold`)
@@ -371,6 +348,16 @@ def find_higher_precision_supp_matches(
     return [tok_str for _, tok_str in matches]
 
 
+def _build_rk_index(nums: dict[str, list[str]]) -> tuple[Counter[str], dict[str, list[str]]]:
+    rk_counts: Counter[str] = Counter()
+    rk_ctxs: dict[str, list[str]] = {}
+    for t, ctxs in nums.items():
+        rk = relaxed_key(t)
+        rk_counts[rk] += len(ctxs)
+        rk_ctxs.setdefault(rk, []).extend(ctxs)
+    return rk_counts, rk_ctxs
+
+
 def find_partial_count_drops(
     old_text: str,
     new_text: str,
@@ -379,6 +366,9 @@ def find_partial_count_drops(
     supp_nums: dict[str, list[str]],
     old_supp_nums: dict[str, list[str]] | None,
     supp_round_index: dict[tuple[bool, str], list[tuple[str, Decimal, int]]] | None = None,
+    archive_nums: dict[str, list[str]] | None = None,
+    old_archive_nums: dict[str, list[str]] | None = None,
+    archive_round_index: dict[tuple[bool, str], list[tuple[str, Decimal, int]]] | None = None,
 ) -> list[dict]:
     """
     Catch silent drops of repeated tokens (e.g. `19 phyla`, `103 phyla`) that survive
@@ -417,34 +407,23 @@ def find_partial_count_drops(
                     new_hunk_counts[norm] += 1
         for tok, c_old in old_hunk_counts.items():
             if c_old > new_hunk_counts.get(tok, 0):
-                # Prefer the specific occurrence whose local window disappeared from the new hunk
                 locs = old_hunk_locs[tok]
                 changed = [loc for loc in locs if loc[2] not in new_hunk_joined]
                 chosen = changed if changed else locs
                 hunk_contexts.setdefault(tok, []).extend((ln, ctx) for ln, ctx, _ in chosen)
 
-    # Group total occurrences by relaxed_key so format-only rewrites (e.g. 0.0054 -> 5.4e-3)
-    # do not trigger false partial drops, while format-equivalent deletions (100.0% + 100% -> 100%) DO.
     old_rk_counts: Counter[str] = Counter()
     old_rk_toks: dict[str, list[str]] = {}
     for t, ctxs in old_nums.items():
         rk = relaxed_key(t)
         old_rk_counts[rk] += len(ctxs)
         old_rk_toks.setdefault(rk, []).append(t)
-    new_rk_counts: Counter[str] = Counter()
-    for t, ctxs in new_nums.items():
-        new_rk_counts[relaxed_key(t)] += len(ctxs)
-    supp_rk_counts: Counter[str] = Counter()
-    supp_rk_ctxs: dict[str, list[str]] = {}
-    for t, ctxs in supp_nums.items():
-        rk_s = relaxed_key(t)
-        supp_rk_counts[rk_s] += len(ctxs)
-        supp_rk_ctxs.setdefault(rk_s, []).extend(ctxs)
-    old_supp_rk_counts: Counter[str] | None = None
-    if old_supp_nums is not None:
-        old_supp_rk_counts = Counter()
-        for t, ctxs in old_supp_nums.items():
-            old_supp_rk_counts[relaxed_key(t)] += len(ctxs)
+    new_rk_counts, _ = _build_rk_index(new_nums)
+    supp_rk_counts, supp_rk_ctxs = _build_rk_index(supp_nums)
+    old_supp_rk_counts = _build_rk_index(old_supp_nums)[0] if old_supp_nums is not None else None
+    arch_dict = archive_nums or {}
+    arch_rk_counts, arch_rk_ctxs = _build_rk_index(arch_dict)
+    old_arch_rk_counts = _build_rk_index(old_archive_nums)[0] if old_archive_nums is not None else None
 
     drops = []
     for rk in sorted(old_rk_counts):
@@ -453,12 +432,11 @@ def find_partial_count_drops(
         if c_new == 0 or c_old <= c_new:
             continue
         drop_n = c_old - c_new
-        supp_delta: int | None = None
-        if old_supp_rk_counts is not None:
-            supp_delta = supp_rk_counts[rk] - old_supp_rk_counts[rk]
-            if drop_n <= max(0, supp_delta):
-                continue
-        # Choose a representative token (prefer one whose exact count dropped in changed hunks)
+        supp_delta: int | None = (supp_rk_counts[rk] - old_supp_rk_counts[rk]) if old_supp_rk_counts is not None else None
+        arch_delta: int | None = (arch_rk_counts[rk] - old_arch_rk_counts[rk]) if old_arch_rk_counts is not None else (arch_rk_counts[rk] if arch_dict else None)
+        absorbed = max(0, supp_delta or 0) + max(0, arch_delta or 0)
+        if (supp_delta is not None or arch_delta is not None) and drop_n <= absorbed:
+            continue
         cands = sorted(old_rk_toks[rk])
         rep_tok = next(
             (t for t in cands if len(old_nums[t]) > len(new_nums.get(t, [])) and t in hunk_contexts),
@@ -473,10 +451,16 @@ def find_partial_count_drops(
         line_no, ctx = locs[0] if locs else (0, old_nums[rep_tok][0])
         in_supp_exact = rep_tok in supp_nums or supp_rk_counts[rk] > 0
         hp_matches = [] if (in_supp_exact or not supp_round_index) else find_higher_precision_supp_matches(rep_tok, supp_round_index)
+        in_arch_exact = rep_tok in arch_dict or arch_rk_counts[rk] > 0
+        arch_hp = [] if (in_arch_exact or not archive_round_index) else find_higher_precision_supp_matches(rep_tok, archive_round_index)
         if in_supp_exact:
             supp_ctxs = supp_rk_ctxs.get(rk, [])[:3]
         elif hp_matches:
             supp_ctxs = [supp_nums[m][0] for m in hp_matches[:3] if m in supp_nums]
+        elif in_arch_exact:
+            supp_ctxs = arch_rk_ctxs.get(rk, [])[:3]
+        elif arch_hp:
+            supp_ctxs = [arch_dict[m][0] for m in arch_hp[:3] if m in arch_dict]
         else:
             supp_ctxs = []
         drops.append({
@@ -484,14 +468,17 @@ def find_partial_count_drops(
             "old_count": c_old,
             "new_count": c_new,
             "in_supp": in_supp_exact or bool(hp_matches),
+            "in_archive": in_arch_exact or bool(arch_hp),
             "supp_higher_match": hp_matches[0] if hp_matches else None,
             "supp_higher_matches": hp_matches,
+            "archive_higher_matches": arch_hp,
             "supp_delta": supp_delta,
+            "archive_delta": arch_delta,
             "line": line_no,
             "context": ctx,
             "supp_contexts": supp_ctxs,
         })
-    drops.sort(key=lambda d: (d["in_supp"], d["supp_higher_match"] is None, d["token"]))
+    drops.sort(key=lambda d: (d["in_supp"] or d["in_archive"], d["supp_higher_match"] is None, d["token"]))
     return drops
 
 
@@ -633,32 +620,27 @@ def main() -> int:
     new_nums = extract_numbers_with_context(new_text)
     supp_nums = extract_numbers_from_files(supp_texts)
     old_supp_nums = extract_numbers_from_files(old_supp_texts) if old_supp_texts is not None else None
-    archive_nums = extract_numbers_from_files(archive_texts)
-    old_archive_nums = extract_numbers_from_files(old_archive_texts) if old_archive_texts is not None else None
+    # Strip provenance date metadata lines (e.g. `- **Date:** 2026-12-06`) from archives so dates never mask dropped draft numbers
+    archive_nums = extract_numbers_from_files([_ARCHIVE_DATE_META_RE.sub("", t) for t in archive_texts])
+    old_archive_nums = (
+        extract_numbers_from_files([_ARCHIVE_DATE_META_RE.sub("", t) for t in old_archive_texts])
+        if old_archive_texts is not None
+        else None
+    )
 
     old_relaxed = {relaxed_key(k) for k in old_nums}
     new_relaxed = {relaxed_key(k) for k in new_nums}
     supp_relaxed = {relaxed_key(k) for k in supp_nums}
     archive_relaxed = {relaxed_key(k) for k in archive_nums}
     old_archive_relaxed = {relaxed_key(k) for k in old_archive_nums} if old_archive_nums is not None else set()
-    supp_rk_ctxs: dict[str, list[str]] = {}
-    supp_rk_counts: Counter[str] = Counter()
-    for t, ctxs in supp_nums.items():
-        rk_s = relaxed_key(t)
-        supp_rk_ctxs.setdefault(rk_s, []).extend(ctxs)
-        supp_rk_counts[rk_s] += len(ctxs)
-    archive_rk_ctxs: dict[str, list[str]] = {}
-    for t, ctxs in archive_nums.items():
-        archive_rk_ctxs.setdefault(relaxed_key(t), []).extend(ctxs)
+    supp_rk_counts, supp_rk_ctxs = _build_rk_index(supp_nums)
+    archive_rk_counts, archive_rk_ctxs = _build_rk_index(archive_nums)
+    old_archive_rk_counts = _build_rk_index(old_archive_nums)[0] if old_archive_nums is not None else None
     old_supp_rk_counts: Counter[str] | None = None
     old_supp_rk_ctxs: dict[str, list[str]] = {}
     old_supp_round_index: dict[tuple[bool, str], list[tuple[str, Decimal, int]]] = {}
     if old_supp_nums is not None:
-        old_supp_rk_counts = Counter()
-        for t, ctxs in old_supp_nums.items():
-            rk_o = relaxed_key(t)
-            old_supp_rk_counts[rk_o] += len(ctxs)
-            old_supp_rk_ctxs.setdefault(rk_o, []).extend(ctxs)
+        old_supp_rk_counts, old_supp_rk_ctxs = _build_rk_index(old_supp_nums)
         old_supp_round_index = build_supp_rounding_index(set(old_supp_nums))
     old_archive_round_index = build_supp_rounding_index(set(old_archive_nums)) if old_archive_nums is not None else {}
     supp_round_index = build_supp_rounding_index(set(supp_nums))
@@ -701,9 +683,11 @@ def main() -> int:
                     ],
                 })
             elif tok in archive_nums or rk in archive_relaxed:
+                a_delta = (archive_rk_counts[rk] - old_archive_rk_counts[rk]) if old_archive_rk_counts is not None else None
                 archived_in_cut.append({
                     "token": tok,
                     "old_context": old_nums[tok][0],
+                    "archive_delta": a_delta,
                     "archive_contexts": archive_rk_ctxs.get(rk, [])[:2],
                 })
             else:
@@ -726,16 +710,22 @@ def main() -> int:
     for tok in added_exact:
         rk = relaxed_key(tok)
         if rk not in old_relaxed:
-            in_supp_exact = bool(supp_nums) and (tok in supp_nums or rk in supp_relaxed)
-            hp_matches = [] if (in_supp_exact or not supp_round_index) else find_higher_precision_supp_matches(tok, supp_round_index)
+            # When --old-supp is supplied (e.g. paper-architect), require provenance strictly from BASELINE
+            # --old-supp (blocking co-fabrication into both draft_new and supp_new); fall back to --supp only
+            # when --old-supp is omitted (read-only companion mode in /paper-polish).
+            in_supp_exact = False
+            hp_matches: list[str] = []
             from_old_supp = False
             in_old_exact = False
             old_hp_matches: list[str] = []
-            if not in_supp_exact and not hp_matches and old_supp_nums is not None:
+            if old_supp_nums is not None:
                 in_old_exact = tok in old_supp_nums or (old_supp_rk_counts is not None and rk in old_supp_rk_counts)
                 if not in_old_exact and old_supp_round_index:
                     old_hp_matches = find_higher_precision_supp_matches(tok, old_supp_round_index)
                 from_old_supp = in_old_exact or bool(old_hp_matches)
+            else:
+                in_supp_exact = bool(supp_nums) and (tok in supp_nums or rk in supp_relaxed)
+                hp_matches = [] if (in_supp_exact or not supp_round_index) else find_higher_precision_supp_matches(tok, supp_round_index)
             in_supp = in_supp_exact or bool(hp_matches) or from_old_supp
             from_old_archive = False
             if not in_supp and old_archive_nums is not None:
@@ -775,21 +765,18 @@ def main() -> int:
                 item["supp_contexts"] = [old_supp_nums[m][0] for m in old_hp_matches[:2] if m in old_supp_nums]
             added_novel.append(item)
 
-    if archive_nums:
-        combined_arch_nums = extract_numbers_from_files(supp_texts + archive_texts)
-        combined_old_arch_nums = (
-            extract_numbers_from_files((old_supp_texts or []) + (old_archive_texts or []))
-            if (old_supp_texts is not None or old_archive_texts is not None)
-            else None
-        )
-        combined_round_idx = build_supp_rounding_index(set(combined_arch_nums))
-        partial_drops = find_partial_count_drops(
-            old_text, new_text, old_nums, new_nums, combined_arch_nums, combined_old_arch_nums, combined_round_idx
-        )
-    else:
-        partial_drops = find_partial_count_drops(
-            old_text, new_text, old_nums, new_nums, supp_nums, old_supp_nums, supp_round_index
-        )
+    partial_drops = find_partial_count_drops(
+        old_text,
+        new_text,
+        old_nums,
+        new_nums,
+        supp_nums,
+        old_supp_nums,
+        supp_round_index,
+        archive_nums=archive_nums if archive_nums else None,
+        old_archive_nums=old_archive_nums,
+        archive_round_index=archive_round_index if archive_round_index else None,
+    )
 
     report = {
         "before": {**old_metrics, "unique_numeric_tokens": len(old_nums)},
@@ -871,8 +858,18 @@ def main() -> int:
                     print(f"      {'':14s}    (+{len(ctxs) - c_limit} more; pass --show-all for all)")
         if args.archive:
             print(f"  Archived in cut file:      {c['archived_in_cut']}")
+            if args.show_all and c["archived_in_cut_details"]:
+                for item in c["archived_in_cut_details"]:
+                    if (item.get("archive_delta") is None or item["archive_delta"] <= 0) and _is_nontrivial_stat_token(item["token"]):
+                        print(f"    = {item['token']:14s} | old: ...{item['old_context']}...")
+                        for ac in item.get("archive_contexts", [])[:2]:
+                            print(f"      {'':14s}   cut: ...{ac}...")
             if c["archived_in_cut_rounded_count"]:
                 print(f"  Archived in cut (higher):  {c['archived_in_cut_rounded_count']}")
+                if args.show_all:
+                    for item in c["archived_in_cut_rounded"]:
+                        a_ctx = f" | cut: ...{item['archive_context']}..." if item.get("archive_context") else ""
+                        print(f"    ~ {item['token']:14s} -> {item['archive_match']}{a_ctx}")
         print(f"  Unaccounted (review!):     {c['unaccounted_count']}")
         for item in c["unaccounted"]:
             print(f"    - {item['token']:14s} | ...{item['context']}...")
@@ -906,10 +903,15 @@ def main() -> int:
                         shown_hp += f", +{len(hp_list) - 3} more"
                     presence = f"in supp (higher: {shown_hp})"
                 else:
-                    presence = "in supp" if item["in_supp"] else "NOT in supp"
+                    if item["in_supp"]:
+                        presence = "in supp"
+                    elif item.get("in_archive"):
+                        presence = "in archive"
+                    else:
+                        presence = "NOT in supp"
                 supp_info = (
                     f"{presence}, supp {item['supp_delta']:+d}"
-                    if item["supp_delta"] is not None
+                    if (item["supp_delta"] is not None and (item["in_supp"] or not item.get("in_archive")))
                     else presence
                 )
                 loc = f"L{item['line']} " if item["line"] else ""
@@ -936,7 +938,7 @@ def main() -> int:
         )
     ):
         return 1
-    if args.strict_no_add and (unaccounted or added_novel or any(not d["in_supp"] for d in partial_drops)):
+    if args.strict_no_add and (unaccounted or added_novel or any(not (d["in_supp"] or d.get("in_archive")) for d in partial_drops)):
         return 1
     return 0
 

@@ -16,7 +16,6 @@ All mutations use `fcntl.flock` + atomic `os.replace()`.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -36,7 +35,16 @@ def _load_manifest(run_dir: Path) -> dict:
     p = run_dir / "manifest.json"
     if not p.is_file():
         raise FileNotFoundError(f"manifest.json not found in {run_dir}")
-    return json.loads(p.read_bytes().decode("utf-8"))
+    return ps.load_json(p)
+
+
+def _unique_sec_fname(base_fname: str, existing_files: set[str]) -> str:
+    fname = base_fname
+    n = 2
+    while fname in existing_files:
+        fname = f"{Path(base_fname).stem}_{n:02d}.md"
+        n += 1
+    return fname
 
 
 def _save_manifest(run_dir: Path, manifest: dict) -> None:
@@ -48,7 +56,7 @@ def _save_manifest(run_dir: Path, manifest: dict) -> None:
     manifest["figure_pairing"] = pairing
     manifest["unassigned_legends"] = unassigned
 
-    ps.atomic_write_bytes(run_dir / "manifest.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+    ps.save_json_atomic(run_dir / "manifest.json", manifest)
 
     # Keep context/manuscript_map.md synchronized after every structural mutation
     ctx_dir = run_dir / "context"
@@ -57,6 +65,9 @@ def _save_manifest(run_dir: Path, manifest: dict) -> None:
 
 
 def cmd_reorder(run_dir: Path, source_id: str, ordered_ids: list[str]) -> int:
+    if not ordered_ids:
+        print("ERROR: --ids must specify at least one section ID.", file=sys.stderr)
+        return 1
     with _manifest_lock(run_dir):
         manifest = _load_manifest(run_dir)
         secs = manifest["sections"]
@@ -103,9 +114,22 @@ def cmd_add_section(
 ) -> int:
     with _manifest_lock(run_dir):
         manifest = _load_manifest(run_dir)
-        src_ids = {s["id"] for s in manifest["sources"]}
-        if source_id not in src_ids:
+        src_by_id = {s["id"]: s for s in manifest["sources"]}
+        if source_id not in src_by_id:
             print(f"ERROR: unknown source_id '{source_id}'.", file=sys.stderr)
+            return 1
+        src_kind = src_by_id[source_id].get("kind")
+        if src_kind == "archive" and role not in ("archive", "archive_preamble"):
+            print(
+                f"ERROR: archive source '{source_id}' requires --role archive or archive_preamble, not '{role}'.",
+                file=sys.stderr,
+            )
+            return 1
+        if src_kind != "archive" and role in ("archive", "archive_preamble"):
+            print(
+                f"ERROR: --role '{role}' is only allowed on an archive source (kind='archive'), not '{src_kind}'.",
+                file=sys.stderr,
+            )
             return 1
         secs = manifest["sections"]
         if any(s["id"] == sec_id for s in secs):
@@ -134,16 +158,11 @@ def cmd_add_section(
         else:
             prefix_num = "06"
         base_fname = f"{prefix_num}_{sec_id}_{sm.slugify(heading, 28)}.md"
-        fname = base_fname
-        n = 2
-        while fname in existing_files:
-            fname = f"{Path(base_fname).stem}_{n:02d}.md"
-            n += 1
+        fname = _unique_sec_fname(base_fname, existing_files)
 
         sec_path = run_dir / "sections" / fname
-        sec_path.parent.mkdir(parents=True, exist_ok=True)
         body = content if content.endswith("\n") else (content + "\n")
-        sec_path.write_bytes(body.encode("utf-8"))
+        ps.atomic_write_bytes(sec_path, body.encode("utf-8"))
 
         rec = {
             "id": sec_id,
@@ -234,9 +253,8 @@ def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str) -> i
             init_heading = f"{bname} (preamble/TOC)"
             init_body = f"# {title or 'Supplementary Information'}\n\n"
 
-        # Create empty baseline sentinel so audit_numbers.py --old-supp works cleanly
-        (run_dir / base_file).parent.mkdir(parents=True, exist_ok=True)
-        (run_dir / base_file).write_bytes(b"")
+        # Create empty baseline sentinel so audit_numbers.py --old-supp / --old-archive works cleanly
+        ps.atomic_write_bytes(run_dir / base_file, b"")
 
         manifest["sources"].append({
             "id": src_id,
@@ -251,12 +269,8 @@ def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str) -> i
 
         # Create initial section file
         existing_files = {Path(s["file"]).name for s in manifest["sections"]}
-        fname = init_fname
-        n = 2
-        while fname in existing_files:
-            fname = f"{Path(init_fname).stem}_{n:02d}.md"
-            n += 1
-        (run_dir / "sections" / fname).write_bytes(init_body.encode("utf-8"))
+        fname = _unique_sec_fname(init_fname, existing_files)
+        ps.atomic_write_bytes(run_dir / "sections" / fname, init_body.encode("utf-8"))
         manifest["sections"].append({
             "id": init_sec_id,
             "source_id": src_id,
@@ -304,9 +318,9 @@ def cmd_revert_section(run_dir: Path, sec_id: str, force: bool = False) -> int:
         outgoing: list[dict] = []
         ledger_p = run_dir / "transfer_ledger.json"
         if ledger_p.is_file():
-            ledger = json.loads(ledger_p.read_bytes().decode("utf-8"))
+            ledger = ps.load_json(ledger_p)
             for t in ledger.get("transfers", []):
-                if t.get("status") != "approved":
+                if t.get("status") not in ("approved", "verified"):
                     continue
                 if t.get("target_section") == sec_id:
                     incoming.append(t)

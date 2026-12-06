@@ -2157,6 +2157,314 @@ class TestPaperArchitectHardened(unittest.TestCase):
         )
         self.assertEqual(r_ci_rest.returncode, 0, msg=r_ci_rest.stdout + r_ci_rest.stderr)
 
+    # 14. Third-audit fixes: citation compaction drop catch, cut+renumber --archive, co-fab guard,
+    #     strict archive ledger/role guards, 4-space fence, `<!--` inline code, Supporting prose xrefs,
+    #     bold-label legends, C# headings, settle-unchanged, Intro legend pairing, windowed section diff
+    def test_third_audit_fixes_archive_renumber_and_ux(self) -> None:
+        if str(PA_SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(PA_SCRIPTS))
+        import assemble_manuscript as am
+        import audit_numbers as an
+        import check_integrity as ci
+        import split_manuscript as sm
+
+        # 14a. Bug #1: Silent citation deletion masked by renumber_manuscript compaction MUST BLOCK!
+        c1_dir = self.tmp / "cite_compact_drop"
+        c1_dir.mkdir()
+        cd_old = c1_dir / "old.md"
+        cd_new = c1_dir / "new.md"
+        cd_old.write_text(
+            "# Study\n\n## Results\n\nClaims [1], [2], and [3].\n\n"
+            "## References\n\n1. Alpha (2024).\n2. Beta (2024).\n3. Gamma (2024).\n",
+            encoding="utf-8",
+        )
+        cd_new.write_text(
+            "# Study\n\n## Results\n\nClaims [1] and [3].\n\n"
+            "## References\n\n1. Alpha (2024).\n2. Beta (2024).\n3. Gamma (2024).\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(run_py(PA_SCRIPTS / "renumber_manuscript.py", "--draft", str(cd_new), "--renumber-citations").returncode, 0)
+        self.assertIn("Claims [1] and [2].", cd_new.read_text(encoding="utf-8"))
+        r_drop_blk = run_py(PA_SCRIPTS / "check_integrity.py", "--old", str(cd_old), "--new", str(cd_new))
+        self.assertNotEqual(r_drop_blk.returncode, 0, msg="Failed to catch dropped [2] after compaction!")
+        self.assertIn("Dropped citations vs baseline: [2]", r_drop_blk.stdout)
+
+        # Variant: [2] deleted AND [4] added -> compacted [1, 2, 3] (raw_dropped == []) MUST ALSO BLOCK!
+        cd_swap = c1_dir / "swap.md"
+        cd_swap.write_text(
+            "# Study\n\n## Results\n\nClaims [1], [3], and [4].\n\n"
+            "## References\n\n1. Alpha (2024).\n2. Beta (2024).\n3. Gamma (2024).\n4. Delta (2024).\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(run_py(PA_SCRIPTS / "renumber_manuscript.py", "--draft", str(cd_swap), "--renumber-citations").returncode, 0)
+        r_swap_blk = run_py(PA_SCRIPTS / "check_integrity.py", "--old", str(cd_old), "--new", str(cd_swap))
+        self.assertNotEqual(r_swap_blk.returncode, 0)
+        self.assertIn("Dropped citations vs baseline: [2]", r_swap_blk.stdout)
+
+        # 14b. Bug #2: cut_to_archive + renumber_manuscript --archive (citations AND Supp Notes) -> check_integrity PASSES!
+        rn_dir = self.tmp / "cut_renum_sync"
+        rn_dir.mkdir()
+        rn_d_old = rn_dir / "d_old.md"
+        rn_s_old = rn_dir / "s_old.md"
+        rn_d_new = rn_dir / "d_new.md"
+        rn_s_new = rn_dir / "s_new.md"
+        rn_arch = rn_dir / "CUT_FINDINGS.md"
+        rn_d_old.write_text(
+            "# Study\n\n## Results\n\nAlpha [1] (Supplementary Note 1). Beta [2] (Supplementary Note 2). Gamma [3] (Supplementary Note 3).\n\n"
+            "## References\n\n1. Alpha Ref (2024).\n2. Beta Ref (2024).\n3. Gamma Ref (2024).\n",
+            encoding="utf-8",
+        )
+        rn_s_old.write_text(
+            "# SI\n\n## Supplementary Note 1: Alpha\n\nAlpha body.\n\n"
+            "## Supplementary Note 2: Beta\n\nBeta body.\n\n"
+            "## Supplementary Note 3: Gamma\n\nGamma body.\n",
+            encoding="utf-8",
+        )
+        rn_d_new.write_text(
+            "# Study\n\n## Results\n\nAlpha [1] (Supplementary Note 1). Gamma [3] (Supplementary Note 3).\n\n"
+            "## References\n\n1. Alpha Ref (2024).\n2. Beta Ref (2024).\n3. Gamma Ref (2024).\n",
+            encoding="utf-8",
+        )
+        shutil.copy2(rn_s_old, rn_s_new)
+        rn_arch.write_text(
+            "# Cut Findings\n\n## Cut 1\n\nBeta [2] (Supplementary Note 2).\n",
+            encoding="utf-8",
+        )
+        r_rn_arch = run_py(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(rn_d_new), "--supp", str(rn_s_new), "--archive", str(rn_arch),
+            "--renumber-citations", "--renumber-supp-notes",
+        )
+        self.assertEqual(r_rn_arch.returncode, 0, msg=r_rn_arch.stdout + r_rn_arch.stderr)
+        arch_after = rn_arch.read_text(encoding="utf-8")
+        self.assertIn("Beta [3] (Supplementary Note 3).", arch_after)
+        r_ci_arch_rn = run_py(
+            PA_SCRIPTS / "check_integrity.py", "--json",
+            "--old", str(rn_d_old), "--new", str(rn_d_new),
+            "--old-supp", str(rn_s_old), "--supp", str(rn_s_new),
+            "--archive", str(rn_arch),
+        )
+        self.assertEqual(r_ci_arch_rn.returncode, 0, msg=r_ci_arch_rn.stdout + r_ci_arch_rn.stderr)
+        ci_rn_rep = json.loads(r_ci_arch_rn.stdout)
+        self.assertEqual(ci_rn_rep["blockers"], [])
+        self.assertIn(2, ci_rn_rep["citations"]["archived_in_cut"])
+        self.assertIn("Supplementary Note 2", ci_rn_rep["cross_references"]["archived_in_cut"])
+        self.assertIn("archive_integrity", ci_rn_rep)
+
+        # 14c. Bug #3: Co-fabricating a number in BOTH draft_new and supp_new MUST FAIL --strict-architect!
+        cf_d_old = self.tmp / "cf_d_old.md"
+        cf_d_new = self.tmp / "cf_d_new.md"
+        cf_s_old = self.tmp / "cf_s_old.md"
+        cf_s_new = self.tmp / "cf_s_new.md"
+        cf_d_old.write_text("# T\n\n## Results\n\nAccuracy 84.2%.\n", encoding="utf-8")
+        cf_d_new.write_text("# T\n\n## Results\n\nAccuracy 84.2% and hallucinated 99.9%.\n", encoding="utf-8")
+        cf_s_old.write_text("# S\n\n## Supplementary Note 1\n\nBaseline 51.0%.\n", encoding="utf-8")
+        cf_s_new.write_text("# S\n\n## Supplementary Note 1\n\nBaseline 51.0% and hallucinated 99.9%.\n", encoding="utf-8")
+        r_cofab = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(cf_d_old), "--new", str(cf_d_new),
+            "--old-supp", str(cf_s_old), "--supp", str(cf_s_new),
+        )
+        self.assertNotEqual(r_cofab.returncode, 0, msg="--strict-architect allowed co-fabricated 99.9%!")
+
+        # 14d. Bug #6 (archive template typo), Bug #7 (4-space fence), Bug #8 (`<!--` in inline code), Bug #11 (Supporting prose)
+        tp_old = self.tmp / "tp_old.template.md"
+        tp_new = self.tmp / "tp_new.template.md"
+        tp_arch = self.tmp / "tp_arch.md"
+        tp_old.write_text("# T\n\n## Results\n\nKeep {{a}} and cut {{b}}.\n", encoding="utf-8")
+        tp_new.write_text("# T\n\n## Results\n\nKeep {{a}}.\n", encoding="utf-8")
+        tp_arch.write_text("# Cut\n\nCut {{b}} with {{TYPO_IN_ARCHIVE}}.\n", encoding="utf-8")
+        r_tp_typo = run_py(
+            PA_SCRIPTS / "check_integrity.py", "--old", str(tp_old), "--new", str(tp_new), "--archive", str(tp_arch)
+        )
+        self.assertNotEqual(r_tp_typo.returncode, 0)
+        self.assertIn("{{TYPO_IN_ARCHIVE}}", r_tp_typo.stdout)
+
+        # Bug #7: 4-space indented fence MUST NOT toggle code block in check_integrity
+        f4_p = self.tmp / "fence4.md"
+        f4_p.write_text("# T\n\n## Results\n\n    ```python\n\nAccuracy reached 84.2% (Fig. 1a) [1].\n\n## References\n\n1. R1.\n", encoding="utf-8")
+        self.assertEqual(ci.parse_citations(f4_p.read_text(encoding="utf-8")), [1])
+        self.assertIn("Fig. 1", ci.extract_xref_bases(f4_p.read_text(encoding="utf-8")))
+
+        # Bug #8: `` `<!--` `` inline code before later `<!-- comment -->` MUST NOT swallow intermediate prose
+        ic_p = self.tmp / "inline_comment.md"
+        ic_p.write_text(
+            "# T\n\n## Results\n\nWe escape `<!--` tokens here.\n\n"
+            "Accuracy hit 84.2% (Fig. 1a) [2].\n\n<!-- Real comment -->\n\nBaseline [1].\n\n"
+            "## References\n\n1. R1.\n2. R2.\n",
+            encoding="utf-8",
+        )
+        ic_txt = ic_p.read_text(encoding="utf-8")
+        self.assertIn("84.2%", an.extract_numbers_with_context(ic_txt))
+        self.assertEqual(ci.parse_citations(ic_txt), [2, 1])
+        self.assertIn("Fig. 1", ci.extract_xref_bases(ic_txt))
+        self.assertEqual(run_py(PA_SCRIPTS / "renumber_manuscript.py", "--draft", str(ic_p), "--renumber-citations").returncode, 0)
+        self.assertIn("Accuracy hit 84.2% (Fig. 1a) [1].", ic_p.read_text(encoding="utf-8"))
+
+        # Bug #9 & #20: Archive ISO Date metadata strip, `"in archive"` partial drop, and `**3.4**–**8.6**-fold`
+        d_date_old = self.tmp / "d_date_old.md"
+        d_date_new = self.tmp / "d_date_new.md"
+        a_date = self.tmp / "a_date.md"
+        d_date_old.write_text("# T\n\n## Results\n\nCohort from 2026 scored 51.0% twice: 51.0% and **3.4**–**8.6**-fold.\n", encoding="utf-8")
+        d_date_new.write_text("# T\n\n## Results\n\nCohort scored 51.0% and 3.4–8.6-fold.\n", encoding="utf-8")
+        a_date.write_text("# Cut\n\n- **Date:** 2026-12-06\n\nCut 51.0%.\n", encoding="utf-8")
+        r_date_blk = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(d_date_old), "--new", str(d_date_new), "--archive", str(a_date),
+        )
+        self.assertNotEqual(r_date_blk.returncode, 0, msg="Date: 2026-12-06 should NOT mask dropped 2026!")
+        d_part_old = self.tmp / "d_part_old.md"
+        d_part_old.write_text("# T\n\n## Results\n\nScored 51.0% twice: 51.0% and **3.4**–**8.6**-fold.\n", encoding="utf-8")
+        r_part_ok = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-no-add",
+            "--old", str(d_part_old), "--new", str(d_date_new), "--archive", str(a_date),
+        )
+        self.assertEqual(r_part_ok.returncode, 0, msg=r_part_ok.stdout + r_part_ok.stderr)
+
+        # Bug #11: `Supporting Note 2` & `Supporting Table 1` in prose
+        sup_prose = "# T\n\n## Results\n\nSee Supporting Note 2 and Supporting Table 1 for details.\n"
+        self.assertEqual(ci.extract_xref_bases(sup_prose), {"Supplementary Note 2", "Supplementary Table 1"})
+        self.assertNotIn("2", an.extract_numbers_with_context(sup_prose))
+
+        # Bug #12 & C# headings: bold-label-only legend title & CommonMark ATX closing hash
+        self.assertEqual(
+            am._extract_draft_fig_titles("**Fig. 1.** Main figure title. Second sentence. **a**, Panel a.\n"),
+            {"Fig. 1": "Main figure title"},
+        )
+        self.assertEqual(sm._extract_first_heading("### Benchmark in C#\n\nBody.\n"), "Benchmark in C#")
+
+        # 14e. Bug #4, #10, #13 + Dry-Run UX: Intro-cited legend ownership, pre-existing CUT_FINDINGS detection &
+        #      verify_shadow exclusion, strict role/archive guards, settle-unchanged, section-scoped windowed REVISION_DIFF,
+        #      undefined bare acronym advisory, and audit_verdict guard
+        ux_proj = self.tmp / "ux_proj"
+        ux_proj.mkdir()
+        ux_d = ux_proj / "draft.md"
+        ux_s = ux_proj / "SUPPLEMENTARY.md"
+        ux_cut = ux_proj / "CUT_FINDINGS.md"
+        long_bullet = "- " + ("alpha " * 300) + "TARGET_OLD_TOKEN " + ("beta " * 300) + "\n"
+        ux_d.write_text(
+            "# UX Study\n\n## Abstract\n\nSummary text with PABAK score 82.5%.\n\n"
+            "## Introduction\n\nWorkflow overview (Extended Data Fig. 1a) with PABAK.\n\n"
+            "## Results\n\n### Core result\n\nAccuracy reached 82.5% (Fig. 1a). Secondary 41.3%.\n\n"
+            "## Main Figure Legends\n\n**Fig. 1 | Main benchmark.** Panel a.\n\n"
+            "## Extended Data Figure Legends\n\n**Extended Data Fig. 1 | Intro overview.** Panel a.\n",
+            encoding="utf-8",
+        )
+        ux_s.write_text(
+            "# SI\n\n## Supplementary Note 1 | Details\n\n"
+            f"Secondary 41.3% and buried validation 93.7%.\n\n{long_bullet}",
+            encoding="utf-8",
+        )
+        ux_cut.write_text("# Cut Findings\n\nOld cut.\n", encoding="utf-8")
+
+        run_ux = self.tmp / "run_ux"
+        # Deliberately omit --archive to verify detected_archive_source + verify_shadow exclusion!
+        r_ux_sp = run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(ux_d), "--supp", str(ux_s), "--out", str(run_ux))
+        self.assertEqual(r_ux_sp.returncode, 0, msg=r_ux_sp.stdout + r_ux_sp.stderr)
+        m_ux = json.loads((run_ux / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m_ux["detected_archive_source"], str(ux_cut.resolve()))
+        # Intro-cited Extended Data Fig. 1 is owned by `intro` (0 unassigned_legends)!
+        self.assertEqual(m_ux["unassigned_legends"], [])
+        self.assertEqual(m_ux["figure_pairing"]["intro"]["owned_legend_sections"], ["legend_ed_01"])
+
+        # Bug #4: manifest_ops rejects --role archive on non-archive source!
+        r_bad_role = run_py(
+            PA_SCRIPTS / "manifest_ops.py", "add-section",
+            "--run-dir", str(run_ux), "--source", "supp_01", "--id", "bad_arch",
+            "--role", "archive", "--heading", "Bad Role",
+        )
+        self.assertNotEqual(r_bad_role.returncode, 0)
+
+        # settle-unchanged auto-marks copy_promote source AND already-satisfied demote_to_supp target!
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "transfer_ledger.py", "propose",
+                "--run-dir", str(run_ux), "--id", "T01", "--kind", "copy_promote",
+                "--from", "supp_01_01", "--to", "results_01",
+                "--summary", "Promote 93.7%", "--excerpt", "buried validation 93.7%.",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "transfer_ledger.py", "propose",
+                "--run-dir", str(run_ux), "--id", "T02", "--kind", "demote_to_supp",
+                "--from", "results_01", "--to", "supp_01_01",
+                "--summary", "Demote 41.3% (already in SI)", "--excerpt", "Secondary 41.3%.",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_ux), "--id", "T01", "--status", "approved").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_ux), "--id", "T02", "--status", "approved").returncode, 0)
+        r_settle = run_py(PA_SCRIPTS / "transfer_ledger.py", "settle-unchanged", "--run-dir", str(run_ux))
+        self.assertEqual(r_settle.returncode, 0, msg=r_settle.stdout + r_settle.stderr)
+        self.assertIn("auto-copy-promote", r_settle.stdout)
+        self.assertIn("auto-verified-target", r_settle.stdout)
+
+        # Complete results_01 edit + long_bullet 1-word edit in supp_01_01
+        r1_ux = run_ux / next(s["file"] for s in m_ux["sections"] if s["id"] == "results_01")
+        s1_ux = run_ux / next(s["file"] for s in m_ux["sections"] if s["id"] == "supp_01_01")
+        r1_ux.write_text("### Core result\n\nAccuracy reached 82.5% and validation hit 93.7% (Fig. 1a; Supplementary Note 1).\n", encoding="utf-8")
+        s1_ux.write_text(s1_ux.read_text(encoding="utf-8").replace("TARGET_OLD_TOKEN", "TARGET_NEW_TOKEN"), encoding="utf-8")
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_ux), "--id", "T01", "--event", "received", "--agent", "results-1").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_ux), "--id", "T02", "--event", "sent", "--agent", "results-1").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_ux), "--check-ledger").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run_ux), "--assembled", "--mark-verified").returncode, 0)
+        led_after = json.loads((run_ux / "transfer_ledger.json").read_text(encoding="utf-8"))
+        self.assertTrue(all(t["status"] == "verified" for t in led_after["transfers"]))
+
+        # verify_shadow excludes pre-existing CUT_FINDINGS.md even though --archive was omitted!
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_ux), "--stage-verify-shadow").returncode, 0)
+        self.assertFalse((run_ux / "verify_shadow" / ux_proj.name / "CUT_FINDINGS.md").exists())
+
+        # REVISION_DIFF.md: section-scoped headers, no abs paths, windowed long bullet, omitted unchanged sections!
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_ux), "--write-revision-diff").returncode, 0)
+        rd_ux = (run_ux / "REVISION_DIFF.md").read_text(encoding="utf-8")
+        self.assertIn("--- baseline/results_01", rd_ux)
+        self.assertIn("+++ final/results_01", rd_ux)
+        self.assertNotIn(str(run_ux), rd_ux)
+        self.assertIn("TARGET_NEW_TOKEN", rd_ux)
+        self.assertIn("unchanged editable section(s) omitted", rd_ux)
+        # Windowing kept the 3,600-char Supplement bullet diff line compact (<800 chars)!
+        target_line = next(ln for ln in rd_ux.splitlines() if "TARGET_NEW_TOKEN" in ln)
+        self.assertLess(len(target_line), 800)
+
+        # Undefined bare acronym `PABAK` produces non-blocking advisory warning (exit 0)
+        r_undef = run_py(PA_SCRIPTS / "check_integrity.py", "--preflight", "--json", "--new", str(ux_d))
+        self.assertEqual(r_undef.returncode, 0, msg=r_undef.stdout + r_undef.stderr)
+        undef_rep = json.loads(r_undef.stdout)
+        self.assertIn("PABAK", [x["acronym"] for x in undef_rep["acronyms"]["undefined_acronyms"]])
+
+        # Bug #13: apply_staged without assembled_audit.sha256.json does NOT stamp audit_verdict="PASS"!
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_ux), "--apply-staged").returncode, 0)
+        pp_no_hash = json.loads((run_ux / "passport.json").read_text(encoding="utf-8"))
+        self.assertIsNone(pp_no_hash["audit_verdict"])
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "passport.py", "set-phase", "--run-dir", str(run_ux), "--phase", "applied", "--audit-verdict", "PASS").returncode,
+            0,
+        )
+        self.assertEqual(json.loads((run_ux / "passport.json").read_text(encoding="utf-8"))["audit_verdict"], "PASS")
+
+        # Reverse archive guard: transfer_ledger verify rejects demote_to_supp targeting an archive section!
+        ux_cut2 = ux_proj / "CUT_FINDINGS_2.md"
+        self.assertEqual(run_py(PA_SCRIPTS / "manifest_ops.py", "add-source", "--run-dir", str(run_ux), "--kind", "archive", "--path", str(ux_cut2)).returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "manifest_ops.py", "add-section", "--run-dir", str(run_ux), "--source", "archive", "--id", "arch_rev", "--role", "archive", "--heading", "Cut Rev").returncode, 0)
+        self.assertEqual(
+            run_py(
+                PA_SCRIPTS / "transfer_ledger.py", "propose",
+                "--run-dir", str(run_ux), "--id", "T_BAD", "--kind", "demote_to_supp",
+                "--from", "results_01", "--to", "arch_rev",
+                "--summary", "Illegal non-cut to archive", "--excerpt", "Accuracy reached 82.5%.",
+            ).returncode,
+            0,
+        )
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_ux), "--id", "T_BAD", "--status", "approved").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_ux), "--id", "T_BAD", "--event", "sent", "--agent", "r1").returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(run_ux), "--id", "T_BAD", "--event", "received", "--agent", "s1").returncode, 0)
+        r_rev_arch = run_py(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run_ux))
+        self.assertNotEqual(r_rev_arch.returncode, 0)
+        self.assertIn("cannot target archive section", r_rev_arch.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

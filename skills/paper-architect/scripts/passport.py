@@ -66,6 +66,7 @@ def default_passport(run_dir: Path) -> dict:
         "archetype": None,
         "spelling": None,
         "renumber_policy": None,
+        "blueprint_file": None,
         "blueprint_sha256": None,
         "completed_sections": {},
         "renumbered": False,
@@ -80,12 +81,12 @@ def load_passport(run_dir: Path) -> dict:
     p = run_dir / "passport.json"
     if not p.is_file():
         return default_passport(run_dir)
-    return json.loads(p.read_bytes().decode("utf-8"))
+    return ps.load_json(p)
 
 
 def save_passport(run_dir: Path, data: dict) -> None:
     data["updated_at"] = now_iso()
-    ps.atomic_write_bytes(run_dir / "passport.json", (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+    ps.save_json_atomic(run_dir / "passport.json", data)
 
 
 def init_passport(run_dir: Path) -> dict:
@@ -101,15 +102,16 @@ def cmd_status(run_dir: Path, as_json: bool) -> int:
         manifest_p = run_dir / "manifest.json"
         editable_ids: list[str] = []
         if manifest_p.is_file():
-            manifest = json.loads(manifest_p.read_bytes().decode("utf-8"))
+            manifest = ps.load_json(manifest_p)
             editable_ids = [s["id"] for s in manifest.get("sections", []) if s.get("editable")]
 
     completed = data.get("completed_sections", {})
+    completed_editable = [sid for sid in editable_ids if sid in completed] if editable_ids else list(completed)
     pending = [sid for sid in editable_ids if sid not in completed]
     summary = {
         **data,
         "editable_total": len(editable_ids),
-        "completed_count": len(completed),
+        "completed_count": len(completed_editable),
         "pending_sections": pending,
         "next_step": NEXT_STEP_HINTS.get(data.get("phase", ""), "Inspect manifest.json and resume."),
     }
@@ -124,7 +126,7 @@ def cmd_status(run_dir: Path, as_json: bool) -> int:
         )
         bp_sha = data.get("blueprint_sha256")
         print(f"Blueprint:  {bp_sha[:12] + '...' if bp_sha else 'not locked yet'}")
-        print(f"Sections:   {len(completed)}/{len(editable_ids)} editable completed | pending={len(pending)}")
+        print(f"Sections:   {len(completed_editable)}/{len(editable_ids)} editable completed | pending={len(pending)}")
         if pending and len(pending) <= 15:
             print(f"  Pending:  {', '.join(pending)}")
         elif pending:
@@ -145,7 +147,7 @@ def cmd_verify_resume(run_dir: Path) -> int:
     if not manifest_p.is_file():
         print(f"RESUME FAIL: manifest.json missing in {run_dir}", file=sys.stderr)
         return 1
-    manifest = json.loads(manifest_p.read_bytes().decode("utf-8"))
+    manifest = ps.load_json(manifest_p)
 
     issues: list[str] = []
     # Check live source files still match baseline (unless already applied)
@@ -167,12 +169,15 @@ def cmd_verify_resume(run_dir: Path) -> int:
 
     # Check approved Blueprint hasn't silently drifted
     bp_sha = data.get("blueprint_sha256")
-    bp_p = run_dir / "MASTER_BLUEPRINT.md"
+    bp_stored = data.get("blueprint_file")
+    bp_p = Path(bp_stored) if bp_stored else (run_dir / "MASTER_BLUEPRINT.md")
+    if not bp_p.is_absolute():
+        bp_p = run_dir / bp_p
     if bp_sha:
         if not bp_p.is_file():
-            issues.append("Locked MASTER_BLUEPRINT.md is missing.")
+            issues.append(f"Locked blueprint file is missing: {bp_p.name}")
         elif sha256_file(bp_p) != bp_sha:
-            issues.append("MASTER_BLUEPRINT.md changed since Gate 2 lock; re-confirm with user before resuming.")
+            issues.append(f"{bp_p.name} changed since Gate 2 lock; re-confirm with user before resuming.")
 
     # Verify checkpointed section files still exist (and match recorded SHA-256 prior to Phase 3/apply)
     check_section_hashes = (
@@ -227,6 +232,7 @@ def main() -> int:
     p_sp.add_argument("--renumber-policy", default=None)
     p_sp.add_argument("--blueprint-path", default=None, help="Hash and lock MASTER_BLUEPRINT.md")
     p_sp.add_argument("--renumbered", action="store_true")
+    p_sp.add_argument("--audit-verdict", default=None, choices=("PASS", "FAIL"))
 
     p_ms = sub.add_parser("mark-section", help="Checkpoint one or more completed sections")
     p_ms.add_argument("--run-dir", required=True)
@@ -264,9 +270,15 @@ def main() -> int:
                 if not bp.is_file():
                     print(f"ERROR: blueprint file not found: {bp}", file=sys.stderr)
                     return 1
+                try:
+                    data["blueprint_file"] = str(bp.relative_to(run_dir))
+                except ValueError:
+                    data["blueprint_file"] = str(bp)
                 data["blueprint_sha256"] = sha256_file(bp)
             if args.renumbered:
                 data["renumbered"] = True
+            if args.audit_verdict is not None:
+                data["audit_verdict"] = args.audit_verdict
             if args.phase == "applied":
                 data["applied"] = True
             save_passport(run_dir, data)
@@ -281,7 +293,7 @@ def main() -> int:
         manifest_p = run_dir / "manifest.json"
         sec_shas: dict[str, str | None] = {}
         if manifest_p.is_file():
-            manifest = json.loads(manifest_p.read_bytes().decode("utf-8"))
+            manifest = ps.load_json(manifest_p)
             sec_by_id = {s["id"]: s for s in manifest.get("sections", [])}
             for sid in sec_ids:
                 match = sec_by_id.get(sid)

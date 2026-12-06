@@ -20,7 +20,6 @@ Tracks every cross-section result transfer (`move`, `demote_to_supp`,
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from collections import Counter
 from pathlib import Path
@@ -45,11 +44,11 @@ def load_ledger(run_dir: Path) -> dict:
     p = run_dir / "transfer_ledger.json"
     if not p.is_file():
         return {"version": 2, "transfers": []}
-    return json.loads(p.read_bytes().decode("utf-8"))
+    return ps.load_json(p)
 
 
 def save_ledger(run_dir: Path, data: dict) -> None:
-    ps.atomic_write_bytes(run_dir / "transfer_ledger.json", (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+    ps.save_json_atomic(run_dir / "transfer_ledger.json", data)
 
 
 def extract_excerpt_counts(excerpt: str) -> dict[str, int]:
@@ -117,22 +116,101 @@ def _missing_tokens_for_counts(
     return missing
 
 
+def _missing_from_pool(
+    pool: tuple[Counter, Counter, dict, Counter],
+    req_counts: dict[str, int],
+    req_tpl: dict[str, int],
+) -> list[str]:
+    ex_c, rel_c, rnd_idx, tpl_c = pool
+    missing = _missing_tokens_for_counts(req_counts, ex_c, rel_c, rnd_idx) if req_counts else []
+    if req_tpl:
+        missing.extend(_missing_tpl_tokens(req_tpl, tpl_c))
+    return missing
+
+
+def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
+    """
+    Deterministically settle Wave-2 bookkeeping that needs zero file edits:
+      - `copy_promote` source (`sent`): auto-marked if source section still holds all copied tokens.
+      - `demote_to_supp` target (`received`): auto-marked if baseline target section ALREADY holds
+        100% of required numeric & template tokens verbatim (or at higher precision).
+    Returns `(settled_messages, pending_wave2_target_sections)`.
+    """
+    with _ledger_lock(run_dir, exclusive=True):
+        manifest_p = run_dir / "manifest.json"
+        if not manifest_p.is_file():
+            raise FileNotFoundError(f"manifest.json missing in {run_dir}")
+        manifest = ps.load_json(manifest_p)
+        sec_by_id = {s["id"]: s for s in manifest["sections"]}
+        ledger = load_ledger(run_dir)
+        pool_cache: dict[str, tuple[Counter, Counter, dict, Counter]] = {}
+
+        def get_pool(file_path: Path) -> tuple[Counter, Counter, dict, Counter]:
+            key = str(file_path)
+            if key not in pool_cache:
+                pool_cache[key] = _build_file_pool(file_path)
+            return pool_cache[key]
+
+        settled: list[str] = []
+        pending_targets: list[str] = []
+        changed = False
+        ts = now_iso()
+
+        for t in ledger.get("transfers", []):
+            if t.get("status") not in ("approved", "verified"):
+                continue
+            tid = t["id"]
+            kind = t["kind"]
+            src_sec = t["source_section"]
+            dst_sec = t["target_section"]
+            req_counts: dict[str, int] = t.get("extracted_number_counts") or {
+                tok: 1 for tok in t.get("extracted_numbers", [])
+            }
+            req_tpl: dict[str, int] = t.get("extracted_template_tokens") or {}
+
+            if kind == "copy_promote" and not t.get("sent_by") and src_sec in sec_by_id:
+                src_p = run_dir / sec_by_id[src_sec]["file"]
+                if src_p.is_file() and not _missing_from_pool(get_pool(src_p), req_counts, req_tpl):
+                    t["sent_by"] = "auto-copy-promote"
+                    t["sent_at"] = ts
+                    changed = True
+                    settled.append(f"SETTLED [{tid}]: copy_promote source '{src_sec}' intact -> marked SENT (auto-copy-promote)")
+
+            if kind == "demote_to_supp" and not t.get("received_by") and (req_counts or req_tpl) and dst_sec in sec_by_id:
+                dst_p = run_dir / sec_by_id[dst_sec]["file"]
+                if dst_p.is_file() and not _missing_from_pool(get_pool(dst_p), req_counts, req_tpl):
+                    t["received_by"] = "auto-verified-target"
+                    t["received_at"] = ts
+                    changed = True
+                    settled.append(f"SETTLED [{tid}]: demote_to_supp target '{dst_sec}' already holds 100% of tokens -> marked RECEIVED (auto-verified-target)")
+
+            if not t.get("received_by") and dst_sec in sec_by_id:
+                if sec_by_id[dst_sec].get("role") in ("supplement", "supplement_preamble", "methods", "archive", "archive_preamble"):
+                    if dst_sec not in pending_targets:
+                        pending_targets.append(dst_sec)
+
+        if changed:
+            save_ledger(run_dir, ledger)
+        return settled, pending_targets
+
+
 def verify_ledger(
     run_dir: Path,
     use_assembled: bool = False,
+    mark_verified: bool = False,
 ) -> tuple[bool, list[str]]:
-    with _ledger_lock(run_dir, exclusive=False):
+    with _ledger_lock(run_dir, exclusive=mark_verified):
         ledger = load_ledger(run_dir)
         manifest_p = run_dir / "manifest.json"
         if not manifest_p.is_file():
             return False, [f"ERROR: manifest.json missing in {run_dir}"]
-        manifest = json.loads(manifest_p.read_bytes().decode("utf-8"))
+        manifest = ps.load_json(manifest_p)
         sec_by_id = {s["id"]: s for s in manifest["sections"]}
         src_by_id = {s["id"]: s for s in manifest["sources"]}
 
         transfers = ledger.get("transfers", [])
         proposed = [t for t in transfers if t.get("status") == "proposed"]
-        approved = [t for t in transfers if t.get("status") == "approved"]
+        approved = [t for t in transfers if t.get("status") in ("approved", "verified")]
 
         msgs: list[str] = []
         ok = True
@@ -170,7 +248,7 @@ def verify_ledger(
                 ok = t_ok = False
                 msgs.append(f"LEDGER FAIL [{tid}]: approved {kind} ({src_sec} -> {dst_sec}) NOT marked RECEIVED.")
 
-            # 2. Target section existence check (always required, even for 0-number conceptual transfers)
+            # 2. Target section existence & archive kind guard (always required, even for 0-number transfers)
             if dst_sec not in sec_by_id:
                 ok = t_ok = False
                 msgs.append(f"LEDGER FAIL [{tid}]: target section ID '{dst_sec}' does not exist in manifest.json.")
@@ -180,15 +258,22 @@ def verify_ledger(
                 ok = t_ok = False
                 msgs.append(f"LEDGER FAIL [{tid}]: target section file missing on disk: {dst_sec_path}")
                 continue
+            dst_src_meta = src_by_id.get(sec_by_id[dst_sec]["source_id"], {})
             if kind == "cut_to_archive":
-                dst_src_meta = src_by_id.get(sec_by_id[dst_sec]["source_id"], {})
-                if dst_src_meta.get("kind") != "archive" and sec_by_id[dst_sec].get("role") not in ("archive", "archive_preamble"):
+                if dst_src_meta.get("kind") != "archive":
                     ok = t_ok = False
                     msgs.append(
                         f"LEDGER FAIL [{tid}]: cut_to_archive target '{dst_sec}' must belong to an archive source (e.g. CUT_FINDINGS.md), "
                         f"not '{dst_src_meta.get('kind', 'unknown')}'."
                     )
                     continue
+            elif dst_src_meta.get("kind") == "archive":
+                ok = t_ok = False
+                msgs.append(
+                    f"LEDGER FAIL [{tid}]: non-cut transfer kind '{kind}' cannot target archive section '{dst_sec}'; "
+                    f"use --kind cut_to_archive (explicitly approved at Gate 2)."
+                )
+                continue
 
             # Build required token counts (backwards-compatible with v1 extracted_numbers list)
             req_counts: dict[str, int] = t.get("extracted_number_counts") or {
@@ -198,9 +283,7 @@ def verify_ledger(
 
             # 3. Verify arrival strictly inside target section file
             if req_counts or req_tpl:
-                d_ex, d_rel, d_idx, d_tpl = get_pool(dst_sec_path)
-                missing_sec = _missing_tokens_for_counts(req_counts, d_ex, d_rel, d_idx) if req_counts else []
-                missing_sec.extend(_missing_tpl_tokens(req_tpl, d_tpl) if req_tpl else [])
+                missing_sec = _missing_from_pool(get_pool(dst_sec_path), req_counts, req_tpl)
                 if missing_sec:
                     ok = t_ok = False
                     msgs.append(
@@ -208,43 +291,39 @@ def verify_ledger(
                         f"target section '{dst_sec}' ({dst_sec_path.name}): {missing_sec}"
                     )
 
-                # If --assembled, ALSO verify presence in the assembled file containing dst_sec
-                if use_assembled:
-                    dst_src_id = sec_by_id[dst_sec]["source_id"]
-                    asm_path = run_dir / src_by_id[dst_src_id]["assembled_file"]
-                    if not asm_path.is_file():
+            # Always check assembled target existence when --assembled is set (and tokens if any)
+            if use_assembled:
+                dst_src_id = sec_by_id[dst_sec]["source_id"]
+                asm_path = run_dir / src_by_id[dst_src_id]["assembled_file"]
+                if not asm_path.is_file():
+                    ok = t_ok = False
+                    msgs.append(f"LEDGER FAIL [{tid}]: assembled target file missing: {asm_path}")
+                elif req_counts or req_tpl:
+                    missing_asm = _missing_from_pool(get_pool(asm_path), req_counts, req_tpl)
+                    if missing_asm:
                         ok = t_ok = False
-                        msgs.append(f"LEDGER FAIL [{tid}]: assembled target file missing: {asm_path}")
-                    else:
-                        a_ex, a_rel, a_idx, a_tpl = get_pool(asm_path)
-                        missing_asm = _missing_tokens_for_counts(req_counts, a_ex, a_rel, a_idx) if req_counts else []
-                        missing_asm.extend(_missing_tpl_tokens(req_tpl, a_tpl) if req_tpl else [])
-                        if missing_asm:
+                        msgs.append(
+                            f"LEDGER FAIL [{tid}]: {len(missing_asm)} transferred numeric/template token(s) missing in "
+                            f"assembled file '{asm_path.name}': {missing_asm}"
+                        )
+
+            # 4. For copy_promote, always verify source exists (and retained copied provenance intact)
+            if kind == "copy_promote":
+                if src_sec not in sec_by_id:
+                    ok = t_ok = False
+                    msgs.append(f"LEDGER FAIL [{tid}]: copy_promote source section '{src_sec}' not in manifest.json.")
+                else:
+                    src_sec_path = run_dir / sec_by_id[src_sec]["file"]
+                    if not src_sec_path.is_file():
+                        ok = t_ok = False
+                        msgs.append(f"LEDGER FAIL [{tid}]: copy_promote source section file missing: {src_sec_path}")
+                    elif req_counts or req_tpl:
+                        missing_src = _missing_from_pool(get_pool(src_sec_path), req_counts, req_tpl)
+                        if missing_src:
                             ok = t_ok = False
                             msgs.append(
-                                f"LEDGER FAIL [{tid}]: {len(missing_asm)} transferred numeric/template token(s) missing in "
-                                f"assembled file '{asm_path.name}': {missing_asm}"
+                                f"LEDGER FAIL [{tid}]: copy_promote deleted provenance from source '{src_sec}': {missing_src}"
                             )
-
-                # 4. For copy_promote, verify source section exists and retained copied provenance intact
-                if kind == "copy_promote":
-                    if src_sec not in sec_by_id:
-                        ok = t_ok = False
-                        msgs.append(f"LEDGER FAIL [{tid}]: copy_promote source section '{src_sec}' not in manifest.json.")
-                    else:
-                        src_sec_path = run_dir / sec_by_id[src_sec]["file"]
-                        if not src_sec_path.is_file():
-                            ok = t_ok = False
-                            msgs.append(f"LEDGER FAIL [{tid}]: copy_promote source section file missing: {src_sec_path}")
-                        else:
-                            s_ex, s_rel, s_idx, s_tpl = get_pool(src_sec_path)
-                            missing_src = _missing_tokens_for_counts(req_counts, s_ex, s_rel, s_idx) if req_counts else []
-                            missing_src.extend(_missing_tpl_tokens(req_tpl, s_tpl) if req_tpl else [])
-                            if missing_src:
-                                ok = t_ok = False
-                                msgs.append(
-                                    f"LEDGER FAIL [{tid}]: copy_promote deleted provenance from source '{src_sec}': {missing_src}"
-                                )
 
             if t_ok:
                 tpl_note = f", {len(req_tpl)} template token(s)" if req_tpl else ""
@@ -253,6 +332,13 @@ def verify_ledger(
                     f"({sum(req_counts.values())} numeric occurrence(s) across {len(req_counts)} unique number(s){tpl_note} verified, "
                     f"sent={t.get('sent_by')}, received={t.get('received_by')})"
                 )
+
+        if ok and mark_verified:
+            ts = now_iso()
+            for t in approved:
+                t["status"] = "verified"
+                t["verified_at"] = ts
+            save_ledger(run_dir, ledger)
 
         return ok, msgs
 
@@ -318,6 +404,10 @@ def main() -> int:
     p_ver = sub.add_parser("verify", help="Verify all approved transfers completed losslessly in target sections")
     p_ver.add_argument("--run-dir", required=True)
     p_ver.add_argument("--assembled", action="store_true", help="Also verify arrival in staged assembled/ files")
+    p_ver.add_argument("--mark-verified", action="store_true", help="Update verified approved transfers to status='verified' when all pass")
+
+    p_set = sub.add_parser("settle-unchanged", help="Auto-mark unchanged copy_promote sources & already-satisfied demote_to_supp targets before Wave 2")
+    p_set.add_argument("--run-dir", required=True)
 
     p_ren = sub.add_parser("render", help="Render Transfer Ledger as a Markdown table")
     p_ren.add_argument("--run-dir", required=True)
@@ -346,19 +436,21 @@ def main() -> int:
 
         with _ledger_lock(run_dir, exclusive=True):
             manifest_p = run_dir / "manifest.json"
-            if manifest_p.is_file():
-                manifest = json.loads(manifest_p.read_bytes().decode("utf-8"))
-                valid_ids = {s["id"] for s in manifest["sections"]}
-                if args.source_section not in valid_ids:
-                    print(f"ERROR: unknown --from section ID '{args.source_section}' (not in manifest.json).", file=sys.stderr)
-                    return 1
-                if args.target_section not in valid_ids and not args.allow_new_target:
-                    print(
-                        f"ERROR: unknown --to section ID '{args.target_section}' (not in manifest.json; "
-                        f"pass --allow-new-target if this section will be created via manifest_ops.py at Gate 2).",
-                        file=sys.stderr,
-                    )
-                    return 1
+            if not manifest_p.is_file():
+                print(f"ERROR: manifest.json missing in {run_dir}.", file=sys.stderr)
+                return 1
+            manifest = ps.load_json(manifest_p)
+            valid_ids = {s["id"] for s in manifest["sections"]}
+            if args.source_section not in valid_ids:
+                print(f"ERROR: unknown --from section ID '{args.source_section}' (not in manifest.json).", file=sys.stderr)
+                return 1
+            if args.target_section not in valid_ids and not args.allow_new_target:
+                print(
+                    f"ERROR: unknown --to section ID '{args.target_section}' (not in manifest.json; "
+                    f"pass --allow-new-target if this section will be created via manifest_ops.py at Gate 2).",
+                    file=sys.stderr,
+                )
+                return 1
 
             ledger = load_ledger(run_dir)
             if any(t["id"] == args.id for t in ledger["transfers"]):
@@ -398,23 +490,25 @@ def main() -> int:
                 if t["id"] == args.id:
                     if args.status == "approved":
                         manifest_p = run_dir / "manifest.json"
-                        if manifest_p.is_file():
-                            manifest = json.loads(manifest_p.read_bytes().decode("utf-8"))
-                            valid_ids = {s["id"] for s in manifest["sections"]}
-                            if t["source_section"] not in valid_ids:
-                                print(
-                                    f"ERROR: cannot approve transfer '{args.id}': source section '{t['source_section']}' "
-                                    f"is not in manifest.json.",
-                                    file=sys.stderr,
-                                )
-                                return 1
-                            if t["target_section"] not in valid_ids:
-                                print(
-                                    f"ERROR: cannot approve transfer '{args.id}': target section '{t['target_section']}' "
-                                    f"is not in manifest.json yet. Run manifest_ops.py add-source / add-section first.",
-                                    file=sys.stderr,
-                                )
-                                return 1
+                        if not manifest_p.is_file():
+                            print(f"ERROR: manifest.json missing in {run_dir}.", file=sys.stderr)
+                            return 1
+                        manifest = ps.load_json(manifest_p)
+                        valid_ids = {s["id"] for s in manifest["sections"]}
+                        if t["source_section"] not in valid_ids:
+                            print(
+                                f"ERROR: cannot approve transfer '{args.id}': source section '{t['source_section']}' "
+                                f"is not in manifest.json.",
+                                file=sys.stderr,
+                            )
+                            return 1
+                        if t["target_section"] not in valid_ids:
+                            print(
+                                f"ERROR: cannot approve transfer '{args.id}': target section '{t['target_section']}' "
+                                f"is not in manifest.json yet. Run manifest_ops.py add-source / add-section first.",
+                                file=sys.stderr,
+                            )
+                            return 1
                     t["status"] = args.status
                     save_ledger(run_dir, ledger)
                     print(f"Transfer {args.id} marked {args.status}.")
@@ -443,10 +537,22 @@ def main() -> int:
         return 1
 
     if args.cmd == "verify":
-        ok, msgs = verify_ledger(run_dir, use_assembled=args.assembled)
+        ok, msgs = verify_ledger(run_dir, use_assembled=args.assembled, mark_verified=args.mark_verified)
         for m in msgs:
             print(m)
         return 0 if ok else 1
+
+    if args.cmd == "settle-unchanged":
+        settled, pending_w2 = settle_unchanged_transfers(run_dir)
+        for m in settled:
+            print(m)
+        if not settled:
+            print("SETTLE: 0 transfers auto-settled.")
+        if pending_w2:
+            print(f"WAVE-2 TARGETS STILL REQUIRING EDITS: {', '.join(pending_w2)}")
+        else:
+            print("WAVE-2 TARGETS STILL REQUIRING EDITS: none")
+        return 0
 
     if args.cmd == "render":
         print(render_markdown(run_dir), end="")

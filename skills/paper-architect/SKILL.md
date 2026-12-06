@@ -49,7 +49,7 @@ Load references progressively per the Role → Rubric table in
 [references/editorial_protocol.md](./references/editorial_protocol.md):
 - Swarm / Fallback protocol & worker briefs:
   [references/editorial_protocol.md](./references/editorial_protocol.md)
-- Integrated lossless de-densification & Hard Invariants:
+- Integrated lossless de-densification & Hard Invariants *(`chief-editor` + `results-*` only)*:
   [references/scidedense_rules.md](./references/scidedense_rules.md)
 - Venue matrix, 3 comp-bio archetypes & Altitude check *(Coordinator + `chief-editor` only)*:
   [references/venue_profiles.md](./references/venue_profiles.md)
@@ -76,12 +76,13 @@ Load references progressively per the Role → Rubric table in
    ```
 1. **Discover companion files** in `<draft_dir>`, `supplement*`/`si`, and
    sibling `src/`/`scripts/`: main draft, Supplements (`SUPPLEMENTARY*.md`,
-   `SI*.md`), References (`REFERENCES*.md`), read-only `FIGURE_SPEC.md` /
-   `COVER_LETTER.md` / `numbers.json`, and local `verify_*.py` (read upfront for
-   hard caps and locks). If `split_manuscript.py` detects a sibling
-   `*.template.md` (`detected_template_source`), ask at Gate 1 whether to edit
-   the template source instead (`check_integrity.py` & `transfer_ledger.py`
-   enforce 100% `{{placeholder}}` conservation).
+   `SI*.md`), References (`REFERENCES*.md`), any pre-existing non-submitted
+   `CUT_FINDINGS.md` (`detected_archive_source`—pass via `--archive`, never
+   `add-source`), read-only `FIGURE_SPEC.md` / `COVER_LETTER.md` /
+   `numbers.json`, and local `verify_*.py` (read upfront for hard caps and
+   locks). If `split_manuscript.py` detects a sibling `*.template.md`
+   (`detected_template_source`), ask at Gate 1 whether to edit the template
+   source instead.
 2. **Split deterministically** (prefer a persistent `--out` directory for 20+
    section manuscripts; aborts on SHA-256 round-trip mismatch):
    ```bash
@@ -96,9 +97,10 @@ Load references progressively per the Role → Rubric table in
    `context/manuscript_map.md`, `context/reverse_outline_baseline.md`,
    `transfer_ledger.json`, and `passport.json`.
 3. **Gate 1 (User Confirmation):** Summarize `context/manuscript_map.md` and
-   `context/reverse_outline_baseline.md` (parsed sections, layout flags,
-   `detected_template_source`, density/`MONOLITH >200w`/one-off acronym
-   diagnostics, majority-vote Results ↔ Figure/Legend pairings +
+   `context/reverse_outline_baseline.md` (parsed sections, prose + whitespace
+   word counts, layout flags, `detected_template_source`,
+   `detected_archive_source`, density/`MONOLITH >200w`/`MONOLITH 9s+`/`1-SENT
+   WALL`/one-off acronym diagnostics, majority-vote Figure/Legend pairings +
    `unassigned_legends`, active venue/archetype/spelling/`verify_*.py` locks,
    Wave-2 mode, and sequential renumbering policy). On approval (skip only if
    user requested autonomous run):
@@ -123,9 +125,10 @@ Load references progressively per the Role → Rubric table in
    `"$PA_RUN/MASTER_BLUEPRINT.md"` and `transfer_ledger.py render --run-dir
    "$PA_RUN"`, and end turn without `swarm_wait`. After approval:
    - Run approved `manifest_ops.py` mutations (`reorder` / `add-section` /
-     `add-source`, including `--kind archive --path <dir>/CUT_FINDINGS.md` when
-     any `cut_to_archive` entry is approved, which automatically refresh
-     `context/manuscript_map.md` and `figure_pairing`).
+     `add-source`). For a brand-new `CUT_FINDINGS.md`, run **both**
+     `add-source --kind archive --path <dir>/CUT_FINDINGS.md` AND
+     `add-section --source archive --id <dst_id> --role archive` for each
+     approved `cut_to_archive` target section ID.
    - Run `transfer_ledger.py decide --status approved|rejected` on every T-ID
      (authors may approve `cut_to_archive` for any finding—off-thesis, weak,
      redundant, or saved for peer-review revisions—never auto-cut).
@@ -143,11 +146,16 @@ sections already in `completed_sections` on resume; enable per-worker
    `check_integrity.py --section-check`, and post `@coordinator [done]` with
    finalized opening/closing sentences. Advance `phase_2_wave1a_done`.
 2. **Wave 1B (`@abstract`, `@intro`, `@discussion`):** Align against finalized
-   Results under the Pre-Trim Conservation Rule. Advance `phase_2_wave1b_done`.
-3. **Wave 2 (`methods`, `supp`, `archive` if approved, `references`):** Direct
-   or pooled (`≤ 6` concurrent, Briefs E & F); assign Supplement TOC
-   (`08_supp_*_00_preamble.md`) **last**. Post the `section_id -> worker_name`
-   map on `main` and advance `phase_2_wave2_done`.
+   Results under the Pre-Trim Conservation Rule. After Wave 1B, skim any
+   demoted first-use acronyms so Wave-2 Methods/Legend owners expand orphaned
+   terms immediately. Advance `phase_2_wave1b_done`.
+3. **Wave 2 (`methods`, `supp`, `archive` if approved, `references`):** First
+   run `transfer_ledger.py settle-unchanged --run-dir "$PA_RUN"` so unchanged
+   `copy_promote` sources and already-satisfied `demote_to_supp` targets skip
+   spawning zero-diff workers. Run remaining sections direct or pooled (`≤ 6`
+   concurrent, Briefs E & F; Supplement TOC `08_supp_*_00_preamble.md` **last**;
+   skip `references` if no bibliography edits are needed). Post the
+   `section_id -> worker_name` map on `main` and advance `phase_2_wave2_done`.
 
 ### Phase 3 — Staged Assembly, Coherence & Approved Renumbering
 1. Assemble staged outputs (auto-refreshes `context/reverse_outline_assembled.md`
@@ -160,9 +168,10 @@ sections already in `completed_sections` on resume; enable per-worker
    `assembled/*`, routing surgical `[FIX-REQUEST]`s to owners (max **2 rounds**),
    re-assembling after fixes, and marking `phase_3_coherence_done`.
 3. **ONLY AFTER Phase 3 fixes settle**, run approved `renumber_manuscript.py`
-   on `$PA_RUN/assembled/*` (passing `--supp` for every Supplement; Supplements
-   with independent embedded `## References` are skipped automatically for
-   Main-Text citation syncing).
+   on `$PA_RUN/assembled/*` (passing `--supp` for every Supplement and
+   `--archive` for `CUT_FINDINGS.md` if present; Supplements with independent
+   embedded `## References` are skipped automatically for Main-Text citation
+   syncing).
 4. Lock staged audit hashes AND stage `$PA_RUN/verify_shadow/<study_dir>/`
    (no re-assembly over renumbered bytes!):
    ```bash
@@ -201,10 +210,13 @@ sections already in `completed_sections` on resume; enable per-worker
    re-run `--write-audit-hashes --stage-verify-shadow`, and re-audit (max **2
    rounds**).
 3. Save `integrity-auditor`'s Layer C review verbatim to
-   `"$PA_RUN/FINAL_REVIEW.md"`, then **apply exact audited bytes + export
-   `REVISION_DIFF.md` in one command** (embeds `FINAL_REVIEW.md`, appends
-   deterministic `COVER_LETTER.md` / `FIGURE_SPEC.md` Companion Sync Check, and
-   marks `passport.json` `applied=True`):
+   `"$PA_RUN/FINAL_REVIEW.md"`, finalize verified ledger statuses
+   (`transfer_ledger.py verify --run-dir "$PA_RUN" --assembled --mark-verified`),
+   then **apply exact audited bytes + export `REVISION_DIFF.md`** (embeds
+   `FINAL_REVIEW.md`, runs Companion Sync Check, and marks `passport.json`
+   `applied=True` + `audit_verdict=PASS`; for dry runs without `--apply-staged`,
+   record `passport.py set-phase --run-dir "$PA_RUN" --phase
+   phase_3_staged_locked --audit-verdict PASS`):
    ```bash
    python3 "<skill_dir>/scripts/assemble_manuscript.py" \
      --run-dir "$PA_RUN" --apply-staged --write-revision-diff

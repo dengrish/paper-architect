@@ -22,8 +22,6 @@ from __future__ import annotations
 
 import argparse
 import difflib
-import json
-import os
 import re
 import shutil
 import subprocess
@@ -101,7 +99,7 @@ def assemble_and_verify(
     if not manifest_path.is_file():
         return False, [f"ERROR: manifest.json not found in {run_dir}"]
 
-    manifest = json.loads(manifest_path.read_bytes().decode("utf-8"))
+    manifest = ps.load_json(manifest_path)
     asm_dir = run_dir / "assembled"
     asm_dir.mkdir(parents=True, exist_ok=True)
     msgs: list[str] = []
@@ -132,8 +130,7 @@ def assemble_and_verify(
             assembled_bytes = _join_sections_clean(raw_chunks, eol)
 
         asm_path = run_dir / src["assembled_file"]
-        asm_path.parent.mkdir(parents=True, exist_ok=True)
-        asm_path.write_bytes(assembled_bytes)
+        ps.atomic_write_bytes(asm_path, assembled_bytes)
         asm_sha = sha256_bytes(assembled_bytes)
 
         if verify_roundtrip:
@@ -189,11 +186,56 @@ def assemble_and_verify(
     return all_ok, msgs
 
 
-def _word_or_unified_diff(old_path: Path, new_path: Path) -> str:
-    """Produce a readable word-diff via `git diff --no-index --word-diff=plain -U2` (fallback: difflib)."""
+_WORD_EDIT_RE = re.compile(r"(?:\[-.*?-]|\{\+.*?\+\})")
+
+
+def _window_long_diff_line(line: str, max_len: int = 1000, pad: int = 120) -> str:
+    """For >1,000-char single-line word-diff dumps, show merged ±120-char windows around actual edits."""
+    if len(line) <= max_len:
+        return line
+    spans = [(max(0, m.start() - pad), min(len(line), m.end() + pad)) for m in _WORD_EDIT_RE.finditer(line)]
+    if not spans:
+        return line[:300] + f" ... ({len(line):,} chars unchanged)"
+    merged: list[tuple[int, int]] = [spans[0]]
+    for st, en in spans[1:]:
+        if st <= merged[-1][1] + 20:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], en))
+        else:
+            merged.append((st, en))
+    parts: list[str] = []
+    for st, en in merged:
+        prefix = "..." if st > 0 else ""
+        suffix = "..." if en < len(line) else ""
+        parts.append(f"{prefix}{line[st:en]}{suffix}")
+    return "  [...]  ".join(parts)
+
+
+def _clean_word_diff(raw_diff: str, old_label: str, new_label: str) -> str:
+    """Scrub absolute paths from git diff headers and window >1,000-char single-line dumps."""
+    out_lines: list[str] = []
+    for ln in raw_diff.splitlines():
+        if ln.startswith("diff --git ") or ln.startswith("index "):
+            continue
+        if ln.startswith("--- "):
+            out_lines.append(f"--- {old_label}")
+            continue
+        if ln.startswith("+++ "):
+            out_lines.append(f"+++ {new_label}")
+            continue
+        out_lines.append(_window_long_diff_line(ln))
+    return "\n".join(out_lines)
+
+
+def _word_or_unified_diff(old_path: Path, new_path: Path, old_label: str | None = None, new_label: str | None = None) -> str:
+    """Produce a clean, path-scrubbed, windowed word-diff via `git diff --no-index` (fallback: difflib)."""
+    olbl = old_label or f"baseline/{old_path.name}"
+    nlbl = new_label or f"final/{new_path.name}"
     if shutil.which("git"):
         cp = subprocess.run(
-            ["git", "diff", "--no-index", "-U2", "--word-diff=plain", "--", str(old_path), str(new_path)],
+            [
+                "git", "diff", "--no-index", "--no-ext-diff", "--color=never",
+                "-U2", "--word-diff=plain", "--", str(old_path), str(new_path),
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -201,22 +243,32 @@ def _word_or_unified_diff(old_path: Path, new_path: Path) -> str:
             check=False,
         )
         if cp.returncode in (0, 1):
-            return cp.stdout
+            return _clean_word_diff(cp.stdout, olbl, nlbl)
     old_lines = old_path.read_bytes().decode("utf-8", errors="replace").splitlines(keepends=True) if old_path.is_file() else []
     new_lines = new_path.read_bytes().decode("utf-8", errors="replace").splitlines(keepends=True) if new_path.is_file() else []
-    return "".join(
-        difflib.unified_diff(old_lines, new_lines, fromfile=old_path.name, tofile=new_path.name, n=2)
-    )
+    raw_u = "".join(difflib.unified_diff(old_lines, new_lines, fromfile=olbl, tofile=nlbl, n=2))
+    return _clean_word_diff(raw_u, olbl, nlbl)
 
 
 def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bool, list[str]]:
-    """Emit a coauthor-friendly REVISION_DIFF.md combining word deltas, Reverse Outline diff, Transfer Ledger, and per-file diffs."""
+    """Emit a coauthor-friendly REVISION_DIFF.md with section-scoped windowed word diffs, Reverse Outline diff, and Companion Sync Check."""
     manifest_p = run_dir / "manifest.json"
     if not manifest_p.is_file():
         return False, [f"ERROR: manifest.json not found in {run_dir}"]
-    manifest = json.loads(manifest_p.read_bytes().decode("utf-8"))
+    manifest = ps.load_json(manifest_p)
     dest = out_path if out_path is not None else (run_dir / "REVISION_DIFF.md")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    warn_msgs: list[str] = []
+
+    if (run_dir / "passport.json").is_file():
+        try:
+            pdata = ps.load_json(run_dir / "passport.json")
+            if not pdata.get("audit_verdict"):
+                warn_msgs.append(
+                    "NOTE: passport.json audit_verdict is unset (record via `passport.py set-phase ... --audit-verdict PASS` after Phase 4 audit)."
+                )
+        except Exception:
+            pass
 
     lines: list[str] = [
         "# Paper Architect — Coauthor Revision Diff",
@@ -235,21 +287,61 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         "|---|---|---|---:|---:|---:|",
     ])
     file_diffs: list[tuple[str, str]] = []
+    secs_by_src: dict[str, list[dict]] = {}
+    for sec in manifest.get("sections", []):
+        secs_by_src.setdefault(sec.get("source_id", ""), []).append(sec)
 
     for src in manifest.get("sources", []):
         asm_p = run_dir / src["assembled_file"]
         base_p = run_dir / src["baseline_file"]
         if not asm_p.is_file():
             return False, [f"ERROR: staged assembled file missing: {asm_p}"]
-        old_txt = base_p.read_bytes().decode("utf-8") if base_p.is_file() else ""
-        new_txt = asm_p.read_bytes().decode("utf-8")
+        old_bytes = base_p.read_bytes() if base_p.is_file() else b""
+        new_bytes = asm_p.read_bytes()
+        old_txt = old_bytes.decode("utf-8")
+        new_txt = new_bytes.decode("utf-8")
         ow = len(old_txt.split())
         nw = len(new_txt.split())
-        status = "NEW" if src.get("is_new") else ("MODIFIED" if old_txt != new_txt else "UNCHANGED")
+        status = "NEW" if src.get("is_new") else ("MODIFIED" if old_bytes != new_bytes else "UNCHANGED")
         lines.append(f"| `{src['id']}` | `{src['basename']}` | {status} | {ow:,} | {nw:,} | {nw - ow:+,} |")
-        if old_txt != new_txt:
-            diff_txt = _word_or_unified_diff(base_p, asm_p)
-            file_diffs.append((f"{src['basename']} (`{src['id']}`)", diff_txt))
+        if old_bytes == new_bytes:
+            continue
+
+        # Prefer per-section diffs (`baseline_sections/*` vs `sections/*`) when `assembled/` matches joined `sections/`
+        # so paragraph splits & heading renames never misalign across section boundaries!
+        src_secs = secs_by_src.get(src["id"], [])
+        sec_chunks: list[bytes] = []
+        can_section_diff = bool(src_secs) and not src.get("is_new")
+        if can_section_diff:
+            for s in src_secs:
+                sp = run_dir / s["file"]
+                if not sp.is_file():
+                    can_section_diff = False
+                    break
+                sec_chunks.append(sp.read_bytes())
+        if can_section_diff:
+            joined_cur = _join_sections_clean(sec_chunks, _detect_eol(sec_chunks))
+            if joined_cur != new_bytes:
+                can_section_diff = False
+
+        if can_section_diff:
+            sec_diff_blocks: list[str] = []
+            for s in src_secs:
+                sp = run_dir / s["file"]
+                b_rel = s.get("baseline_section_file")
+                bp = (run_dir / b_rel) if b_rel else None
+                if s.get("is_new") or bp is None or not bp.is_file():
+                    sec_diff_blocks.append(f"--- /dev/null\n+++ final/{s['id']} (NEW)\n" + "\n".join(f"+{ln}" for ln in sp.read_bytes().decode("utf-8", errors="replace").splitlines()))
+                elif bp.read_bytes() != sp.read_bytes():
+                    d_sec = _word_or_unified_diff(bp, sp, f"baseline/{s['id']}", f"final/{s['id']}")
+                    if d_sec.strip():
+                        sec_diff_blocks.append(d_sec.rstrip())
+            if sec_diff_blocks:
+                file_diffs.append((f"{src['basename']} (`{src['id']}` — {len(sec_diff_blocks)} modified section(s))", "\n\n".join(sec_diff_blocks)))
+            else:
+                file_diffs.append((f"{src['basename']} (`{src['id']}`)", _word_or_unified_diff(base_p, asm_p, f"baseline/{src['basename']}", f"final/{src['basename']}")))
+        else:
+            file_diffs.append((f"{src['basename']} (`{src['id']}`)", _word_or_unified_diff(base_p, asm_p, f"baseline/{src['basename']}", f"final/{src['basename']}")))
 
     lines.extend([
         "",
@@ -259,12 +351,18 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         "|---|---|---:|---:|---:|---:|---:|---:|---|",
     ])
     import split_manuscript as sm
+    unchanged_cnt = 0
     for sec in manifest.get("sections", []):
         if not sec.get("editable") and sec.get("role") not in ("abstract", "intro", "results", "discussion"):
             continue
         sec_p = run_dir / sec["file"]
         if not sec_p.is_file():
             continue
+        b_rel = sec.get("baseline_section_file")
+        if not sec.get("is_new") and b_rel and (run_dir / b_rel).is_file():
+            if (run_dir / b_rel).read_bytes() == sec_p.read_bytes():
+                unchanged_cnt += 1
+                continue
         old_m = sec.get("metrics") or {}
         new_m = sm.section_metrics(sec_p.read_bytes().decode("utf-8"), sec["role"])
         ow, nw = old_m.get("words", 0), new_m.get("words", 0)
@@ -280,8 +378,13 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         mp_col = "—" if (omp == 0 and nmp == 0) else (f"{nmp}" if omp == nmp else f"{omp} -> {nmp}")
         onps, nnps = old_m.get("numbers_per_sentence", 0.0), new_m.get("numbers_per_sentence", 0.0)
         nps_col = f"{nnps:.2f}" if onps == nnps else f"{onps:.2f} -> {nnps:.2f}"
-        opps, npps = old_m.get("parens_per_sentence", 0.0), new_m.get("parens_per_sentence", 0.0)
-        pps_col = f"{npps:.2f}" if opps == npps else f"{opps:.2f} -> {npps:.2f}"
+        opps, npps = old_m.get("parens_per_sentence"), new_m.get("parens_per_sentence")
+        if opps is None and npps is None:
+            pps_col = "—"
+        elif opps is None or npps is None:
+            pps_col = f"{'—' if opps is None else f'{opps:.2f}'} -> {'—' if npps is None else f'{npps:.2f}'}"
+        else:
+            pps_col = f"{npps:.2f}" if opps == npps else f"{opps:.2f} -> {npps:.2f}"
         ogt, ngt = old_m.get("sentences_gt_60w", 0), new_m.get("sentences_gt_60w", 0)
         gt_col = f"{ngt}" if ogt == ngt else f"{ogt} -> {ngt}"
         oc, nc = ("YES" if old_m.get("crowded") else "no"), ("YES" if new_m.get("crowded") else "no")
@@ -289,12 +392,13 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         lines.append(
             f"| `{sec['id']}` | {sec['role']} | {w_col} | {p_col} | {mp_col} | {nps_col} | {pps_col} | {gt_col} | {cr_col} |"
         )
+    if unchanged_cnt:
+        lines.extend(["", f"_({unchanged_cnt} unchanged editable section(s) omitted from delta table.)_"])
 
     lines.extend(["", "## Reverse Outline Comparison (Before -> After)", ""])
     ro_diff_p = run_dir / "context/reverse_outline_diff.md"
     if ro_diff_p.is_file():
         ro_body = ro_diff_p.read_bytes().decode("utf-8")
-        # Strip duplicate top heading
         ro_body = re.sub(r"^#\s+[^\n]+\n+", "", ro_body)
         lines.append(ro_body.rstrip())
     else:
@@ -317,8 +421,8 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         for title, d_txt in file_diffs:
             lines.extend([f"### {title}", "", "````diff", d_txt.rstrip(), "````", ""])
 
-    dest.write_bytes(("\n".join(lines).rstrip() + "\n").encode("utf-8"))
-    return True, [f"REVISION DIFF WRITTEN: {dest}"]
+    ps.atomic_write_bytes(dest, ("\n".join(lines).rstrip() + "\n").encode("utf-8"))
+    return True, [f"REVISION DIFF WRITTEN: {dest}"] + warn_msgs
 
 
 def _norm_fig_title(title: str) -> str:
@@ -334,21 +438,27 @@ def _canon_fig_key(prefix: str | None, num: str) -> str:
     return f"Fig. {int(num)}"
 
 
+_FIG_HEAD_RE = re.compile(
+    r"^[ \t]{0,3}#{2,4}[ \t]+(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:)\s*(.+?)(?:[ \t]+#+)?[ \t]*$",
+    re.IGNORECASE,
+)
+
+
 def _extract_draft_fig_titles(text: str) -> dict[str, str]:
     """Extract structured Main / Extended Data Figure legend titles from an assembled draft."""
     import check_integrity as ci
 
     titles: dict[str, str] = {}
-    bold_re = re.compile(
-        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.])\s*(.+?)(?:\*\*|__)",
+    bold_wrap_re = re.compile(
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.])\s*((?:(?!\*\*|__).)+?)(?:\*\*|__)",
         re.IGNORECASE,
     )
-    head_re = re.compile(
-        r"^[ \t]{0,3}#{2,4}[ \t]+(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:)\s*(.+?)[ \t]*#*[ \t]*$",
+    bold_label_re = re.compile(
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.])(?:\*\*|__)\s+(.+?)(?:\.(?=\s|$)|$)",
         re.IGNORECASE,
     )
     for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._mask_inline_code, ci._fence_toggle):
-        m = bold_re.match(clean) or head_re.match(clean)
+        m = bold_wrap_re.match(clean) or bold_label_re.match(clean) or _FIG_HEAD_RE.match(clean)
         if not m:
             continue
         key = _canon_fig_key(m.group(1), m.group(2))
@@ -363,17 +473,13 @@ def _extract_figspec_titles(text: str) -> dict[str, str]:
     import check_integrity as ci
 
     titles: dict[str, str] = {}
-    head_re = re.compile(
-        r"^[ \t]{0,3}#{2,4}[ \t]+(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:)\s*(.+?)[ \t]*#*[ \t]*$",
-        re.IGNORECASE,
-    )
     bullet_re = re.compile(
-        r"^[ \t]{0,3}[-*+][ \t]+(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:)\s*(.+?)(?:\*\*|__)",
+        r"^[ \t]{0,3}[-*+][ \t]+(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:)\s*((?:(?!\*\*|__).)+?)(?:\*\*|__)",
         re.IGNORECASE,
     )
     trailing_meta_re = re.compile(r"\s*\((?:panels?\b|`)[^)]*\)\s*:?\s*$", re.IGNORECASE)
     for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._mask_inline_code, ci._fence_toggle):
-        m = head_re.match(clean) or bullet_re.match(clean)
+        m = _FIG_HEAD_RE.match(clean) or bullet_re.match(clean)
         if not m:
             continue
         key = _canon_fig_key(m.group(1), m.group(2))
@@ -482,7 +588,7 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
     preserving relative paths under `draft`'s directory so local `verify_*.py` scripts check
     staged outputs safely.
     """
-    manifest = json.loads((run_dir / "manifest.json").read_bytes().decode("utf-8"))
+    manifest = ps.load_json(run_dir / "manifest.json")
     draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
     if not draft_src:
         return False, ["ERROR: draft source missing in manifest.json"]
@@ -532,7 +638,8 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
     companion_targets: set[Path] = set()
     if draft_parent.is_dir():
         for entry in draft_parent.iterdir():
-            if entry.is_file() and not entry.name.startswith(".") and entry.resolve() not in archive_orig_paths:
+            is_cut_archive = entry.name.upper().startswith("CUT_FINDINGS") and entry.suffix.lower() == ".md"
+            if entry.is_file() and not entry.name.startswith(".") and not is_cut_archive and entry.resolve() not in archive_orig_paths:
                 dst_comp = (dest_dir / entry.name).resolve()
                 shutil.copy2(entry, dst_comp)
                 companion_targets.add(dst_comp)
@@ -584,7 +691,7 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
 
 
 def write_audit_hashes(run_dir: Path) -> tuple[bool, list[str]]:
-    manifest = json.loads((run_dir / "manifest.json").read_bytes().decode("utf-8"))
+    manifest = ps.load_json(run_dir / "manifest.json")
     hashes: dict[str, str] = {}
     for src in manifest["sources"]:
         asm_path = run_dir / src["assembled_file"]
@@ -592,7 +699,7 @@ def write_audit_hashes(run_dir: Path) -> tuple[bool, list[str]]:
             return False, [f"ERROR: cannot record audit hash; staged file missing: {asm_path}"]
         hashes[src["id"]] = sha256_file(asm_path)
     out_p = run_dir / AUDIT_HASH_FILENAME
-    out_p.write_bytes((json.dumps({"hashes": hashes}, indent=2) + "\n").encode("utf-8"))
+    ps.save_json_atomic(out_p, {"hashes": hashes})
     return True, [f"AUDIT HASHES RECORDED: {out_p} ({len(hashes)} file(s))"]
 
 
@@ -600,7 +707,7 @@ def _verify_audit_hashes_if_present(run_dir: Path, manifest: dict, force: bool) 
     hash_p = run_dir / AUDIT_HASH_FILENAME
     if not hash_p.is_file() or force:
         return True, None
-    rec = json.loads(hash_p.read_bytes().decode("utf-8")).get("hashes", {})
+    rec = ps.load_json(hash_p).get("hashes", {})
     for src in manifest["sources"]:
         sid = src["id"]
         asm_path = run_dir / src["assembled_file"]
@@ -622,7 +729,7 @@ def _verify_audit_hashes_if_present(run_dir: Path, manifest: dict, force: bool) 
 
 
 def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
-    manifest = json.loads((run_dir / "manifest.json").read_bytes().decode("utf-8"))
+    manifest = ps.load_json(run_dir / "manifest.json")
     msgs: list[str] = []
 
     h_ok, h_err = _verify_audit_hashes_if_present(run_dir, manifest, force=force)
@@ -630,6 +737,7 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
         return False, [h_err or "ERROR: audit hash check failed"]
 
     # Pre-flight verification across ALL target files BEFORE writing ANY file
+    writes: list[tuple[Path, bytes]] = []
     for src in manifest["sources"]:
         target = Path(src["original_path"])
         asm_path = run_dir / src["assembled_file"]
@@ -648,33 +756,17 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
                     f"(baseline {str(src.get('baseline_sha256'))[:12]}..., current {cur_sha[:12]}...). "
                     f"Refusing to overwrite; pass --force only after manually reconciling."
                 ]
+        writes.append((target, asm_path.read_bytes()))
 
-    applied_backups: list[tuple[Path, bytes | None, int | None]] = []
     try:
-        for src in manifest["sources"]:
-            target = Path(src["original_path"])
-            asm_path = run_dir / src["assembled_file"]
-            existed = target.exists()
-            old_bytes = target.read_bytes() if existed else None
-            old_mode = target.stat().st_mode if existed else None
-            ps.atomic_write_bytes(target, asm_path.read_bytes(), preserve_mode=True)
-            applied_backups.append((target, old_bytes, old_mode))
+        ps.atomic_write_batch(writes, preserve_mode=True)
+        for src, (target, _) in zip(manifest["sources"], writes):
             msgs.append(f"APPLIED [{src['id']}]: {target}")
     except Exception as exc:
-        # Rollback previously replaced targets to their exact pre-apply bytes & permissions
-        for tgt, old_bytes, old_mode in reversed(applied_backups):
-            try:
-                if old_bytes is not None:
-                    tgt.write_bytes(old_bytes)
-                    if old_mode is not None:
-                        os.chmod(tgt, old_mode)
-                elif tgt.exists():
-                    tgt.unlink()
-            except Exception:
-                pass
-        return False, msgs + [f"ERROR during apply (rolled back {len(applied_backups)} file(s)): {exc}"]
+        return False, msgs + [f"ERROR during apply (rolled back cleanly): {exc}"]
 
     # Automatically synchronize passport.json on clean apply
+    has_audit_hashes = (run_dir / AUDIT_HASH_FILENAME).is_file()
     if (run_dir / "passport.json").is_file():
         try:
             import passport as pp
@@ -682,7 +774,7 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
                 pdata = pp.load_passport(run_dir)
                 pdata["phase"] = "applied"
                 pdata["applied"] = True
-                if not force:
+                if has_audit_hashes and not force:
                     pdata["audit_verdict"] = "PASS"
                 pp.save_passport(run_dir, pdata)
             msgs.append("PASSPORT UPDATED: phase=applied (applied=True)")
@@ -693,7 +785,7 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
 
 
 def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
-    manifest = json.loads((run_dir / "manifest.json").read_bytes().decode("utf-8"))
+    manifest = ps.load_json(run_dir / "manifest.json")
     h_ok, h_err = _verify_audit_hashes_if_present(run_dir, manifest, force=force)
     if not h_ok:
         return False, [h_err or "ERROR: audit hash check failed"]

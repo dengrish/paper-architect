@@ -18,7 +18,7 @@ Capabilities & Hard Safety Guards:
      - Fails closed if thematic H2/H3 headings sit inside `REFERENCES.md`
        (unless `--flatten-ref-headings`), if `entries == {}`, on duplicate ref
        IDs, or if any cited ID is missing from the reference list.
-     - Syncs `--supp` and `--also-sync` files (including uncited-ref tail shifts).
+     - Syncs `--supp` and `--archive` files (including uncited-ref tail shifts).
      - Asserts 100% citation-to-reference-body bijection before writing atomically.
   2. `--renumber-supp-notes`:
      - Uses `check_integrity.py`'s guarded `XREF_PLURAL_RE`/`XREF_SINGULAR_RE`
@@ -31,7 +31,6 @@ Capabilities & Hard Safety Guards:
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import sys
 from pathlib import Path
@@ -65,22 +64,8 @@ def _detect_eol(text: str) -> str:
 
 
 def _atomic_write_batch(updates: list[tuple[Path, str]]) -> None:
-    """Write multiple files atomically via _pa_shared.atomic_write_bytes with full rollback on failure."""
-    backups: list[tuple[Path, bytes, int]] = []
-    try:
-        for path, new_text in updates:
-            old_bytes = path.read_bytes()
-            old_mode = path.stat().st_mode
-            ps.atomic_write_bytes(path, new_text.encode("utf-8"), preserve_mode=True)
-            backups.append((path, old_bytes, old_mode))
-    except Exception:
-        for path, old_bytes, old_mode in reversed(backups):
-            try:
-                path.write_bytes(old_bytes)
-                os.chmod(path, old_mode)
-            except Exception:
-                pass
-        raise
+    """Write multiple UTF-8 files atomically via _pa_shared.atomic_write_batch with rollback."""
+    ps.atomic_write_batch([(p, txt.encode("utf-8")) for p, txt in updates], preserve_mode=True)
 
 
 def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -96,31 +81,34 @@ def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return merged
 
 
-def _protected_spans(text: str) -> list[tuple[int, int]]:
-    """Return sorted merged char spans matching check_integrity.py guards (masking fences/comments BEFORE scanning math/ref-defs)."""
-    spans: list[tuple[int, int]] = []
-    m_yaml = ci.YAML_FRONTMATTER_RE.match(text)
-    if m_yaml:
-        spans.append((m_yaml.start(), m_yaml.end()))
-    for pat in (
-        ci.CODE_FENCE_RE,
-        ci.HTML_COMMENT_RE,
-        ci.MD_IMAGE_RE,
-        ci.MD_LINK_RE,
-        ci.BARE_URL_RE,
-    ):
-        for m in pat.finditer(text):
-            spans.append((m.start(), m.end()))
-
-    # Mask YAML/fences/HTML comments/links/URLs with same-length spaces (preserving `\n` and char offsets)
-    # BEFORE running _code_and_math_spans and MD_REF_DEF_RE so e.g. bash `$$` inside code fences never swallows prose!
+def _mask_spans_preserving_newlines(text: str, spans: list[tuple[int, int]]) -> str:
+    if not spans:
+        return text
     buf = list(text)
     for st, en in spans:
         for k in range(st, en):
             if buf[k] != "\n":
                 buf[k] = " "
-    masked = "".join(buf)
+    return "".join(buf)
 
+
+def _protected_spans(text: str) -> list[tuple[int, int]]:
+    """Return sorted merged char spans matching check_integrity.py guards (masking YAML/fences/inline-code BEFORE HTML comments/math)."""
+    spans: list[tuple[int, int]] = []
+    m_yaml = ci.YAML_FRONTMATTER_RE.match(text)
+    if m_yaml:
+        spans.append((m_yaml.start(), m_yaml.end()))
+    for m in ci.CODE_FENCE_RE.finditer(text):
+        spans.append((m.start(), m.end()))
+
+    # Mask YAML + code fences first, then inline backtick spans so `` `<!--` `` never swallows prose to a later `-->`!
+    no_fence = _mask_spans_preserving_newlines(text, spans)
+    inline_code_masked = ci._mask_inline_code(no_fence, " ")
+    for pat in (ci.HTML_COMMENT_RE, ci.MD_IMAGE_RE, ci.MD_LINK_RE, ci.BARE_URL_RE):
+        for m in pat.finditer(inline_code_masked):
+            spans.append((m.start(), m.end()))
+
+    masked = _mask_spans_preserving_newlines(text, spans)
     for m in ci.MD_REF_DEF_RE.finditer(masked):
         spans.append((m.start(), m.end()))
     for st, en in ci._code_and_math_spans(masked):
@@ -195,24 +183,23 @@ def _format_cite_nums(nums: list[int], range_dash: str, comma_sep: str) -> str:
     if not uniq:
         return ""
     runs: list[str] = []
+
+    def flush(st: int, prev: int) -> None:
+        if prev - st >= 2:
+            runs.append(f"{st}{range_dash}{prev}")
+        elif prev == st + 1:
+            runs.append(f"{st}{comma_sep}{prev}")
+        else:
+            runs.append(str(st))
+
     st = prev = uniq[0]
     for n in uniq[1:]:
         if n == prev + 1:
             prev = n
         else:
-            if prev - st >= 2:
-                runs.append(f"{st}{range_dash}{prev}")
-            elif prev == st + 1:
-                runs.append(f"{st}{comma_sep}{prev}")
-            else:
-                runs.append(str(st))
+            flush(st, prev)
             st = prev = n
-    if prev - st >= 2:
-        runs.append(f"{st}{range_dash}{prev}")
-    elif prev == st + 1:
-        runs.append(f"{st}{comma_sep}{prev}")
-    else:
-        runs.append(str(st))
+    flush(st, prev)
     return comma_sep.join(runs)
 
 
@@ -292,62 +279,50 @@ def _parse_reference_entries(
     internal_headings: list[str] = []
     footer_start = len(lines)
 
+    def _record_boundary(boundary_s: str, scan_from: int, next_st: int, is_last: bool, break_at: int) -> bool:
+        """Handle heading/HR boundary; returns True if caller should break."""
+        nonlocal footer_start
+        if re.match(r"^#{1,6}\s+", boundary_s):
+            if is_last:
+                footer_start = break_at
+            else:
+                internal_headings.append(boundary_s.strip())
+            return True
+        if ci._HR_RE.match(boundary_s.strip()):
+            if is_last:
+                footer_start = break_at
+            else:
+                for m_idx in range(scan_from, next_st):
+                    ms = lines[m_idx].rstrip("\r\n")
+                    if re.match(r"^#{1,6}\s+", ms):
+                        internal_headings.append(ms.strip())
+                        break
+                else:
+                    internal_headings.append(boundary_s.strip())
+            return True
+        return False
+
     for i, (st_ln, num, pre_num, post_num, first_body) in enumerate(entry_starts):
         next_st = entry_starts[i + 1][0] if i + 1 < len(entry_starts) else len(lines)
+        is_last = i + 1 == len(entry_starts)
         body_lines = [first_body]
-        # Scan continuation lines until blank+heading/HR/footer or next entry
         j = st_ln + 1
         while j < next_st:
             s = lines[j].rstrip("\r\n")
-            if re.match(r"^#{1,6}\s+", s):
-                if i + 1 < len(entry_starts):
-                    internal_headings.append(s.strip())
-                else:
-                    footer_start = j
-                break
-            if ci._HR_RE.match(s.strip()):
-                if i + 1 == len(entry_starts):
-                    footer_start = j
-                else:
-                    # Inspect remaining lines before next entry so `---` before a thematic `## Heading` never hides it!
-                    for m_idx in range(j + 1, next_st):
-                        ms = lines[m_idx].rstrip("\r\n")
-                        if re.match(r"^#{1,6}\s+", ms):
-                            internal_headings.append(ms.strip())
-                            break
-                    else:
-                        internal_headings.append(s.strip())
+            if _record_boundary(s, j + 1, next_st, is_last, j):
                 break
             if not s.strip():
-                # Look ahead past blank lines for a heading, HR, or footer note after the last entry
                 k = j
                 while k < next_st and not lines[k].strip():
                     k += 1
                 if k == next_st:
-                    if i + 1 == len(entry_starts):
+                    if is_last:
                         footer_start = j
                     break
                 nxt_s = lines[k].rstrip("\r\n")
-                if re.match(r"^#{1,6}\s+", nxt_s):
-                    if i + 1 < len(entry_starts):
-                        internal_headings.append(nxt_s.strip())
-                    else:
+                if _record_boundary(nxt_s, k + 1, next_st, is_last, j) or is_last:
+                    if is_last:
                         footer_start = j
-                    break
-                if ci._HR_RE.match(nxt_s.strip()):
-                    if i + 1 == len(entry_starts):
-                        footer_start = j
-                    else:
-                        for m_idx in range(k + 1, next_st):
-                            ms = lines[m_idx].rstrip("\r\n")
-                            if re.match(r"^#{1,6}\s+", ms):
-                                internal_headings.append(ms.strip())
-                                break
-                        else:
-                            internal_headings.append(nxt_s.strip())
-                    break
-                if i + 1 == len(entry_starts):
-                    footer_start = j
                     break
             body_lines.append(s)
             j += 1
@@ -443,6 +418,7 @@ def renumber_citations(
     dry_run: bool,
     flatten_ref_headings: bool,
     allow_no_refs_file: bool,
+    archive_paths: list[Path] | None = None,
     staged_texts: dict[Path, str] | None = None,
     commit: bool = True,
 ) -> tuple[bool, list[str], dict[Path, str]]:
@@ -530,8 +506,8 @@ def renumber_citations(
                 return False, msgs + [f"ERROR: citation bijection mismatch ({old_ns} -> {new_ns}); aborting."], {}
         msgs.append(f"  BIJECTION VERIFIED: all {len(matches)} citation sites map to identical reference texts.")
 
-    # Sync --supp files using full_perm (skipping any Supplement with its own independent ## References!)
-    sync_targets: list[Path] = []
+    # Sync --supp and --archive files using full_perm (skipping any Supplement with its own independent ## References!)
+    sync_targets: list[tuple[Path, bool]] = []
     seen_sync: set[Path] = {draft_path.resolve()}
     if refs_path is not None:
         seen_sync.add(refs_path.resolve())
@@ -539,24 +515,29 @@ def renumber_citations(
         rp = p.resolve()
         if rp not in seen_sync:
             seen_sync.add(rp)
-            sync_targets.append(p)
+            sync_targets.append((p, False))
+    for p in (archive_paths or []):
+        rp = p.resolve()
+        if rp not in seen_sync:
+            seen_sync.add(rp)
+            sync_targets.append((p, True))
 
     pending_map: dict[Path, str] = {draft_path.resolve(): new_draft_text}
     if refs_path is not None and new_refs_text is not None:
         pending_map[refs_path.resolve()] = new_refs_text
-    for cp in sync_targets:
+    for cp, is_arch in sync_targets:
         c_txt = _get(cp)
         c_emb = _find_embedded_refs_span(c_txt)
-        if c_emb is not None:
+        if not is_arch and c_emb is not None:
             msgs.append(
                 f"  SKIPPED citation sync for {cp.name}: independent ## References detected "
                 f"(preventing Main-Text bibliography cross-contamination)."
             )
             continue
-        c_new, _ = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=None)
+        c_new, _ = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=c_emb if is_arch else None)
         if c_new != c_txt:
             pending_map[cp.resolve()] = c_new
-            msgs.append(f"  Companion synced: {cp.name}")
+            msgs.append(f"  {'Archive' if is_arch else 'Companion'} synced: {cp.name}")
 
     if commit:
         if dry_run:
@@ -678,28 +659,26 @@ def _format_note_list(pairs: list[tuple[str, int]], orig_spec: str) -> str:
         return f"{uniq[0][0]}{uniq[0][1]} and {uniq[1][0]}{uniq[1][1]}"
     # Compress consecutive runs of 3+
     runs: list[str] = []
+
+    def flush_note_run(st_sf: str, st_n: int, prev_sf: str, prev_n: int) -> None:
+        if prev_n - st_n >= 2:
+            runs.append(f"{st_sf}{st_n}{dash}{prev_sf}{prev_n}")
+        elif prev_n == st_n + 1:
+            runs.append(f"{st_sf}{st_n}")
+            runs.append(f"{prev_sf}{prev_n}")
+        else:
+            runs.append(f"{st_sf}{st_n}")
+
     st_sf, st_n = uniq[0]
     prev_sf, prev_n = uniq[0]
     for sf, n in uniq[1:]:
         if n == prev_n + 1 and sf == prev_sf:
             prev_sf, prev_n = sf, n
         else:
-            if prev_n - st_n >= 2:
-                runs.append(f"{st_sf}{st_n}{dash}{prev_sf}{prev_n}")
-            elif prev_n == st_n + 1:
-                runs.append(f"{st_sf}{st_n}")
-                runs.append(f"{prev_sf}{prev_n}")
-            else:
-                runs.append(f"{st_sf}{st_n}")
+            flush_note_run(st_sf, st_n, prev_sf, prev_n)
             st_sf, st_n = sf, n
             prev_sf, prev_n = sf, n
-    if prev_n - st_n >= 2:
-        runs.append(f"{st_sf}{st_n}{dash}{prev_sf}{prev_n}")
-    elif prev_n == st_n + 1:
-        runs.append(f"{st_sf}{st_n}")
-        runs.append(f"{prev_sf}{prev_n}")
-    else:
-        runs.append(f"{st_sf}{st_n}")
+    flush_note_run(st_sf, st_n, prev_sf, prev_n)
 
     if len(runs) == 1:
         return runs[0]
@@ -708,6 +687,17 @@ def _format_note_list(pairs: list[tuple[str, int]], orig_spec: str) -> str:
             return f"{runs[0]} and {runs[1]}"
         return ", ".join(runs[:-1]) + f", and {runs[-1]}"
     return ", ".join(runs)
+
+
+def _replace_note_spec(
+    orig_full: str,
+    spec: str,
+    pairs: list[tuple[str, int]],
+    perm: dict[tuple[str, int], tuple[str, int]],
+) -> str:
+    new_spec = _format_note_list([perm.get(p, p) for p in pairs], spec)
+    spec_pos = orig_full.rfind(spec)
+    return orig_full if spec_pos == -1 else (orig_full[:spec_pos] + new_spec + orig_full[spec_pos + len(spec) :])
 
 
 def _rewrite_supp_notes_in_text(
@@ -720,18 +710,9 @@ def _rewrite_supp_notes_in_text(
         return text
     parts: list[str] = []
     last = 0
-    for st, en, prefix, spec, pairs in hits:
-        orig_full = text[st:en]
-        # Replace ONLY the trailing spec substring inside orig_full so spacing/prefix stay exact
-        mapped = [perm.get(p, p) for p in pairs]
-        new_spec = _format_note_list(mapped, spec)
-        spec_pos = orig_full.rfind(spec)
-        if spec_pos == -1:
-            replacement = orig_full
-        else:
-            replacement = orig_full[:spec_pos] + new_spec + orig_full[spec_pos + len(spec) :]
+    for st, en, _prefix, spec, pairs in hits:
         parts.append(text[last:st])
-        parts.append(replacement)
+        parts.append(_replace_note_spec(text[st:en], spec, pairs, perm))
         last = en
     parts.append(text[last:])
     return "".join(parts)
@@ -779,12 +760,7 @@ def _rewrite_and_reorder_supp_note_blocks(
     for st, en, _prefix, spec, pairs in body_hits:
         if any(hst <= st < hen for hst, hen in heading_spans):
             continue
-        orig_full = work_text[st:en]
-        mapped = [perm.get(p, p) for p in pairs]
-        new_spec = _format_note_list(mapped, spec)
-        spec_pos = orig_full.rfind(spec)
-        replacement = orig_full if spec_pos == -1 else (orig_full[:spec_pos] + new_spec + orig_full[spec_pos + len(spec) :])
-        all_repls.append((st, en, replacement))
+        all_repls.append((st, en, _replace_note_spec(work_text[st:en], spec, pairs, perm)))
 
     all_repls.sort(key=lambda x: x[0])
     if all_repls:
@@ -863,6 +839,7 @@ def renumber_supp_notes(
     draft_path: Path,
     supp_paths: list[Path],
     dry_run: bool,
+    archive_paths: list[Path] | None = None,
     staged_texts: dict[Path, str] | None = None,
     commit: bool = True,
 ) -> tuple[bool, list[str], dict[Path, str]]:
@@ -935,9 +912,13 @@ def renumber_supp_notes(
     new_note_bodies: dict[tuple[str, int], str] = {}
     for sp in supp_paths:
         s_old = _get(sp)
-        first_h2_m = re.search(r"(?m)^##\s+", s_old)
-        if first_h2_m:
-            pre_txt = s_old[: first_h2_m.start()]
+        s_lines = s_old.splitlines(keepends=True)
+        first_h2_idx = next(
+            (idx for idx, _r, s in ps.iter_markdown_lines(s_lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True) if re.match(r"^##\s+", s)),
+            None,
+        )
+        if first_h2_idx is not None:
+            pre_txt = "".join(s_lines[:first_h2_idx])
             if _iter_supp_note_xref_matches(pre_txt):
                 msgs.append(
                     f"  ADVISORY [{sp.name}]: preamble/TOC references Supplementary Note(s); "
@@ -952,6 +933,14 @@ def renumber_supp_notes(
             if k in new_note_bodies:
                 return False, msgs + [f"ERROR: Supplementary Note collision produced duplicate Note {k[0]}{k[1]}; aborting."], {}
             new_note_bodies[k] = v
+
+    # Sync inline Supplementary Note xrefs inside --archive files (never treating archive headings as live Note definitions)
+    for apath in (archive_paths or []):
+        a_old = _get(apath)
+        a_new = _rewrite_supp_notes_in_text(a_old, perm)
+        if a_new != a_old:
+            pending_map[apath.resolve()] = a_new
+            msgs.append(f"  Archive inline Note refs synced: {apath.name}")
 
     # Mandatory Note-body bijection self-test!
     if old_note_bodies:
@@ -984,6 +973,7 @@ def main() -> int:
     ap.add_argument("--draft", required=True, help="Main manuscript draft path")
     ap.add_argument("--refs", default=None, help="External REFERENCES.md path (omit if references are embedded in draft)")
     ap.add_argument("--supp", action="append", default=[], help="Companion supplementary file(s)")
+    ap.add_argument("--archive", action="append", default=[], help="Optional non-submitted archive file(s) (e.g. CUT_FINDINGS.md) whose inline citations/Note refs should stay synced")
     ap.add_argument("--renumber-citations", action="store_true", help="Renumber numeric citations [1]..[N] + reference list")
     ap.add_argument("--renumber-supp-notes", action="store_true", help="Renumber Supplementary Note 1..N in Main-Text order")
     ap.add_argument("--flatten-ref-headings", action="store_true", help="Allow flattening thematic H2/H3 subheadings inside REFERENCES.md")
@@ -997,6 +987,7 @@ def main() -> int:
     draft_path = Path(args.draft).resolve()
     refs_path = Path(args.refs).resolve() if args.refs else None
     supp_paths = [Path(p).resolve() for p in args.supp]
+    archive_paths = [Path(p).resolve() for p in args.archive]
 
     # Compute & validate ALL requested passes in memory BEFORE writing anything atomically!
     combined_writes: dict[Path, str] = {}
@@ -1008,6 +999,7 @@ def main() -> int:
             dry_run=args.dry_run,
             flatten_ref_headings=args.flatten_ref_headings,
             allow_no_refs_file=args.allow_no_refs_file,
+            archive_paths=archive_paths,
             staged_texts=combined_writes,
             commit=False,
         )
@@ -1022,6 +1014,7 @@ def main() -> int:
             draft_path,
             supp_paths,
             dry_run=args.dry_run,
+            archive_paths=archive_paths,
             staged_texts=combined_writes,
             commit=False,
         )

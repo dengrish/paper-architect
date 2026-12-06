@@ -35,7 +35,7 @@ import sys
 from pathlib import Path
 
 CODE_FENCE_RE = re.compile(
-    r"^[ \t]*(`{3,})[^`\n]*\r?\n.*?(?:^[ \t]*\1`*[ \t]*\r?$|\Z)|^[ \t]*(~{3,})[^\n]*\r?\n.*?(?:^[ \t]*\2~*[ \t]*\r?$|\Z)",
+    r"^ {0,3}(`{3,})[^`\n]*\r?\n.*?(?:^ {0,3}\1`*[ \t]*\r?$|\Z)|^ {0,3}(~{3,})[^\n]*\r?\n.*?(?:^ {0,3}\2~*[ \t]*\r?$|\Z)",
     re.DOTALL | re.MULTILINE,
 )
 MD_IMAGE_RE = re.compile(r"!\[[^\[\]\n]*\]\((?:[^()\n]|\([^()\n]*\))*\)")
@@ -211,7 +211,7 @@ _XREF_LEAD = r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)(?<![A-Za-z0-9
 XREF_PLURAL_RE = re.compile(
     rf"{_XREF_LEAD}("
     rf"Extended{_XWS}Data{_XWS}(?:Figs\.?|Figures|Tables)"
-    rf"|Supplementary{_XWS}(?:Figs\.?|Figures|Tables|Notes)"
+    rf"|(?:Supplementary|Supporting){_XWS}(?:Figs\.?|Figures|Tables|Notes)"
     rf"|Supp\.?{_XWS_OPT}(?:Figs\.?|Figures|Tables|Notes)"
     r"|Figs\.?|Figures|Tables"
     rf"){_XWS_OPT}"
@@ -221,14 +221,14 @@ XREF_SINGULAR_RE = re.compile(
     rf"{_XREF_LEAD}(?:"
     r"("
     rf"Extended{_XWS}Data{_XWS}(?:Fig\.?|Figure)"
-    rf"|Supplementary{_XWS}(?:Fig\.?|Figure)"
+    rf"|(?:Supplementary|Supporting){_XWS}(?:Fig\.?|Figure)"
     rf"|Supp\.?{_XWS_OPT}(?:Fig\.?|Figure)"
     r"|Fig\.?|Figure"
     rf"){_XWS_OPT}"
     rf"({_XITEM}{_XSINGULAR_FIG_TAIL})"
     r"|("
     rf"Extended{_XWS}Data{_XWS}Table"
-    rf"|Supplementary{_XWS}(?:Table|Note)"
+    rf"|(?:Supplementary|Supporting){_XWS}(?:Table|Note)"
     rf"|Supp\.?{_XWS_OPT}(?:Table|Note)"
     r"|Table"
     rf"){_XWS_OPT}"
@@ -368,10 +368,24 @@ def load_text(spec: str) -> str:
 
 
 def strip_yaml_frontmatter(text: str) -> str:
-    """Replace leading YAML frontmatter and HTML comments with matching newlines so 1-based line numbers stay exact."""
+    """Replace leading YAML frontmatter and HTML comments (outside code fences/inline code) with matching newlines so 1-based line numbers stay exact."""
     t = text[1:] if text.startswith("\ufeff") else text
     t = YAML_FRONTMATTER_RE.sub(lambda m: "\n" * m.group(0).count("\n"), t, count=1)
-    return HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), t)
+    if "<!--" not in t:
+        return t
+    scan = CODE_FENCE_RE.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)), t)
+    scan = _mask_inline_code(scan, " ", preserve_len=True)
+    spans = [(m.start(), m.end()) for m in HTML_COMMENT_RE.finditer(scan)]
+    if not spans:
+        return t
+    parts: list[str] = []
+    last = 0
+    for st, en in spans:
+        parts.append(t[last:st])
+        parts.append("\n" * t[st:en].count("\n"))
+        last = en
+    parts.append(t[last:])
+    return "".join(parts)
 
 
 def strip_non_prose(text: str) -> str:
@@ -409,57 +423,55 @@ def _fence_toggle(s: str, fence_char: str | None) -> tuple[bool, str | None]:
     return (False, fence_char)
 
 
-def strip_references_section(text: str) -> str:
-    """Mask embedded References / Bibliography sections (#/##/###) with empty lines to preserve 1-based line numbers."""
-    out: list[str] = []
-    skip_level: int | None = None
+def _update_skip_level(ln: str, skip_level: int | None, skip_heading_re: re.Pattern[str]) -> tuple[bool, int | None]:
+    """Check if `ln` is an H1–H3 heading and update non-body `skip_level`; returns (is_h1_to_h3, new_skip_level)."""
+    m = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
+    if not m:
+        return False, skip_level
+    lvl = len(m.group(1))
+    sec = _clean_heading_text(m.group(2))
+    if skip_level is not None and lvl > skip_level:
+        return True, skip_level
+    if (lvl >= 2 and skip_heading_re.match(sec)) or (lvl == 1 and REFERENCES_HEADING_RE.match(sec)):
+        return True, lvl
+    if skip_level is not None and lvl <= skip_level:
+        return True, None
+    return True, skip_level
+
+
+def _scan_references_lines(text: str, stop_after_first: bool = False) -> list[tuple[str, bool]]:
+    """Classify each line of `text` as `(line, in_references_section)` respecting CommonMark code fences."""
+    tagged: list[tuple[str, bool]] = []
+    ref_level: int | None = None
     fence_char: str | None = None
     for ln in text.splitlines(keepends=True):
-        s = ln.strip()
-        is_fence, fence_char = _fence_toggle(s, fence_char)
-        if is_fence:
-            out.append("\n" if (skip_level is not None and ln.endswith("\n")) else ("" if skip_level is not None else ln))
-            continue
-        if fence_char is None:
+        is_fence, fence_char = _fence_toggle(ln, fence_char)
+        if not is_fence and fence_char is None:
             m = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
             if m:
                 lvl = len(m.group(1))
                 sec = _clean_heading_text(m.group(2))
-                if skip_level is not None and lvl <= skip_level:
-                    skip_level = None
-                if skip_level is None and REFERENCES_HEADING_RE.match(sec):
-                    skip_level = lvl
-        if skip_level is not None:
-            out.append("\n" if ln.endswith("\n") else "")
-        else:
-            out.append(ln)
-    return "".join(out)
+                if ref_level is not None and lvl <= ref_level:
+                    if stop_after_first:
+                        break
+                    ref_level = None
+                if ref_level is None and REFERENCES_HEADING_RE.match(sec):
+                    ref_level = lvl
+        tagged.append((ln, ref_level is not None))
+    return tagged
+
+
+def strip_references_section(text: str) -> str:
+    """Mask embedded References / Bibliography sections (#/##/###) with empty lines to preserve 1-based line numbers."""
+    return "".join(
+        ("\n" if ln.endswith("\n") else "") if in_ref else ln
+        for ln, in_ref in _scan_references_lines(text, stop_after_first=False)
+    )
 
 
 def _extract_embedded_refs_text(text: str) -> str | None:
     """Extract an embedded `#/##/### References` / `Bibliography` section if present, else None."""
-    clean = strip_yaml_frontmatter(text)
-    captured: list[str] = []
-    cap_level: int | None = None
-    fence_char: str | None = None
-    for ln in clean.splitlines(keepends=True):
-        s = ln.strip()
-        is_fence, fence_char = _fence_toggle(s, fence_char)
-        if is_fence:
-            if cap_level is not None:
-                captured.append(ln)
-            continue
-        if fence_char is None:
-            m = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
-            if m:
-                lvl = len(m.group(1))
-                sec = _clean_heading_text(m.group(2))
-                if cap_level is not None and lvl <= cap_level:
-                    break
-                if cap_level is None and REFERENCES_HEADING_RE.match(sec):
-                    cap_level = lvl
-        if cap_level is not None:
-            captured.append(ln)
+    captured = [ln for ln, in_ref in _scan_references_lines(strip_yaml_frontmatter(text), stop_after_first=True) if in_ref]
     return "".join(captured) if captured else None
 
 
@@ -520,7 +532,7 @@ def iter_paragraphs(
 
     for idx, ln in enumerate(clean.splitlines(), 1):
         s = ln.strip()
-        is_fence, fence_char = _fence_toggle(s, fence_char)
+        is_fence, fence_char = _fence_toggle(ln, fence_char)
         if is_fence:
             flush()
             continue
@@ -552,19 +564,11 @@ def iter_paragraphs(
                 buf.append(s)
             in_display_math = True
             continue
-        m = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
-        if m:
+        is_h, new_skip = _update_skip_level(ln, skip_level, skip_heading_re)
+        if is_h:
             flush()
             if body_only:
-                lvl = len(m.group(1))
-                sec = _clean_heading_text(m.group(2))
-                if skip_level is not None and lvl > skip_level:
-                    continue
-                if (lvl >= 2 and skip_heading_re.match(sec)) or (lvl == 1 and REFERENCES_HEADING_RE.match(sec)):
-                    skip_level = lvl
-                    continue
-                if skip_level is not None and lvl <= skip_level:
-                    skip_level = None
+                skip_level = new_skip
             continue
         if s.startswith("#"):
             flush()
@@ -739,9 +743,9 @@ _XREF_ID_LIST = (
 )
 _STRUCTURAL_XREF_PART = (
     r"(?:see\s+)?(?:"
-    rf"(?:Extended\s+Data\s+|Supplementary\s+|Supp\.?\s*)?"
+    rf"(?:Extended\s+Data\s+|Supplementary\s+|Supporting\s+|Supp\.?\s*)?"
     rf"(?:Figs?\.?|Figures?|Tables?|Notes?|Data|Methods|Section|Refs?\.?)\s+{_XREF_ID_LIST}"
-    r"|(?:(?:Online|Supplementary|Supp\.?)\s+)?Methods\b"
+    r"|(?:(?:Online|Supplementary|Supporting|Supp\.?)\s+)?Methods\b"
     r")"
 )
 _STRUCTURAL_XREF_RE = re.compile(
@@ -812,7 +816,7 @@ def _heading_map(text: str) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     fence_char: str | None = None
     for idx, ln in enumerate(clean.splitlines(), 1):
-        is_fence, fence_char = _fence_toggle(ln.strip(), fence_char)
+        is_fence, fence_char = _fence_toggle(ln, fence_char)
         if is_fence or fence_char is not None:
             continue
         m = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
@@ -1011,32 +1015,49 @@ def check_citations(
     added = sorted(new_seen - old_seen)
     renumbered_bijection_ok: bool | None = None
 
+    def _norm_ref(body: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", body.lower()).strip()
+
     eff_old_refs = old_refs_text if old_refs_text is not None else _extract_embedded_refs_text(old_text)
     eff_new_refs = refs_text if refs_text is not None else _extract_embedded_refs_text(new_text)
     old_ref_map = _extract_ref_entry_map(eff_old_refs) if eff_old_refs else {}
     new_ref_map = _extract_ref_entry_map(eff_new_refs) if eff_new_refs else {}
-    # Only invoke reference-body bijection to rescue raw ID drops (never turn in-place formatting edits into drops!)
-    if raw_dropped and old_ref_map and new_ref_map and all(n in old_ref_map for n in old_seen):
+    # Verify reference-body bijection across ALL old cited refs (not just `raw_dropped`) so
+    # deleting `[2]` and compacting `[1, 3] -> [1, 2]` cannot silently mask a dropped citation,
+    # while still allowing in-place formatting/typo edits that do not permute slots.
+    if old_ref_map and new_ref_map and all(n in old_ref_map for n in old_seen):
+        old_norm_to_ids: dict[str, set[int]] = {}
+        for oid, obody in old_ref_map.items():
+            old_norm_to_ids.setdefault(_norm_ref(obody), set()).add(oid)
         new_cited_bodies = {new_ref_map[n] for n in new_seen if n in new_ref_map}
-        new_cited_norm = {re.sub(r"[^a-z0-9]+", " ", b.lower()).strip() for b in new_cited_bodies}
-        dropped_by_body = sorted(
-            n for n in raw_dropped
-            if old_ref_map[n] not in new_cited_bodies
-            and re.sub(r"[^a-z0-9]+", " ", old_ref_map[n].lower()).strip() not in new_cited_norm
-        )
+        new_cited_norm = {_norm_ref(b) for b in new_cited_bodies}
+        dropped_by_body: list[int] = []
+        for n in sorted(old_seen):
+            obody = old_ref_map[n]
+            onorm = _norm_ref(obody)
+            if obody in new_cited_bodies or onorm in new_cited_norm:
+                continue
+            # If slot `n` is still cited and NOT occupied by a DIFFERENT old entry, treat as in-place edit
+            if n in new_seen and n in new_ref_map:
+                slot_norm = _norm_ref(new_ref_map[n])
+                if not (old_norm_to_ids.get(slot_norm, set()) - {n}):
+                    continue
+            dropped_by_body.append(n)
         dropped = dropped_by_body
-        renumbered_bijection_ok = len(dropped_by_body) == 0
+        if raw_dropped or dropped_by_body:
+            renumbered_bijection_ok = len(dropped_by_body) == 0
 
     archived_in_cut: list[int] = []
     if dropped and archive_text:
         arch_cites = set(parse_citations(archive_text))
-        arch_norm = re.sub(r"[^a-z0-9]+", " ", archive_text.lower()).strip()
+        arch_norm = _norm_ref(archive_text)
+        arch_new_norms = {_norm_ref(new_ref_map[aid]) for aid in arch_cites if aid in new_ref_map}
         still_dropped: list[int] = []
         for n in dropped:
             in_arch = n in arch_cites
             if not in_arch and n in old_ref_map:
-                ref_norm = re.sub(r"[^a-z0-9]+", " ", old_ref_map[n].lower()).strip()
-                if len(ref_norm) >= 16 and ref_norm in arch_norm:
+                ref_norm = _norm_ref(old_ref_map[n])
+                if ref_norm in arch_new_norms or (len(ref_norm) >= 16 and ref_norm in arch_norm):
                     in_arch = True
             if in_arch:
                 archived_in_cut.append(n)
@@ -1079,11 +1100,11 @@ def canonical_xref_prefix(prefix: str) -> str:
         return "Extended Data Table"
     if low.startswith("extended data"):
         return "Extended Data Fig."
-    if low.startswith("supplementary fig") or re.match(r"^supp\.?\s*fig", low):
+    if low.startswith(("supplementary fig", "supporting fig")) or re.match(r"^supp\.?\s*fig", low):
         return "Supplementary Fig."
-    if low.startswith("supplementary table") or re.match(r"^supp\.?\s*table", low):
+    if low.startswith(("supplementary table", "supporting table")) or re.match(r"^supp\.?\s*table", low):
         return "Supplementary Table"
-    if low.startswith("supplementary note") or re.match(r"^supp\.?\s*note", low):
+    if low.startswith(("supplementary note", "supporting note")) or re.match(r"^supp\.?\s*note", low):
         return "Supplementary Note"
     if low.startswith("table"):
         return "Table"
@@ -1246,20 +1267,10 @@ def extract_xref_bases(text: str, strip_inline_code: bool = True) -> set[str]:
     if strip_inline_code:
         clean = _mask_inline_code(clean, " ")
     bases: set[str] = set()
-    # Match plural multi-number specs first, masking them so singular regex doesn't re-match inside them
     for chunk in _split_heading_isolated_chunks(clean):
-        occupied: list[tuple[int, int]] = []
-        for m in XREF_PLURAL_RE.finditer(chunk):
-            occupied.append((m.start(), m.end()))
-            pref, spec = _xref_match_parts(m)
-            _add_xref_spec(bases, canonical_xref_prefix(pref), spec)
-        occ_starts = [s for s, _ in occupied]
-        for m in XREF_SINGULAR_RE.finditer(chunk):
-            idx = bisect_right(occ_starts, m.start()) - 1
-            if idx >= 0 and m.start() < occupied[idx][1]:
-                continue
-            pref, spec = _xref_match_parts(m)
-            _add_xref_spec(bases, canonical_xref_prefix(pref), spec)
+        for pref, nums in _extract_ordered_xrefs_from_text(chunk).items():
+            for num in nums:
+                bases.add(f"{pref} {num}")
     return bases
 
 
@@ -1337,7 +1348,7 @@ def _extract_defined_supp_targets(supp_text: str) -> set[str]:
     fence_char: str | None = None
     for ln in clean.splitlines():
         s = ln.strip()
-        is_fence, fence_char = _fence_toggle(s, fence_char)
+        is_fence, fence_char = _fence_toggle(ln, fence_char)
         if is_fence or fence_char is not None or not s:
             continue
         mh = re.match(r"^(#{1,6})\s+(.+?)\s*$", s)
@@ -1416,7 +1427,7 @@ def _extract_supp_note_body_map(supp: list[tuple[str, str]] | str) -> dict[str, 
         note_blocks: list[tuple[int, int, str, str]] = []
         for idx, raw in enumerate(lines):
             s = raw.rstrip("\r\n")
-            toggled, fence_char = _fence_toggle(s.strip(), fence_char)
+            toggled, fence_char = _fence_toggle(s, fence_char)
             if toggled or fence_char is not None:
                 continue
             mh = re.match(r"^(#{1,6})\s+", s)
@@ -1535,8 +1546,21 @@ def check_xrefs(
     archived_xrefs: list[str] = []
     if dropped_bases and archive_text:
         arch_bases = extract_xref_bases(archive_text)
-        archived_xrefs = [x for x in dropped_bases if x in arch_bases]
-        dropped_bases = [x for x in dropped_bases if x not in arch_bases]
+        still_dropped: list[str] = []
+        for x in dropped_bases:
+            in_arch = x in arch_bases
+            # Also reconcile Supplementary Notes that were synced in CUT_FINDINGS.md after --renumber-supp-notes
+            if not in_arch and x.startswith("Supplementary Note ") and x in old_note_map and new_note_map:
+                in_arch = any(
+                    ax in new_note_map and any(_supp_note_fp_matches(old_note_map[x], new_note_map[ax], lvl) for lvl in (0, 1, 2))
+                    for ax in arch_bases
+                    if ax.startswith("Supplementary Note ")
+                )
+            if in_arch:
+                archived_xrefs.append(x)
+            else:
+                still_dropped.append(x)
+        dropped_bases = still_dropped
     if old_supp_is_new:
         old_missing = find_missing_supp_targets(old_bases, supp_text)
         old_had_figs = False
@@ -1827,7 +1851,7 @@ def check_template_tokens(
         new_all = new_draft
         dropped = sorted(set(old_all.keys()) - set(new_all.keys()))
         allowed_old = set(old_all.keys()) | set(old_arch_toks.keys())
-        novel = sorted(set(new_all.keys()) - allowed_old) if allowed_old else []
+        novel = sorted((set(new_all.keys()) | set(arch_toks.keys())) - allowed_old) if allowed_old else []
     else:
         old_all = Counter(old_draft)
         for _, txt in (old_supp_files or []):
@@ -1841,7 +1865,7 @@ def check_template_tokens(
         new_draft_struct = {t for t in new_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
         dropped = sorted(dropped_set | (old_draft_struct - new_draft_struct))
         allowed_old = set(old_all.keys()) | set(old_arch_toks.keys())
-        novel = sorted(set(new_all.keys()) - allowed_old) if allowed_old else []
+        novel = sorted((set(new_all.keys()) | set(arch_toks.keys())) - allowed_old) if allowed_old else []
 
     archived_in_cut = [t for t in dropped if t in arch_toks]
     dropped = [t for t in dropped if t not in arch_toks]
@@ -1856,6 +1880,52 @@ def check_template_tokens(
         "archived_in_cut": archived_in_cut,
         "novel_tokens": novel,
     }
+
+
+_UNDEF_ACR_ALLOWLIST = UNIVERSAL_COMPBIO_ACRONYMS | frozenset({
+    "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII",
+    "ATP", "ADP", "AMP", "GTP", "GDP", "GMP", "NAD", "NADH", "NADP", "FAD",
+    "PBS", "EDTA", "SDS", "PAGE", "DMSO", "DTT", "BSA", "HEPES", "TRIS",
+    "NCBI", "EMBL", "EBI", "NIH", "NSF", "ERC", "DOE", "DARPA", "WHO", "FDA", "CDC",
+    "GPL", "MIT", "BSD", "CC", "HTTP", "HTTPS", "SSH", "SQL", "XML", "HTML", "YAML",
+    "ANOVA", "MANOVA", "AIC", "BIC", "MSE", "RMSE", "MAE", "MAP", "MLE", "MAPK",
+    "SVM", "KNN", "PCA", "ICA", "SVD", "FFT", "ROC", "PRC", "TPR", "FPR", "MCC",
+    "GFP", "RFP", "YFP", "CFP", "DAPI", "FITC", "Cy3", "Cy5", "HRP", "IgG", "IgM",
+    "PFAM", "KEGG", "GO", "COG", "EC", "PDB", "UniProt", "RefSeq", "GenBank", "SRA", "GEO", "ENA",
+    "CPU", "GPU", "TPU", "SSD", "HDD", "RAM", "VRAM", "FLOP", "FLOPS", "POSIX",
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    "NS", "NA", "ND", "NR", "SD", "SE", "SEM", "IQR", "CI", "PI", "OR", "RR", "HR",
+    "FIG", "FIGS", "ED", "SI", "SUPP", "REF", "REFS", "TAB", "EQ", "EQS",
+    "ALL", "ANY", "NOT", "AND", "THE", "FOR", "YES", "NEW", "OLD", "MAX", "MIN", "AVG", "STD", "SUM",
+    "PASS", "FAIL", "WARN", "NOTE", "TODO", "TBD", "FIXME", "CHECK", "MAIN",
+    "AUTHOR", "ADVISORY", "INTERNAL", "CONTRADICTION", "BLOCKER", "MAJOR", "MINOR",
+    "IMPROVED", "NEUTRAL", "REGRESSED", "SENT", "RECEIVED", "LEDGER",
+    "STAR", "CARS", "FAIR", "DOME", "CONSORT", "PRISMA", "ARRIVE", "STROBE", "TRIPOD",
+    "PHAGE", "HOST", "TEST", "DATA", "CODE", "FILE", "LINE", "SIZE", "TYPE", "NAME",
+})
+
+
+def extract_undefined_acronyms(text: str, defs: dict[str, int]) -> list[dict]:
+    """Flag bare all-caps 3–6 letter acronyms in body prose never parenthetically defined (advisory only)."""
+    def_variants: set[str] = set()
+    for a in defs:
+        def_variants.update(acr_usage_variants(a))
+    body_text = "\n\n".join(p for _, p in body_lines_with_numbers(text))
+    if not body_text:
+        return []
+    clean = _mask_inline_code(BARE_URL_RE.sub(" ", MD_LINK_TEXT_RE.sub(r"\1", body_text)), " ")
+    # Exclude tokens inside `[AUTHOR ADVISORY...]` markers and capitalized section-header words
+    clean = re.sub(r"\[AUTHOR\s+ADVISORY[^\]]*\]", " ", clean)
+    counts: Counter[str] = Counter()
+    for m in re.finditer(r"(?<![A-Za-z0-9_\-])([A-Z]{3,6}s?)(?![A-Za-z0-9_\-])", clean):
+        tok = m.group(1)
+        base = tok[:-1] if (tok.endswith("s") and len(tok) >= 4) else tok
+        if base in _UNDEF_ACR_ALLOWLIST or tok in _UNDEF_ACR_ALLOWLIST:
+            continue
+        if tok in def_variants or base in def_variants:
+            continue
+        counts[base] += 1
+    return [{"acronym": acr, "uses": cnt} for acr, cnt in sorted(counts.items(), key=lambda x: (-x[1], x[0]))]
 
 
 def check_acronyms(old_text: str, new_text: str) -> dict:
@@ -1877,6 +1947,7 @@ def check_acronyms(old_text: str, new_text: str) -> dict:
     old_used_before = find_used_before_defined(old_text, old_defs)
     used_before = find_used_before_defined(new_text, new_defs)
     one_offs = extract_one_off_acronyms(new_text, new_defs)
+    undef_acros = extract_undefined_acronyms(new_text, new_defs)
 
     return {
         "old_defined_count": len(old_defs),
@@ -1885,6 +1956,7 @@ def check_acronyms(old_text: str, new_text: str) -> dict:
         "old_used_before_defined": old_used_before,
         "used_before_defined": used_before,
         "one_off_acronyms": one_offs,
+        "undefined_acronyms": undef_acros,
     }
 
 
@@ -2278,7 +2350,7 @@ def _iter_gfm_tables(text: str) -> list[tuple[tuple[int, str], tuple[int, str], 
 
     for idx, ln in enumerate(clean.splitlines(), 1):
         s = ln.strip()
-        is_fence, fence_char = _fence_toggle(s, fence_char)
+        is_fence, fence_char = _fence_toggle(ln, fence_char)
         if is_fence or fence_char is not None:
             flush_tbl()
             pending_header = None
@@ -2477,79 +2549,60 @@ def count_prose_spelling(word: str, prose: str) -> int:
     return count
 
 
-def count_em_dashes_prose(text: str, body_only: bool = False) -> tuple[int, list[int]]:
-    clean = strip_references_section(strip_yaml_frontmatter(text))
-    total = 0
-    lines = []
+def _iter_prose_lines(
+    text: str,
+    body_only: bool = False,
+    skip_heading_re: re.Pattern[str] = NON_BODY_HEADING_RE,
+    skip_tables: bool = True,
+) -> list[tuple[int, str]]:
+    """Yield `(1-based line_no, raw_line)` outside code fences, fenced divs, non-body sections, and inline figure/caption blocks."""
+    out: list[tuple[int, str]] = []
     fence_char: str | None = None
     skip_level: int | None = None
     in_fenced_div = False
     in_inline_non_body = False
     in_para = False
     in_blockquote = False
-    for i, ln in enumerate(clean.splitlines(), 1):
+
+    def reset_para() -> None:
+        nonlocal in_inline_non_body, in_para, in_blockquote
+        in_inline_non_body = False
+        in_para = False
+        in_blockquote = False
+
+    for i, ln in enumerate(text.splitlines(), 1):
         s_strip = ln.strip()
-        s = ln.lstrip()
-        is_fence, fence_char = _fence_toggle(s_strip, fence_char)
-        if is_fence:
-            in_inline_non_body = False
-            in_para = False
-            in_blockquote = False
+        is_fence, fence_char = _fence_toggle(ln, fence_char)
+        if is_fence or fence_char is not None:
+            reset_para()
             continue
-        if fence_char is not None:
-            continue
-        if s.startswith("|"):
-            in_inline_non_body = False
-            in_para = False
-            in_blockquote = False
+        if skip_tables and ln.lstrip().startswith("|"):
+            reset_para()
             continue
         if body_only:
             if not in_fenced_div and FENCED_DIV_OPEN_RE.match(s_strip):
                 in_fenced_div = True
-                in_inline_non_body = False
-                in_para = False
-                in_blockquote = False
+                reset_para()
                 continue
             if in_fenced_div:
                 if FENCED_DIV_CLOSE_RE.match(s_strip):
                     in_fenced_div = False
                 continue
-            mh = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
-            if mh:
-                in_inline_non_body = False
-                in_para = False
-                in_blockquote = False
-                lvl = len(mh.group(1))
-                sec = _clean_heading_text(mh.group(2))
-                if skip_level is not None and lvl > skip_level:
-                    continue
-                if (lvl >= 2 and NON_BODY_HEADING_RE.match(sec)) or (lvl == 1 and REFERENCES_HEADING_RE.match(sec)):
-                    skip_level = lvl
-                    continue
-                if skip_level is not None and lvl <= skip_level:
-                    skip_level = None
-                continue
-            if s_strip.startswith("#"):
-                in_inline_non_body = False
-                in_para = False
-                in_blockquote = False
+            is_h, skip_level = _update_skip_level(ln, skip_level, skip_heading_re)
+            if is_h or s_strip.startswith("#"):
+                reset_para()
                 continue
             if skip_level is not None:
                 continue
             if not s_strip or _HR_RE.match(s_strip) or MD_REF_DEF_RE.match(ln) or s_strip.startswith("!["):
-                in_inline_non_body = False
-                in_para = False
-                in_blockquote = False
+                reset_para()
                 continue
             if s_strip.startswith(">"):
                 if not in_blockquote:
-                    in_inline_non_body = False
-                    in_para = False
+                    reset_para()
                     in_blockquote = True
             elif in_blockquote:
-                in_inline_non_body = False
-                in_para = False
-                in_blockquote = False
+                reset_para()
             if LIST_ITEM_RE.match(ln):
                 in_inline_non_body = False
                 in_para = False
@@ -2561,6 +2614,15 @@ def count_em_dashes_prose(text: str, body_only: bool = False) -> tuple[int, list
             if in_inline_non_body:
                 continue
             in_para = True
+        out.append((i, ln))
+    return out
+
+
+def count_em_dashes_prose(text: str, body_only: bool = False) -> tuple[int, list[int]]:
+    clean = strip_references_section(strip_yaml_frontmatter(text))
+    total = 0
+    lines: list[int] = []
+    for i, ln in _iter_prose_lines(clean, body_only=body_only):
         c = _mask_inline_code(ln, "").count("—")
         if c:
             total += c
@@ -2595,22 +2657,11 @@ def check_hygiene(old_text: str, new_text: str, is_preflight: bool = False) -> d
     skip_hr_level: int | None = None
     for i, ln in enumerate(strip_yaml_frontmatter(new_text).splitlines(), 1):
         s = ln.strip()
-        is_fence, fence_char = _fence_toggle(s, fence_char)
-        if is_fence:
+        is_fence, fence_char = _fence_toggle(ln, fence_char)
+        if is_fence or fence_char is not None:
             continue
-        if fence_char is not None:
-            continue
-        mh = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
-        if mh:
-            lvl = len(mh.group(1))
-            sec = _clean_heading_text(mh.group(2))
-            if skip_hr_level is not None and lvl > skip_hr_level:
-                continue
-            if (lvl >= 2 and NON_BODY_HEADING_RE.match(sec)) or (lvl == 1 and REFERENCES_HEADING_RE.match(sec)):
-                skip_hr_level = lvl
-                continue
-            if skip_hr_level is not None and lvl <= skip_hr_level:
-                skip_hr_level = None
+        is_h, skip_hr_level = _update_skip_level(ln, skip_hr_level, NON_BODY_HEADING_RE)
+        if is_h:
             continue
         if skip_hr_level is None and _HR_RE.match(s):
             ai_hits.append({"line": i, "kind": "horizontal_rule", "match": s})
@@ -2790,7 +2841,8 @@ def main() -> int:
     _hmap = _heading_map(new_text)
     hyg["_first_heading"] = _hmap[0][1] if (len(_hmap) == 1) else ""
     supp_chk = check_supp_integrity(old_supp_files, supp_files)
-    archive_chk = check_supp_integrity(old_archive_files, archive_files) if archive_files else None
+    arch_baseline_files = (old_archive_files or []) + [("old_draft", old_text)] + (old_supp_source or [])
+    archive_chk = check_supp_integrity(arch_baseline_files, archive_files) if archive_files else None
     recs = preflight_recommendations(hyg, has_supp=bool(args.supp))
 
     blockers = []
@@ -2879,39 +2931,30 @@ def main() -> int:
         else:
             blockers.append(f"Malformed Markdown table rows on lines: {newly_tbl}")
 
-    supp_struct_unbal = [x for x in supp_chk["markup_unbalanced"] if not _is_emphasis_markup_issue(x)]
-    supp_new_struct_unbal = [x for x in supp_chk["new_markup_unbalanced"] if not _is_emphasis_markup_issue(x)]
-    supp_emph_unbal = [x for x in supp_chk["markup_unbalanced"] if _is_emphasis_markup_issue(x)]
-    supp_new_emph_unbal = [x for x in supp_chk["new_markup_unbalanced"] if _is_emphasis_markup_issue(x)]
-    if supp_struct_unbal:
-        if not args.preflight and supp_new_struct_unbal:
-            blockers.append(f"New unbalanced structural delimiters in --supp: {supp_new_struct_unbal}")
-        else:
-            preexisting.append(f"Unbalanced structural delimiters in --supp (pre-existing): {supp_struct_unbal}")
-    if supp_emph_unbal:
-        if not args.preflight and supp_new_emph_unbal:
-            warnings.append(f"Potential unbalanced emphasis markers in --supp (* / **; advisory — verify in Layer B): {supp_new_emph_unbal}")
-        else:
-            warnings.append(f"Potential unbalanced emphasis markers in --supp (* / **, pre-existing): {supp_emph_unbal}")
+    def _report_companion_integrity(chk: dict, label: str, strict_new_only: bool) -> None:
+        c_struct = [x for x in chk["markup_unbalanced"] if not _is_emphasis_markup_issue(x)]
+        c_new_struct = [x for x in chk["new_markup_unbalanced"] if not _is_emphasis_markup_issue(x)]
+        c_emph = [x for x in chk["markup_unbalanced"] if _is_emphasis_markup_issue(x)]
+        c_new_emph = [x for x in chk["new_markup_unbalanced"] if _is_emphasis_markup_issue(x)]
+        if c_struct:
+            if not args.preflight and c_new_struct:
+                blockers.append(f"New unbalanced structural delimiters in {label}: {c_new_struct}")
+            else:
+                preexisting.append(f"Unbalanced structural delimiters in {label} (pre-existing): {c_struct}")
+        if c_emph and not strict_new_only:
+            if not args.preflight and c_new_emph:
+                warnings.append(f"Potential unbalanced emphasis markers in {label} (* / **; advisory — verify in Layer B): {c_new_emph}")
+            else:
+                warnings.append(f"Potential unbalanced emphasis markers in {label} (* / **, pre-existing): {c_emph}")
+        if chk["malformed_tables"]:
+            if not args.preflight and chk["new_malformed_tables"]:
+                blockers.append(f"Malformed Markdown table rows in {label}: {chk['new_malformed_tables']}")
+            else:
+                preexisting.append(f"Malformed Markdown table rows in {label} (pre-existing): {chk['malformed_tables']}")
 
-    if supp_chk["malformed_tables"]:
-        if not args.preflight and supp_chk["new_malformed_tables"]:
-            blockers.append(f"New malformed Markdown table rows in --supp: {supp_chk['new_malformed_tables']}")
-        else:
-            preexisting.append(f"Malformed Markdown table rows in --supp (pre-existing): {supp_chk['malformed_tables']}")
-
+    _report_companion_integrity(supp_chk, "--supp", strict_new_only=False)
     if archive_chk is not None:
-        arch_struct_unbal = [x for x in archive_chk["markup_unbalanced"] if not _is_emphasis_markup_issue(x)]
-        arch_new_unbal = (
-            [x for x in archive_chk["new_markup_unbalanced"] if not _is_emphasis_markup_issue(x)]
-            if old_archive_files is not None
-            else arch_struct_unbal
-        )
-        if not args.preflight and arch_new_unbal:
-            blockers.append(f"Unbalanced structural delimiters in --archive: {arch_new_unbal}")
-        arch_new_tbl = archive_chk["new_malformed_tables"] if old_archive_files is not None else archive_chk["malformed_tables"]
-        if not args.preflight and arch_new_tbl:
-            blockers.append(f"Malformed Markdown table rows in --archive: {arch_new_tbl}")
+        _report_companion_integrity(archive_chk, "--archive", strict_new_only=True)
 
     if acros["lost_definitions_still_used"]:
         warnings.append(f"Acronyms defined in baseline but possibly undefined in final (advisory — verify in Layer B): {acros['lost_definitions_still_used']}")
@@ -2930,6 +2973,11 @@ def main() -> int:
         oo_slice = acros["one_off_acronyms"] if args.show_all else acros["one_off_acronyms"][:10]
         warnings.append(
             f"One-off/rare defined acronyms (<3 uses; consider spelling out to reduce cognitive load): {oo_slice}"
+        )
+    if acros.get("undefined_acronyms") and not args.section_check:
+        ud_slice = acros["undefined_acronyms"] if args.show_all else acros["undefined_acronyms"][:10]
+        warnings.append(
+            f"Bare uppercase acronyms without parenthetical definition in body prose (advisory): {ud_slice}"
         )
     if hyg["em_dashes_new"] > 0:
         non_body_em = hyg["em_dashes_new"] - hyg["em_dashes_body_new"]
@@ -2965,6 +3013,7 @@ def main() -> int:
         "acronyms": acros,
         "hygiene": hyg,
         "supp_integrity": supp_chk,
+        "archive_integrity": archive_chk,
     }
 
     if args.json:

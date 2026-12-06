@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -56,7 +57,15 @@ def write_utf8_exact(path: Path, text: str) -> None:
     path.write_bytes(text.encode("utf-8"))
 
 
-def atomic_write_bytes(path: Path, data: bytes, preserve_mode: bool = False) -> None:
+def load_json(path: Path) -> dict:
+    return json.loads(path.read_bytes().decode("utf-8"))
+
+
+def save_json_atomic(path: Path, data: dict) -> None:
+    atomic_write_bytes(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+
+
+def atomic_write_bytes(path: Path, data: bytes, preserve_mode: bool = True) -> None:
     """Atomically write bytes to `path` via temp file + fsync + os.replace with sane permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
     existed = path.exists()
@@ -69,11 +78,34 @@ def atomic_write_bytes(path: Path, data: bytes, preserve_mode: bool = False) -> 
             os.fsync(f.fileno())
         if existed and preserve_mode:
             shutil.copymode(path, tmp_p)
-        elif not existed and os.name != "nt":
-            os.chmod(tmp_p, 0o644)
+        elif os.name != "nt":
+            if existed:
+                shutil.copymode(path, tmp_p)
+            else:
+                os.chmod(tmp_p, 0o644)
         os.replace(tmp_p, path)
     except Exception:
         tmp_p.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_batch(writes: list[tuple[Path, bytes]], preserve_mode: bool = True) -> None:
+    """Write multiple files atomically with full rollback (restoring bytes or unlinking newly created files)."""
+    applied: list[tuple[Path, bytes | None]] = []
+    try:
+        for target, data in writes:
+            prev = target.read_bytes() if target.exists() else None
+            atomic_write_bytes(target, data, preserve_mode=preserve_mode)
+            applied.append((target, prev))
+    except Exception:
+        for target, prev in reversed(applied):
+            try:
+                if prev is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    atomic_write_bytes(target, prev, preserve_mode=preserve_mode)
+            except Exception:
+                pass
         raise
 
 
@@ -83,7 +115,7 @@ def file_lock(lock_path: Path, exclusive: bool = True) -> Iterator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+b") as lf:
         if os.name == "nt":
-            lf.seek(0)
+            lf.seek(0, os.SEEK_END)
             if lf.tell() == 0:
                 lf.write(b"0")
                 lf.flush()

@@ -79,9 +79,13 @@ TEMPLATE_FIG_LINE_RE = re.compile(
 
 read_utf8_exact = ps.read_utf8_exact
 write_utf8_exact = ps.write_utf8_exact
-sha256_bytes = ps.sha256_bytes
 sha256_file = ps.sha256_file
 _yaml_frontmatter_end_line = ps.yaml_frontmatter_end_line
+
+
+def _strip_closing_atx(text: str) -> str:
+    """Strip CommonMark optional closing ATX hashes (` ###`) without damaging trailing `C#`."""
+    return re.sub(r"(?:[ \t]+#+)?[ \t]*$", "", text.strip())
 
 
 def slugify(text: str, max_len: int = 36) -> str:
@@ -93,7 +97,7 @@ def slugify(text: str, max_len: int = 36) -> str:
 
 
 def classify_h2(heading: str) -> str:
-    raw = re.sub(r"\s+#+\s*$", "", heading.strip())
+    raw = _strip_closing_atx(heading)
     h = ci._clean_heading_text(raw)
     h = re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", h).strip()
     hl = h.lower()
@@ -109,7 +113,7 @@ def classify_h2(heading: str) -> str:
         return "methods"
     if re.match(r"^extended\s+data\s+tables?\b", hl):
         return "tables_ed"
-    if re.match(r"^extended\s+data(?:\s+(?:figure\s+legends?|figures?))?\b", hl):
+    if re.match(r"^extended\s+data(?:\s+(?:figure\s+legends?|figures?)\b|\s*$)", hl):
         return "figure_legends_ed"
     if re.match(r"^(?:main\s+)?figure\s+legends?\b|^figures?$", hl):
         return "figure_legends_main"
@@ -145,7 +149,7 @@ def scan_headings(lines: list[str], level: int, skip_yaml: bool = False) -> list
     for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=skip_yaml):
         m_h = pat.match(s)
         if m_h:
-            results.append((idx, re.sub(r"\s+#+\s*$", "", m_h.group(1).strip())))
+            results.append((idx, _strip_closing_atx(m_h.group(1))))
     return results
 
 
@@ -203,33 +207,56 @@ def split_legend_block(
     return chunks
 
 
-def raw_prose_stats(text: str) -> dict:
-    """Compute real word, sentence, max-sentence, >60w, and number stats for non-body sections."""
-    cleaned = ci.CODE_FENCE_RE.sub(" ", text)
-    cleaned = ci.HTML_COMMENT_RE.sub(" ", cleaned)
-    lines = [
-        ln.strip()
-        for ln in cleaned.splitlines()
-        if ln.strip() and not ln.lstrip().startswith("#") and not ci._HR_RE.match(ln.strip())
-    ]
-    joined = " ".join(lines)
+def raw_prose_stats(text: str, role: str = "") -> dict:
+    """Compute YAML/fence/comment-safe word, sentence, >60w, parenthetical, and number stats for non-body sections."""
+    raw_lines = text.splitlines()
+    paras: list[str] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        if buf:
+            paras.append(re.sub(r"\s+", " ", " ".join(buf)).strip())
+            buf.clear()
+
+    prev_idx: int | None = None
+    for idx, _raw, s_clean in ps.iter_markdown_lines(raw_lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+        if prev_idx is not None and idx != prev_idx + 1:
+            flush()
+        prev_idx = idx
+        s = s_clean.strip()
+        if not s or s.startswith("#") or ci._HR_RE.match(s) or (s.startswith("|") and s.endswith("|")):
+            flush()
+            continue
+        if ci.LIST_ITEM_RE.match(s_clean):
+            flush()
+            buf.append(s)
+            flush()
+            continue
+        buf.append(s)
+    flush()
+
+    joined = " ".join(paras)
     words = ci.count_words(joined)
+    track_prose_metrics = role in ("methods", "figure_legends_main", "figure_legends_ed", "")
     sents = 0
     nums = 0
+    content_parens = 0
     max_w = 0
     gt60 = 0
-    for ln in lines:
-        if ln.startswith("|") and ln.endswith("|"):
-            continue
-        for s in ci.split_sentences(ci.BARE_URL_RE.sub(" ", ci.MD_LINK_TEXT_RE.sub(r"\1", ln))):
+    for para in paras:
+        clean_p = ci.BARE_URL_RE.sub(" ", ci.MD_LINK_TEXT_RE.sub(r"\1", para))
+        for s in ci.split_sentences(clean_p):
             w = ci.count_words(s)
             if w > 0:
                 sents += 1
                 nums += ci._count_inline_numbers(s)
-                if w > max_w:
-                    max_w = w
-                if w > 60:
-                    gt60 += 1
+                if track_prose_metrics:
+                    all_p = re.findall(r"\(([^)]*)\)", s)
+                    content_parens += sum(1 for inner in all_p if not ci.is_structural_paren(inner))
+                    if w > max_w:
+                        max_w = w
+                    if w > 60:
+                        gt60 += 1
     return {
         "words": words,
         "sentences": sents,
@@ -237,6 +264,8 @@ def raw_prose_stats(text: str) -> dict:
         "sentences_gt_60w": gt60,
         "numbers": nums,
         "numbers_per_sentence": round(nums / max(sents, 1), 2) if sents else 0.0,
+        "content_parens": content_parens if track_prose_metrics else 0,
+        "parens_per_sentence": (round(content_parens / max(sents, 1), 2) if sents else 0.0) if track_prose_metrics else None,
     }
 
 
@@ -294,12 +323,22 @@ def _detect_sibling_template(draft_path: Path) -> str | None:
     return None
 
 
+def _detect_sibling_archive(draft_path: Path, archive_paths: list[Path]) -> str | None:
+    """Detect a pre-existing sibling CUT_FINDINGS.md not yet passed via --archive."""
+    loaded = {p.resolve() for p in archive_paths}
+    for cand in (draft_path.parent / "CUT_FINDINGS.md", draft_path.parent / "cut_findings.md"):
+        if cand.is_file() and cand.resolve() not in loaded:
+            return str(cand.resolve())
+    return None
+
+
 def section_metrics(text: str, role: str) -> dict:
     cites = sorted(set(ci.parse_citations(text)))
     xref_counts = _extract_xref_counts_no_quotes(text)
     xrefs = sorted(xref_counts.keys())
     acros = sorted(ci.extract_defined_acronyms(text).keys())
     tpl_tokens = sum(ci.extract_template_tokens(text).values())
+    ws_words = len(text.split())
     if role in ("abstract", "intro", "results", "discussion"):
         d = _safe_body_density(text, role)
         paras = _extract_prose_paragraphs(text)
@@ -311,6 +350,7 @@ def section_metrics(text: str, role: str) -> dict:
         )
         return {
             "words": d["body_words"],
+            "ws_words": ws_words,
             "paragraphs": len(paras),
             "max_paragraph_words": max_para_w,
             "sentences": d["body_sentences"],
@@ -329,9 +369,10 @@ def section_metrics(text: str, role: str) -> dict:
             "xref_counts": xref_counts,
             "acronyms_defined": acros,
         }
-    rs = raw_prose_stats(text)
+    rs = raw_prose_stats(text, role=role)
     return {
         "words": rs["words"],
+        "ws_words": ws_words,
         "paragraphs": 0,
         "max_paragraph_words": 0,
         "sentences": rs["sentences"],
@@ -340,8 +381,8 @@ def section_metrics(text: str, role: str) -> dict:
         "sentences_gt_60w": rs["sentences_gt_60w"],
         "numbers": rs["numbers"],
         "numbers_per_sentence": rs["numbers_per_sentence"],
-        "content_parens": 0,
-        "parens_per_sentence": 0.0,
+        "content_parens": rs["content_parens"],
+        "parens_per_sentence": rs["parens_per_sentence"],
         "dense_triggers": 0,
         "crowded": False,
         "template_tokens": tpl_tokens,
@@ -370,7 +411,10 @@ def slice_figure_spec(spec_path: Path, ctx_dir: Path) -> dict[str, str]:
     fig_map: dict[str, str] = {}
 
     markers: list[tuple[int, str]] = []
+    h2_lines: list[int] = []
     for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=False):
+        if H2_RE.match(s):
+            h2_lines.append(idx)
         m_main = FIGSPEC_MAIN_RE.match(s)
         if m_main:
             markers.append((idx, f"Fig. {m_main.group(1)}"))
@@ -385,19 +429,14 @@ def slice_figure_spec(spec_path: Path, ctx_dir: Path) -> dict[str, str]:
         write_utf8_exact(out_p, "".join(lines))
         return {"*": str(out_p.relative_to(ctx_dir.parent))}
 
-    if markers[0][0] > 0:
-        pre_p = ctx_dir / "figure_spec_preamble.md"
-        write_utf8_exact(pre_p, "".join(lines[: markers[0][0]]))
-        fig_map["_preamble"] = str(pre_p.relative_to(ctx_dir.parent))
-
     for k, (st, fkey) in enumerate(markers):
         end = markers[k + 1][0] if k + 1 < len(markers) else len(lines)
-        # Trim trailing section dividers (`## Extended Data Figures`, `---`, blank lines) belonging to next group
-        while end > st + 1 and (
-            not lines[end - 1].strip()
-            or re.match(r"^##\s+", lines[end - 1])
-            or ci._HR_RE.match(lines[end - 1].strip())
-        ):
+        # Stop before any H2 divider (`## Extended Data Figures`) and any intro prose under it
+        for h2_i in h2_lines:
+            if st < h2_i < end:
+                end = h2_i
+                break
+        while end > st + 1 and (not lines[end - 1].strip() or ci._HR_RE.match(lines[end - 1].strip())):
             end -= 1
         fname = f"figure_spec_{slugify(fkey, 28)}.md"
         out_p = ctx_dir / fname
@@ -481,15 +520,7 @@ def split_draft_file(draft_path: Path, sec_dir: Path, alloc: _UniqueAllocator) -
         return records
 
     if h2s[0][0] > 0:
-        yaml_end = _yaml_frontmatter_end_line(lines)
-        first_h1 = next(
-            (
-                l.lstrip("\ufeff").lstrip("#").strip()
-                for l in lines[yaml_end : h2s[0][0]]
-                if l.lstrip("\ufeff").startswith("# ")
-            ),
-            "Frontmatter",
-        )
+        first_h1 = _extract_h1_title("".join(lines[: h2s[0][0]])) or "Frontmatter"
         add_sec("frontmatter", "00_frontmatter.md", "frontmatter", first_h1, 0, h2s[0][0], True)
 
     role_counters: dict[str, int] = {}
@@ -801,8 +832,10 @@ def build_figure_pairing(sections: list[dict], figspec_map: dict[str, str]) -> t
             table_by_key.setdefault(s["table_key"], s["id"])
 
     results_secs = [s for s in sections if s["role"] == "results"]
+    fallback_secs = [s for s in sections if s["role"] == "intro"] + [s for s in sections if s["role"] == "methods"]
 
-    # Determine exclusive legend owner by highest mention count (tie-break: earliest Results order)
+    # Determine exclusive legend owner by highest mention count in Results (fallback: Intro -> Methods for
+    # legends not cited in Results, e.g. Intro/Methods-only Extended Data overview figures).
     owner_by_legend: dict[str, str] = {}
     for fkey, lid in legend_by_fig.items():
         best_rid: str | None = None
@@ -812,11 +845,18 @@ def build_figure_pairing(sections: list[dict], figspec_map: dict[str, str]) -> t
             if cnt > best_cnt:
                 best_cnt = cnt
                 best_rid = s["id"]
+        if best_rid is None:
+            for s in fallback_secs:
+                cnt = s["metrics"].get("xref_counts", {}).get(fkey, 0)
+                if cnt > best_cnt:
+                    best_cnt = cnt
+                    best_rid = s["id"]
         if best_rid is not None:
             owner_by_legend[lid] = best_rid
 
+    paired_secs = list(results_secs) + [s for s in fallback_secs if s["id"] in set(owner_by_legend.values())]
     pairing: dict[str, dict] = {}
-    for s in results_secs:
+    for s in paired_secs:
         xrefs = s["metrics"]["xrefs"]
         cited_main = sorted(
             {x for x in xrefs if x.startswith("Fig. ")},
@@ -882,6 +922,11 @@ def render_manuscript_map(manifest: dict) -> str:
             f"- **WARNING — Template source detected:** `{manifest['detected_template_source']}` "
             f"(confirm at Gate 1 whether to run `/paper-architect` on the `.template.md` source instead of the rendered draft!)"
         )
+    if manifest.get("detected_archive_source"):
+        lines.append(
+            f"- **NOTICE — Pre-existing archive detected:** `{manifest['detected_archive_source']}` "
+            f"(pass `--archive \"{manifest['detected_archive_source']}\"` to `split_manuscript.py` if adding cuts or restoring findings!)"
+        )
     lines.append("")
 
     secs = manifest["sections"]
@@ -889,6 +934,10 @@ def render_manuscript_map(manifest: dict) -> str:
     n_res = sum(1 for s in secs if s["role"] == "results")
     n_meth = sum(1 for s in secs if s["role"] == "methods")
     n_supp = sum(1 for s in secs if s["role"] == "supplement")
+    n_arch = sum(1 for s in secs if s["role"] == "archive")
+    main_body_secs = [s for s in secs if s["role"] in ("intro", "results", "discussion")]
+    main_prose_w = sum(s["metrics"].get("words", 0) for s in main_body_secs)
+    main_ws_w = sum(s["metrics"].get("ws_words", s["metrics"].get("words", 0)) for s in main_body_secs)
     crowded = [s["id"] for s in secs if s["metrics"].get("crowded")]
     monoliths = [s["id"] for s in secs if s["metrics"].get("max_paragraph_words", 0) > 200]
     flags = manifest.get("layout_flags", {})
@@ -902,9 +951,11 @@ def render_manuscript_map(manifest: dict) -> str:
     if flags.get("has_template_tokens"):
         flag_notes.append("template placeholders (`{{key}}`) active — 100% zero-drop/zero-typo conservation enforced by `check_integrity.py` & `transfer_ledger.py`")
 
+    arch_part = f", {n_arch} Archive" if n_arch else ""
     lines.append(
-        f"**Sections:** {len(editable_secs)} editable ({n_res} Results, {n_meth} Methods, {n_supp} Supplement) | "
-        f"**Wave-2 pool trigger (`methods+supp > 10`):** {'POOLED (max 6 concurrent)' if (n_meth + n_supp) > 10 else 'DIRECT (1 per section)'} | "
+        f"**Sections:** {len(editable_secs)} editable ({n_res} Results, {n_meth} Methods, {n_supp} Supplement{arch_part}) | "
+        f"**Main body (Intro+Res+Disc):** {main_prose_w:,} prose w ({main_ws_w:,} whitespace w) | "
+        f"**Wave-2 pool trigger (`methods+supp+archive > 10`):** {'POOLED (max 6 concurrent)' if (n_meth + n_supp + n_arch) > 10 else 'DIRECT (1 per section)'} | "
         f"**Crowded (>4.5 nums/sent):** {', '.join(crowded) if crowded else 'none'} | "
         f"**Monolith ¶ (>200w):** {', '.join(monoliths) if monoliths else 'none'}"
     )
@@ -929,9 +980,11 @@ def render_manuscript_map(manifest: dict) -> str:
         h_short = s["heading"].replace("|", "\\|")[:55]
         p_disp = str(m["paragraphs"]) if m.get("paragraphs") else "—"
         mp_disp = str(m["max_paragraph_words"]) if m.get("max_paragraph_words") else "—"
+        pps_val = m.get("parens_per_sentence")
+        pps_disp = "—" if pps_val is None else f"{pps_val:.2f}"
         lines.append(
             f"| `{s['id']}` | {s['role']} | {h_short} | {m['words']} | {p_disp} | {mp_disp} | "
-            f"{m['numbers_per_sentence']:.2f} | {m['parens_per_sentence']:.2f} | "
+            f"{m['numbers_per_sentence']:.2f} | {pps_disp} | "
             f"{m['sentences_gt_60w']} | {'YES' if m['crowded'] else 'no'} | {xref_str} | `{s['file']}` |"
         )
 
@@ -949,7 +1002,7 @@ def render_manuscript_map(manifest: dict) -> str:
     unassigned = manifest.get("unassigned_legends", [])
     if unassigned:
         ua_s = ", ".join(f"`{u['id']}` ({u['figure_key']})" for u in unassigned)
-        lines.append(f"- **Unassigned / Orphan Legends (not cited in Results yet):** {ua_s}")
+        lines.append(f"- **Unassigned / Orphan Legends (uncited in Results/Intro/Methods):** {ua_s}")
 
     lines.extend(["", "## Core Narrative Previews", ""])
     for s in secs:
@@ -1036,16 +1089,16 @@ def _extract_h1_title(text: str) -> str | None:
     for _idx, _raw, s in ps.iter_markdown_lines(text.splitlines(), ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
         m = re.match(r"^#\s+(.+?)\s*$", s)
         if m:
-            return re.sub(r"\s+#+\s*$", "", m.group(1).strip())
+            return _strip_closing_atx(m.group(1))
     return None
 
 
 def _extract_first_heading(text: str) -> str | None:
     """Return the first Markdown heading text (`#`..`######`) outside YAML, fences, and HTML comments."""
     for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._mask_inline_code, ci._fence_toggle):
-        m = re.match(r"^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$", clean)
+        m = re.match(r"^[ \t]{0,3}#{1,6}[ \t]+(.+?)$", clean)
         if m:
-            return m.group(1).strip()
+            return _strip_closing_atx(m.group(1))
     return None
 
 
@@ -1264,56 +1317,33 @@ def main() -> int:
         arch_text = read_utf8_exact(arch_path)
         arch_lines = arch_text.splitlines(keepends=True)
         h2_pos = scan_headings(arch_lines, level=2, skip_yaml=True)
-        if not h2_pos:
-            a_fname = alloc.alloc_file(f"10_{arch_src_id}_00_preamble.md")
-            write_utf8_exact(sec_dir / a_fname, arch_text)
+
+        def add_arch(sec_id_base: str, fname_base: str, role: str, heading: str, st: int, en: int, txt: str) -> None:
+            sid = alloc.alloc_id(sec_id_base)
+            fname = alloc.alloc_file(fname_base)
+            write_utf8_exact(sec_dir / fname, txt)
             all_sections.append({
-                "id": alloc.alloc_id(f"{arch_src_id}_00_preamble"),
+                "id": sid,
                 "source_id": arch_src_id,
-                "file": f"sections/{a_fname}",
-                "role": "archive_preamble",
-                "heading": f"{arch_path.name} (cut/reserved archive)",
-                "start_line": 1,
-                "end_line": len(arch_lines),
+                "file": f"sections/{fname}",
+                "role": role,
+                "heading": heading,
+                "start_line": st + 1,
+                "end_line": en,
                 "editable": True,
-                "metrics": section_metrics(arch_text, "archive_preamble"),
-                "preview": first_prose_preview(arch_text),
+                "metrics": section_metrics(txt, role),
+                "preview": first_prose_preview(txt),
             })
+
+        if not h2_pos:
+            add_arch(f"{arch_src_id}_00_preamble", f"10_{arch_src_id}_00_preamble.md", "archive_preamble", f"{arch_path.name} (cut/reserved archive)", 0, len(arch_lines), arch_text)
         else:
             if h2_pos[0][0] > 0:
-                pre_txt = "".join(arch_lines[: h2_pos[0][0]])
-                a_fname = alloc.alloc_file(f"10_{arch_src_id}_00_preamble.md")
-                write_utf8_exact(sec_dir / a_fname, pre_txt)
-                all_sections.append({
-                    "id": alloc.alloc_id(f"{arch_src_id}_00_preamble"),
-                    "source_id": arch_src_id,
-                    "file": f"sections/{a_fname}",
-                    "role": "archive_preamble",
-                    "heading": f"{arch_path.name} (cut/reserved archive)",
-                    "start_line": 1,
-                    "end_line": h2_pos[0][0],
-                    "editable": True,
-                    "metrics": section_metrics(pre_txt, "archive_preamble"),
-                    "preview": first_prose_preview(pre_txt),
-                })
+                add_arch(f"{arch_src_id}_00_preamble", f"10_{arch_src_id}_00_preamble.md", "archive_preamble", f"{arch_path.name} (cut/reserved archive)", 0, h2_pos[0][0], "".join(arch_lines[: h2_pos[0][0]]))
             for hi, (st, h_title) in enumerate(h2_pos):
                 en = h2_pos[hi + 1][0] if hi + 1 < len(h2_pos) else len(arch_lines)
-                chunk_txt = "".join(arch_lines[st:en])
-                sec_id = alloc.alloc_id(f"{arch_src_id}_{hi + 1:02d}")
-                a_fname = alloc.alloc_file(f"10_{sec_id}_{slugify(h_title, 28)}.md")
-                write_utf8_exact(sec_dir / a_fname, chunk_txt)
-                all_sections.append({
-                    "id": sec_id,
-                    "source_id": arch_src_id,
-                    "file": f"sections/{a_fname}",
-                    "role": "archive",
-                    "heading": h_title,
-                    "start_line": st + 1,
-                    "end_line": en,
-                    "editable": True,
-                    "metrics": section_metrics(chunk_txt, "archive"),
-                    "preview": first_prose_preview(chunk_txt),
-                })
+                sid_base = f"{arch_src_id}_{hi + 1:02d}"
+                add_arch(sid_base, f"10_{sid_base}_{slugify(h_title, 28)}.md", "archive", h_title, st, en, "".join(arch_lines[st:en]))
 
     # 4. Snapshot immutable per-section baselines for safe Phase-4 section revert (`manifest_ops.py revert-section`)
     base_sec_dir = out_dir / "baseline_sections"
@@ -1342,17 +1372,22 @@ def main() -> int:
         if s["role"] != "results":
             continue
         r_txt = read_utf8_exact(out_dir / s["file"])
-        if (
-            re.search(r"!\[[^\]]*(?:Fig|Figure)\b", r_txt, re.IGNORECASE)
-            or any(TEMPLATE_FIG_LINE_RE.match(ln.strip()) for ln in r_txt.splitlines())
-            or any(INLINE_CAPTION_RE.match(ln.strip()) for ln in r_txt.splitlines())
-        ):
-            inline_figs = True
+        for _, _, clean in ps.iter_markdown_lines(r_txt.splitlines(), ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+            cs = clean.strip()
+            if (
+                re.search(r"!\[[^\]]*(?:Fig|Figure)\b", clean, re.IGNORECASE)
+                or TEMPLATE_FIG_LINE_RE.match(cs)
+                or INLINE_CAPTION_RE.match(cs)
+            ):
+                inline_figs = True
+                break
+        if inline_figs:
             break
 
     draft_full_text = read_utf8_exact(draft_path)
     has_template_tokens = any(s["metrics"].get("template_tokens", 0) > 0 for s in all_sections)
     detected_template_src = _detect_sibling_template(draft_path)
+    detected_archive_src = _detect_sibling_archive(draft_path, archive_paths)
     one_off_acronyms = ci.extract_one_off_acronyms(draft_full_text)
 
     layout_flags = {
@@ -1368,6 +1403,7 @@ def main() -> int:
         "run_dir": str(out_dir),
         "layout_flags": layout_flags,
         "detected_template_source": detected_template_src,
+        "detected_archive_source": detected_archive_src,
         "sources": sources,
         "figure_spec_path": figspec_resolved,
         "figure_spec_slices": figspec_map,
@@ -1376,13 +1412,13 @@ def main() -> int:
         "one_off_acronyms": one_off_acronyms,
         "sections": all_sections,
     }
-    write_utf8_exact(out_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
+    ps.save_json_atomic(out_dir / "manifest.json", manifest)
     write_utf8_exact(ctx_dir / "manuscript_map.md", render_manuscript_map(manifest))
     write_utf8_exact(ctx_dir / "reverse_outline_baseline.md", extract_reverse_outline(all_sections, out_dir))
 
     ledger_path = out_dir / "transfer_ledger.json"
     if not ledger_path.exists():
-        write_utf8_exact(ledger_path, json.dumps({"version": 2, "transfers": []}, indent=2) + "\n")
+        ps.save_json_atomic(ledger_path, {"version": 2, "transfers": []})
 
     passport_path = out_dir / "passport.json"
     if not passport_path.exists():
@@ -1406,6 +1442,8 @@ def main() -> int:
     print(f"Passport:        {passport_path}")
     if detected_template_src:
         print(f"WARNING: sibling template source detected: {detected_template_src}")
+    if detected_archive_src:
+        print(f"NOTICE: pre-existing archive detected (pass --archive if editing/restoring): {detected_archive_src}")
     return 0
 
 
