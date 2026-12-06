@@ -16,7 +16,7 @@
 2. **Phase 1 — Read-Only Diagnosis, Peer Negotiation & Gate 2:** Specialist section agents (`abstract`, `intro`, `results-1..K`, `discussion`, read-only `supp-curator`) diagnose their sections against computational biology rubrics and propose cross-section moves/promotions/demotions/cuts. `chief-editor` synthesizes a lean 4-section `MASTER_BLUEPRINT.md` (active venue row & altitude, word budgets & subheading spine, Canonical Glossary & claim ceilings, and Transfer Ledger).
 3. **Phase 2 — Phased Restructuring & Integrated `scidedense`:** Executes approved edits in strict narrative dependency waves (`Wave 1A: Results` → `Wave 1B: Abstract / Intro / Discussion` → `Wave 2: Methods / Supplement / Archive / References`, auto-settling unchanged targets via `transfer_ledger.py settle-unchanged`), pulling cross-section transfers strictly from immutable verbatim excerpts.
 4. **Phase 3 — Staged Assembly, Overseer Coherence & Approved Renumbering:** Reassembles into staged `assembled/` files (never touching live files yet), refreshes `reverse_outline_diff.md`, runs `chief-editor` coherence, runs optional bijection-verified citation & Supplementary Note renumbering (`renumber_manuscript.py`, syncing `--supp` & `--archive` while auto-skipping independent SI bibliographies), and locks staged audit hashes + `verify_shadow/`.
-5. **Phase 4 — Independent Audit, Anti-Churn Review & Safe Staged Apply:** A fresh read-only `integrity-auditor` runs **Layer A** deterministic gates (`audit_numbers.py --strict-architect`, `check_integrity.py`, `transfer_ledger.py verify --assembled`, local `verify_*.py`), **Layer B** adversarial mistake audit, and **Layer C** Before → After Anti-Churn & Improvement Review (with transfer-safe `revert-section` rollback). Only after `AUDIT-PASS` does `assemble_manuscript.py --apply-staged --write-revision-diff` atomically apply the exact audited bytes and export a section-scoped **`REVISION_DIFF.md`** with `FINAL_REVIEW.md` and Companion Sync Check embedded.
+5. **Phase 4 — Independent Audit, Anti-Churn Review & Safe Staged Apply:** A fresh read-only `integrity-auditor` runs **Layer A** deterministic gates (`audit_numbers.py --strict-architect`, `check_integrity.py`, `transfer_ledger.py verify --assembled`, local `verify_*.py`), **Layer B** adversarial mistake audit, and **Layer C** Before → After Anti-Churn & Improvement Review (with transfer-safe `revert-section` rollback). Only after `AUDIT-PASS` does `assemble_manuscript.py --apply-staged --write-revision-diff` write a persistent SHA-256-verified pre-apply backup (`~/.paper_architect_backups/`), atomically apply the exact audited bytes, print a standalone `--restore-backup` command, and export a section-scoped **`REVISION_DIFF.md`** with `FINAL_REVIEW.md` and Companion Sync Check embedded.
 
 ---
 
@@ -26,7 +26,7 @@
 - **Zero-Dependency Cross-Platform Python Tooling:** All scripts in `skills/paper-architect/scripts/` use only the Python 3.10+ standard library (shared `_pa_shared.py` for POSIX `fcntl` / Windows `msvcrt` locks, atomic `os.replace()` writes, and BOM/YAML/fence-safe Markdown scanning; `audit_numbers.py` & `check_integrity.py` paired as standalone verification scripts). Tested on Linux, macOS, and Windows.
 - **100% Lossless Transfer Ledger & Cut/Reserve Archive:** Every `move`, `demote_to_supp`, `promote_to_main`, `copy_promote`, or Gate-2-approved `cut_to_archive` is tracked by `T-ID` (`SENT` + `RECEIVED`) with exact target-section numeric & `{{placeholder}}` multiplicity verification. Approved cuts or findings held back for peer-review revisions are saved verbatim in a non-submitted `CUT_FINDINGS.md` archive (never auto-cut; excluded from `verify_shadow/`; restorable in later runs via `--archive` / `--old-archive`).
 - **Template-Generated Manuscript Support:** Detects sibling `*.template.md` sources and enforces 100% `{{placeholder}}` conservation (zero dropped, typo'd, fabricated, or unclosed tokens).
-- **Resumable Multi-Session Runs:** Interrupt and resume large 20–50+ section manuscripts via `passport.py verify-resume` + `passport.py status`, detecting any external edits to live files or `MASTER_BLUEPRINT.md`.
+- **Resumable Multi-Session Runs & Persistent Pre-Apply Backups:** Interrupt and resume large 20–50+ section manuscripts via `passport.py verify-resume` + `passport.py status`, detecting any external edits to live files or `MASTER_BLUEPRINT.md`. Before `--apply-staged` modifies any live file, it automatically saves a persistent SHA-256-verified backup snapshot to `~/.paper_architect_backups/` (outside `/tmp` and outside your repository, configurable via `--backup-dir` / `PAPER_ARCHITECT_BACKUP_DIR`) with standalone one-command rollback (`assemble_manuscript.py --restore-backup <backup_dir>`).
 
 ---
 
@@ -78,7 +78,7 @@ paper-architect/
     ├── scripts/                               # Stdlib-only deterministic Python CLI suite
     │   ├── _pa_shared.py                      # Shared locks, atomic I/O & BOM/YAML/fence line scanner
     │   ├── split_manuscript.py                # Fence/YAML/blockquote-safe splitter + Reverse Outline
-    │   ├── assemble_manuscript.py             # Staged apply, verify_shadow staging & REVISION_DIFF.md
+    │   ├── assemble_manuscript.py             # Staged apply, persistent backups/restore, verify_shadow & REVISION_DIFF.md
     │   ├── manifest_ops.py                    # Atomic reorder / add-section / add-source / revert-section
     │   ├── transfer_ledger.py                 # Lock-safe cross-section transfer tracker & verifier
     │   ├── passport.py                        # Resumable checkpoint state & external-tamper guard
@@ -86,7 +86,7 @@ paper-architect/
     │   ├── audit_numbers.py                   # Numeric conservation & --strict-architect mutation blocker
     │   └── check_integrity.py                 # Citations, xrefs, markup, tables, {{placeholders}} & hygiene
     └── tests/
-        └── test_paper_architect_scripts.py    # 15-scenario automated regression test suite
+        └── test_paper_architect_scripts.py    # 16-scenario automated regression test suite
 ```
 
 ---

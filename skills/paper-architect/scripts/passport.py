@@ -72,6 +72,7 @@ def default_passport(run_dir: Path) -> dict:
         "renumbered": False,
         "audit_verdict": None,
         "applied": False,
+        "backup_dir": None,
         "created_at": ts,
         "updated_at": ts,
     }
@@ -132,6 +133,8 @@ def cmd_status(run_dir: Path, as_json: bool) -> int:
         elif pending:
             print(f"  Pending:  {', '.join(pending[:12])} (+{len(pending) - 12} more)")
         print(f"Audit:      {data.get('audit_verdict') or 'not run'} | renumbered={data.get('renumbered')} | applied={data.get('applied')}")
+        if data.get("backup_dir"):
+            print(f"Backup:     {data['backup_dir']}")
         print(f"Next step:  {summary['next_step']}")
     return 0
 

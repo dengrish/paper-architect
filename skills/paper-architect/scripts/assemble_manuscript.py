@@ -14,18 +14,27 @@ Key modes:
   - `--apply-staged`: applies the ALREADY-STAGED & AUDITED files in `<run_dir>/assembled/`
     WITHOUT re-assembling from `sections/` (preserving Phase 3 `renumber_manuscript.py` edits!).
     Verifies both `assembled_audit.sha256.json` AND live target `baseline_sha256` (aborting on
-    external edits), preserves file permissions, and rolls back on partial failure.
+    external edits), writes a persistent SHA-256-verified pre-apply backup snapshot (default:
+    `~/.paper_architect_backups/`, configurable via `--backup-dir` or `PAPER_ARCHITECT_BACKUP_DIR`,
+    opt-out via `--no-backup`) BEFORE modifying any live file, preserves file permissions, and
+    rolls back on partial failure.
+  - `--restore-backup <backup_dir>`: standalone rollback (no `--run-dir` required) that verifies
+    backup SHA-256 integrity, refuses to clobber post-apply manual edits without `--force`, and
+    atomically restores overwritten files (leaving newly created files intact unless `--remove-created`).
   - `--export-staged <dir>`: exports already-staged `assembled/` files without re-assembling,
     disambiguating any duplicate basenames across sources.
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import difflib
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -35,6 +44,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import _pa_shared as ps
 
 AUDIT_HASH_FILENAME = "assembled_audit.sha256.json"
+BACKUP_MANIFEST_FILENAME = "backup_manifest.json"
 BLOCK_START_RE = re.compile(
     rb"^(?:#{1,6}\s+|(?:\*{1,3}|_{1,3})?(?:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supporting\s+)?(?:Fig(?:ure)?\.?|Table|Note)\s+S?\d+|!\[|[-*+]\s+|\d+\.\s+|---|\||>|\{\{)",
     re.IGNORECASE,
@@ -761,7 +771,185 @@ def _verify_audit_hashes_if_present(run_dir: Path, manifest: dict, force: bool) 
     return True, None
 
 
-def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
+def _default_backup_dir(manifest: dict, run_dir: Path) -> Path:
+    """Choose a persistent, collision-free pre-apply backup directory outside `/tmp` and outside the repo."""
+    env_root = os.environ.get("PAPER_ARCHITECT_BACKUP_DIR", "").strip()
+    root = Path(env_root).expanduser() if env_root else (Path.home() / ".paper_architect_backups")
+    draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
+    raw_slug = Path(draft_src["original_path"]).parent.name if draft_src else "manuscript"
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_slug).strip("_").lower()[:32] or "manuscript"
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    short = sha256_bytes(f"{run_dir}:{time.time_ns()}".encode("utf-8"))[:8]
+    return (root / f"{slug}_{ts}_{short}").resolve()
+
+
+def _write_pre_apply_backup(
+    run_dir: Path,
+    manifest: dict,
+    writes: list[tuple[Path, bytes]],
+    backup_dir: Path,
+) -> tuple[bool, list[str], Path | None]:
+    """
+    Write SHA-256-verified copies of every live file about to be overwritten into `backup_dir`
+    BEFORE any live file is modified. Returns `(ok, msgs, resolved_backup_dir)`.
+    """
+    bk_dir = backup_dir.resolve()
+    for target, _ in writes:
+        t_res = target.resolve()
+        if bk_dir == t_res or bk_dir == t_res.parent or _is_rel_path(t_res, bk_dir):
+            return (
+                False,
+                [f"ABORT: backup directory cannot be the live manuscript directory or an ancestor of target {t_res}: {bk_dir}"],
+                None,
+            )
+    if (bk_dir / BACKUP_MANIFEST_FILENAME).exists():
+        return (
+            False,
+            [f"ABORT: refusing to overwrite existing backup snapshot ({bk_dir / BACKUP_MANIFEST_FILENAME}). Choose a fresh --backup-dir."],
+            None,
+        )
+
+    overwritten_entries: list[dict] = []
+    created_entries: list[dict] = []
+    try:
+        bk_dir.mkdir(parents=True, exist_ok=True)
+        for idx, (src, (target, new_bytes)) in enumerate(zip(manifest["sources"], writes)):
+            t_res = target.resolve()
+            new_sha = sha256_bytes(new_bytes)
+            if t_res.is_file():
+                old_bytes = t_res.read_bytes()
+                old_sha = sha256_bytes(old_bytes)
+                safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(src["id"]))
+                bk_name = f"{idx:02d}_{safe_sid}_{t_res.name}"
+                bk_file = bk_dir / bk_name
+                ps.atomic_write_bytes(bk_file, old_bytes, preserve_mode=False)
+                if sha256_file(bk_file) != old_sha:
+                    return False, [f"ABORT: backup SHA-256 verification failed for {bk_file}"], None
+                overwritten_entries.append({
+                    "source_id": src["id"],
+                    "original_path": str(t_res),
+                    "backup_file": bk_name,
+                    "pre_apply_sha256": old_sha,
+                    "applied_sha256": new_sha,
+                    "size_bytes": len(old_bytes),
+                })
+            else:
+                created_entries.append({
+                    "source_id": src["id"],
+                    "original_path": str(t_res),
+                    "applied_sha256": new_sha,
+                })
+        ps.save_json_atomic(
+            bk_dir / BACKUP_MANIFEST_FILENAME,
+            {
+                "version": 1,
+                "created_at": ps.now_iso(),
+                "run_dir": str(run_dir),
+                "overwritten_files": overwritten_entries,
+                "created_files": created_entries,
+            },
+        )
+    except Exception as exc:
+        return False, [f"ABORT: failed to create pre-apply backup in {bk_dir} (no live files modified): {exc}"], None
+
+    extra = f", {len(created_entries)} new file(s) recorded" if created_entries else ""
+    msgs = [
+        f"BACKUP SAVED: {bk_dir} ({len(overwritten_entries)} overwritten file(s) backed up{extra})",
+        f'RESTORE COMMAND: python3 "{Path(__file__).resolve()}" --restore-backup "{bk_dir}"',
+    ]
+    return True, msgs, bk_dir
+
+
+def restore_backup(
+    backup_dir: Path,
+    force: bool = False,
+    remove_created: bool = False,
+) -> tuple[bool, list[str]]:
+    """
+    Standalone atomic rollback from a pre-apply backup snapshot (`backup_manifest.json`).
+    Does not require `--run-dir`. Verifies backup SHA-256 hashes and refuses to overwrite
+    newer post-apply manual edits unless `--force` is passed.
+    """
+    bk_dir = backup_dir.resolve()
+    man_p = bk_dir / BACKUP_MANIFEST_FILENAME
+    if not man_p.is_file():
+        return False, [f"ERROR: {BACKUP_MANIFEST_FILENAME} not found in {bk_dir}"]
+    try:
+        bman = ps.load_json(man_p)
+    except Exception as exc:
+        return False, [f"ERROR: failed to read {man_p}: {exc}"]
+
+    overwritten = bman.get("overwritten_files", [])
+    created = bman.get("created_files", [])
+    restores: list[tuple[Path, bytes]] = []
+    for entry in overwritten:
+        bk_file = (bk_dir / entry["backup_file"]).resolve()
+        if not _is_rel_path(bk_file, bk_dir):
+            return False, [f"ABORT: backup entry escapes backup directory: {entry['backup_file']}"]
+        if not bk_file.is_file():
+            return False, [f"ABORT: backup file missing: {bk_file}"]
+        bk_bytes = bk_file.read_bytes()
+        if sha256_bytes(bk_bytes) != entry.get("pre_apply_sha256"):
+            return False, [
+                f"ABORT: backup file failed SHA-256 integrity check: {bk_file} "
+                f"(expected {str(entry.get('pre_apply_sha256'))[:12]}..., got {sha256_bytes(bk_bytes)[:12]}...)"
+            ]
+        target = Path(entry["original_path"])
+        if target.is_file() and not force:
+            cur_sha = sha256_file(target)
+            if cur_sha not in (entry.get("applied_sha256"), entry.get("pre_apply_sha256")):
+                return False, [
+                    f"ABORT: live file was modified after --apply-staged: {target} "
+                    f"(applied {str(entry.get('applied_sha256'))[:12]}..., current {cur_sha[:12]}...). "
+                    f"Pass --force to overwrite post-apply edits."
+                ]
+        restores.append((target, bk_bytes))
+
+    to_remove: list[tuple[str, Path]] = []
+    if remove_created:
+        for entry in created:
+            target = Path(entry["original_path"])
+            if not target.is_file():
+                continue
+            if not force:
+                cur_sha = sha256_file(target)
+                if cur_sha != entry.get("applied_sha256"):
+                    return False, [
+                        f"ABORT: newly created file was modified after --apply-staged: {target}. "
+                        f"Pass --force to remove it anyway."
+                    ]
+            to_remove.append((entry.get("source_id", "new"), target))
+
+    msgs: list[str] = []
+    try:
+        if restores:
+            ps.atomic_write_batch(restores, preserve_mode=True)
+            for entry, (target, _) in zip(overwritten, restores):
+                msgs.append(f"RESTORED [{entry['source_id']}]: {target}")
+        else:
+            msgs.append("RESTORE: no overwritten files recorded in backup manifest.")
+    except Exception as exc:
+        return False, msgs + [f"ERROR during restore (rolled back cleanly): {exc}"]
+
+    if remove_created:
+        for sid, target in to_remove:
+            target.unlink(missing_ok=True)
+            msgs.append(f"REMOVED CREATED [{sid}]: {target}")
+    else:
+        for entry in created:
+            target = Path(entry["original_path"])
+            if target.is_file():
+                msgs.append(f"NOTE: newly created file left intact (pass --remove-created to delete): {target}")
+
+    return True, msgs
+
+
+def apply_staged(
+    run_dir: Path,
+    force: bool = False,
+    backup: bool = True,
+    backup_dir: Path | None = None,
+) -> tuple[bool, list[str]]:
     manifest = ps.load_json(run_dir / "manifest.json")
     msgs: list[str] = []
 
@@ -801,6 +989,14 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
                 ]
         writes.append((target, asm_path.read_bytes()))
 
+    saved_backup_dir: Path | None = None
+    if backup:
+        dest_bk = backup_dir if backup_dir is not None else _default_backup_dir(manifest, run_dir)
+        bk_ok, bk_msgs, saved_backup_dir = _write_pre_apply_backup(run_dir, manifest, writes, dest_bk)
+        msgs.extend(bk_msgs)
+        if not bk_ok:
+            return False, msgs
+
     try:
         ps.atomic_write_batch(writes, preserve_mode=True)
         for src, (target, _) in zip(manifest["sources"], writes):
@@ -819,6 +1015,8 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
                 pdata["applied"] = True
                 if has_audit_hashes and not force:
                     pdata["audit_verdict"] = "PASS"
+                if saved_backup_dir is not None:
+                    pdata["backup_dir"] = str(saved_backup_dir)
                 pp.save_passport(run_dir, pdata)
             msgs.append("PASSPORT UPDATED: phase=applied (applied=True)")
         except Exception as exc:
@@ -866,16 +1064,45 @@ def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple
 def main() -> int:
     ps.configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Assemble and safely apply split manuscript sections for paper-architect.")
-    ap.add_argument("--run-dir", required=True, help="Run directory created by split_manuscript.py")
+    ap.add_argument("--run-dir", default=None, help="Run directory created by split_manuscript.py (required except with --restore-backup)")
     ap.add_argument("--verify-roundtrip", action="store_true", help="Verify byte-exact SHA-256 identity with baseline")
     ap.add_argument("--check-ledger", action="store_true", help="Verify transfer_ledger.json completeness and numeric arrival")
     ap.add_argument("--write-audit-hashes", action="store_true", help="Record SHA-256 hashes of current staged assembled/ files for Phase 4 -> apply lock")
-    ap.add_argument("--apply-staged", action="store_true", help="Apply ALREADY-STAGED assembled/ files back to live paths WITHOUT re-assembling (preserves Phase 3 renumbering)")
-    ap.add_argument("--force", action="store_true", help="With --apply-staged / --export-staged, bypass external modification or audit-hash checks")
+    ap.add_argument("--apply-staged", action="store_true", help="Apply ALREADY-STAGED assembled/ files back to live paths WITHOUT re-assembling (writes a persistent pre-apply backup first unless --no-backup)")
+    ap.add_argument("--backup-dir", default=None, help="With --apply-staged, custom directory for the pre-apply backup snapshot (default: ~/.paper_architect_backups/<study>_<ts>_<hash>)")
+    ap.add_argument("--no-backup", action="store_true", help="With --apply-staged, skip creating a persistent pre-apply backup snapshot")
+    ap.add_argument("--restore-backup", default=None, help="Standalone restore from a pre-apply backup directory created by --apply-staged (no --run-dir required)")
+    ap.add_argument("--remove-created", action="store_true", help="With --restore-backup, also delete unmodified newly created files recorded in backup_manifest.json")
+    ap.add_argument("--force", action="store_true", help="With --apply-staged / --export-staged / --restore-backup, bypass external modification or audit-hash checks")
     ap.add_argument("--export-staged", default=None, help="Export ALREADY-STAGED assembled/ files to a directory without re-assembling")
     ap.add_argument("--stage-verify-shadow", nargs="?", const="__DEFAULT__", default=None, help="Stage verify_shadow/<study_dir>/ with companions + exact staged assembled/ files (no re-assembly)")
     ap.add_argument("--write-revision-diff", nargs="?", const="__DEFAULT__", default=None, help="Write coauthor-friendly REVISION_DIFF.md (default: <run_dir>/REVISION_DIFF.md or custom path)")
     args = ap.parse_args()
+
+    if args.restore_backup is not None:
+        if (
+            args.apply_staged
+            or args.export_staged
+            or args.write_audit_hashes
+            or args.verify_roundtrip
+            or args.check_ledger
+            or args.stage_verify_shadow is not None
+            or args.write_revision_diff is not None
+        ):
+            ap.error("--restore-backup must be run on its own (optional flags: --force, --remove-created)")
+        r_ok, r_msgs = restore_backup(
+            Path(args.restore_backup).resolve(),
+            force=args.force,
+            remove_created=args.remove_created,
+        )
+        for m in r_msgs:
+            print(m)
+        return 0 if r_ok else 1
+
+    if not args.run_dir:
+        ap.error("--run-dir is required unless --restore-backup is specified")
+    if args.backup_dir and args.no_backup:
+        ap.error("--backup-dir cannot be combined with --no-backup")
 
     # Reject mutually incompatible flag combinations that would bypass tamper locks or silently no-op
     if args.apply_staged and args.write_audit_hashes:
@@ -937,7 +1164,13 @@ def main() -> int:
         if not e_ok:
             return 1
     if args.apply_staged:
-        a_ok, a_msgs = apply_staged(run_dir, force=args.force)
+        bk_dest = Path(args.backup_dir).expanduser().resolve() if args.backup_dir else None
+        a_ok, a_msgs = apply_staged(
+            run_dir,
+            force=args.force,
+            backup=(not args.no_backup),
+            backup_dir=bk_dest,
+        )
         for m in a_msgs:
             print(m)
         if not a_ok:

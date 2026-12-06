@@ -237,13 +237,17 @@ sections already in `completed_sections` on resume; enable per-worker
 3. Save `integrity-auditor`'s Layer C review verbatim to
    `"$PA_RUN/FINAL_REVIEW.md"`, finalize verified ledger statuses
    (`transfer_ledger.py verify --run-dir "$PA_RUN" --assembled --mark-verified`),
-   then **apply exact audited bytes + export `REVISION_DIFF.md`** (embeds
+   then **apply exact audited bytes + export `REVISION_DIFF.md`** (automatically
+   writes a persistent SHA-256-verified pre-apply backup snapshot under
+   `~/.paper_architect_backups/` before modifying any live file—configurable via
+   `--backup-dir <dir>` or opt-out `--no-backup`—and prints a standalone
+   `--restore-backup` command that works even after `/tmp` cleanup; embeds
    `FINAL_REVIEW.md`, runs Companion Sync Check, and marks `passport.json`
-   `applied=True` + `audit_verdict=PASS`; for dry runs without `--apply-staged`,
-   run `passport.py set-phase --run-dir "$PA_RUN" --phase phase_3_staged_locked
-   --audit-verdict PASS` **before** `--write-revision-diff` and optionally pass
-   `--export-staged <dir>` to inspect full staged files without modifying live
-   files):
+   `applied=True` + `audit_verdict=PASS` + `backup_dir`; for dry runs without
+   `--apply-staged`, run `passport.py set-phase --run-dir "$PA_RUN" --phase
+   phase_3_staged_locked --audit-verdict PASS` **before** `--write-revision-diff`
+   and optionally pass `--export-staged <dir>` to inspect full staged files
+   without modifying live files):
    ```bash
    python3 "<skill_dir>/scripts/assemble_manuscript.py" \
      --run-dir "$PA_RUN" --apply-staged --write-revision-diff
@@ -258,7 +262,9 @@ sections already in `completed_sections` on resume; enable per-worker
    concrete wins, any reverted sections, and links to `REVISION_DIFF.md`,
    `FINAL_REVIEW.md`, and `context/reverse_outline_diff.md`.
 2. **Headline Metrics & Verification:** 1-line overall draft word / density /
-   monolith delta + Layer A/B/C, Transfer Ledger, and `verify_*.py` verdicts.
+   monolith delta + Layer A/B/C, Transfer Ledger, `verify_*.py` verdicts, and
+   (when `--apply-staged` ran) the persistent pre-apply backup path & standalone
+   `--restore-backup` command.
 3. **Actionable Advisories:** Figure Revision Advisories,
    `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`, `[AUTHOR ADVISORY]`, any
    `ACTION NEEDED` Companion Sync items, and a clickable link to

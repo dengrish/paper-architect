@@ -166,8 +166,14 @@ Use Okabe–Ito palettes.
 class TestPaperArchitectHardened(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="pa_hard_test_"))
+        self._orig_backup_env = os.environ.get("PAPER_ARCHITECT_BACKUP_DIR")
+        os.environ["PAPER_ARCHITECT_BACKUP_DIR"] = str(self.tmp / "pa_backups")
 
     def tearDown(self) -> None:
+        if self._orig_backup_env is None:
+            os.environ.pop("PAPER_ARCHITECT_BACKUP_DIR", None)
+        else:
+            os.environ["PAPER_ARCHITECT_BACKUP_DIR"] = self._orig_backup_env
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _write_synthetic_bundle(self, crlf: bool = False) -> dict[str, Path]:
@@ -238,6 +244,7 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertIn("--write-revision-diff", skill_txt)
         self.assertIn("passport.py", skill_txt)
         self.assertIn("revert-section", skill_txt)
+        self.assertIn("--restore-backup", skill_txt)
         self.assertIn("FINAL_REVIEW.md", skill_txt)
         self.assertIn("Layer C", ep_txt)
         self.assertIn("REGRESSED", ep_txt)
@@ -2821,6 +2828,131 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertTrue(m_uh["layout_flags"]["has_unheaded_intro"])
         self.assertEqual(m_uh["unassigned_legends"], [])
         self.assertEqual(m_uh["figure_pairing"]["abstract"]["owned_legend_sections"], ["legend_ed_01"])
+
+    # 16. Persistent pre-apply backups & standalone --restore-backup (survives run_dir deletion!)
+    def test_persistent_pre_apply_backup_and_restore(self) -> None:
+        proj = self.tmp / "bk_proj"
+        proj.mkdir()
+        d_p = proj / "draft.md"
+        s_p = proj / "SUPPLEMENTARY.md"
+        cut_p = proj / "CUT_FINDINGS.md"
+        orig_draft = "# Original Title\n\n## Results\n\n### Finding\n\nOriginal accuracy 84.2%.\n"
+        orig_supp = "# SI\n\n## Supplementary Note 1 | Details\n\nOriginal SI text.\n"
+        d_p.write_text(orig_draft, encoding="utf-8")
+        s_p.write_text(orig_supp, encoding="utf-8")
+        orig_draft_sha = sha256(d_p)
+        orig_supp_sha = sha256(s_p)
+
+        run_dir = self.tmp / "bk_run"
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(d_p), "--supp", str(s_p), "--out", str(run_dir)).returncode,
+            0,
+        )
+        # Add a brand-new archive source (CUT_FINDINGS.md) and edit draft + supp sections
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "manifest_ops.py", "add-source", "--run-dir", str(run_dir), "--kind", "archive", "--path", str(cut_p)).returncode,
+            0,
+        )
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "manifest_ops.py", "add-section", "--run-dir", str(run_dir), "--source", "archive", "--id", "arch_01", "--role", "archive", "--heading", "Cut 1").returncode,
+            0,
+        )
+        m = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+        r1 = run_dir / next(s["file"] for s in m["sections"] if s["id"] == "results_01")
+        s1 = run_dir / next(s["file"] for s in m["sections"] if s["id"] == "supp_01_01")
+        a1 = run_dir / next(s["file"] for s in m["sections"] if s["id"] == "arch_01")
+        r1.write_text("### Finding\n\nRevised accuracy 84.2% (Supplementary Note 1).\n", encoding="utf-8")
+        s1.write_text("## Supplementary Note 1 | Details\n\nRevised SI text.\n", encoding="utf-8")
+        a1.write_text("## Cut 1\n\nArchived excerpt.\n", encoding="utf-8")
+
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir)).returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--write-audit-hashes").returncode, 0)
+
+        # Default --apply-staged creates persistent backup under PAPER_ARCHITECT_BACKUP_DIR, prints restore command, records backup_dir in passport.json
+        res_apply = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--apply-staged")
+        self.assertEqual(res_apply.returncode, 0, msg=res_apply.stdout + res_apply.stderr)
+        self.assertIn("BACKUP SAVED:", res_apply.stdout)
+        self.assertIn("RESTORE COMMAND:", res_apply.stdout)
+        self.assertIn("Revised accuracy 84.2%", d_p.read_text(encoding="utf-8"))
+        self.assertTrue(cut_p.is_file())
+
+        pp = json.loads((run_dir / "passport.json").read_text(encoding="utf-8"))
+        self.assertTrue(pp.get("backup_dir"))
+        bk_dir = Path(pp["backup_dir"])
+        self.assertTrue((bk_dir / "backup_manifest.json").is_file())
+        bman = json.loads((bk_dir / "backup_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(bman["overwritten_files"]), 2)
+        self.assertEqual(len(bman["created_files"]), 1)
+        self.assertEqual(Path(bman["created_files"][0]["original_path"]).resolve(), cut_p.resolve())
+
+        # passport.py status surfaces Backup path
+        st_out = run_py(PA_SCRIPTS / "passport.py", "status", "--run-dir", str(run_dir))
+        self.assertEqual(st_out.returncode, 0)
+        self.assertIn("Backup:", st_out.stdout)
+        self.assertIn(str(bk_dir), st_out.stdout)
+
+        # Simulate /tmp cleanup / reboot by deleting run_dir completely!
+        shutil.rmtree(run_dir)
+        self.assertFalse(run_dir.exists())
+
+        # Post-apply manual edit guard: modifying live draft after apply must block --restore-backup without --force
+        d_p.write_text("# User edited after apply\n", encoding="utf-8")
+        r_blk = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--restore-backup", str(bk_dir))
+        self.assertNotEqual(r_blk.returncode, 0, msg="Must refuse to clobber post-apply manual edit without --force!")
+        self.assertIn("modified after --apply-staged", r_blk.stdout)
+
+        # --restore-backup --force restores exact pre-apply bytes and leaves newly created CUT_FINDINGS.md intact by default
+        r_rst = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--restore-backup", str(bk_dir), "--force")
+        self.assertEqual(r_rst.returncode, 0, msg=r_rst.stdout + r_rst.stderr)
+        self.assertEqual(sha256(d_p), orig_draft_sha)
+        self.assertEqual(sha256(s_p), orig_supp_sha)
+        self.assertTrue(cut_p.is_file(), msg="Created file should be left intact unless --remove-created is passed!")
+        self.assertIn("--remove-created", r_rst.stdout)
+
+        # Re-running --restore-backup --remove-created is idempotent on already-restored files AND removes unmodified created file!
+        r_rm = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--restore-backup", str(bk_dir), "--remove-created")
+        self.assertEqual(r_rm.returncode, 0, msg=r_rm.stdout + r_rm.stderr)
+        self.assertFalse(cut_p.exists())
+        self.assertIn("REMOVED CREATED", r_rm.stdout)
+
+        # Corrupting a backed-up file aborts restore on SHA-256 mismatch without touching live files
+        bk_file0 = bk_dir / bman["overwritten_files"][0]["backup_file"]
+        bk_file0.write_text("CORRUPTED", encoding="utf-8")
+        r_corrupt = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--restore-backup", str(bk_dir), "--force")
+        self.assertNotEqual(r_corrupt.returncode, 0)
+        self.assertIn("SHA-256 integrity check", r_corrupt.stdout)
+        self.assertEqual(sha256(d_p), orig_draft_sha)
+
+        # Custom --backup-dir works, refuses to overwrite an existing snapshot, and --no-backup skips backup cleanly
+        run_dir2 = self.tmp / "bk_run2"
+        self.assertEqual(run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(d_p), "--out", str(run_dir2)).returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir2)).returncode, 0)
+        custom_bk = self.tmp / "my_custom_backup"
+        r_cust = run_py(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir2),
+            "--apply-staged", "--backup-dir", str(custom_bk),
+        )
+        self.assertEqual(r_cust.returncode, 0, msg=r_cust.stdout + r_cust.stderr)
+        self.assertTrue((custom_bk / "backup_manifest.json").is_file())
+        # Reusing custom_bk with existing backup_manifest.json must abort!
+        r_reuse = run_py(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir2),
+            "--apply-staged", "--backup-dir", str(custom_bk),
+        )
+        self.assertNotEqual(r_reuse.returncode, 0)
+        self.assertIn("existing backup snapshot", r_reuse.stdout)
+
+        # --no-backup skips creating any backup dir
+        run_dir3 = self.tmp / "bk_run3"
+        self.assertEqual(run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(d_p), "--out", str(run_dir3)).returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir3)).returncode, 0)
+        r_nobk = run_py(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir3),
+            "--apply-staged", "--no-backup",
+        )
+        self.assertEqual(r_nobk.returncode, 0, msg=r_nobk.stdout + r_nobk.stderr)
+        self.assertNotIn("BACKUP SAVED:", r_nobk.stdout)
+        self.assertIsNone(json.loads((run_dir3 / "passport.json").read_text(encoding="utf-8"))["backup_dir"])
 
 
 if __name__ == "__main__":
