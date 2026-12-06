@@ -8,18 +8,18 @@ Defines Antigravity **Swarm mode** (default) and **Subagent Fallback mode** (`de
 
 1. **Turn-1 Creation Sequence (`post_message`, `read_board`, `swarm_wait` arrive on Turn 2):**
    - Call `swarm{action:"title", title:"paper-architect: <short title>"}`.
-   - If `channel` is exposed, create bare channel `narrative` **before** `add` (cross-area & Wave-2 traffic stays on `main`).
+   - Keep all swarm members on `main` (no extra channels needed—sharded `name:"results"` already isolates `@results` wakeups in Wave 1A).
    - Spawn ONLY roles present in `manifest.json` (`workspace:"inherit"`, leave `model` unset):
-     - `chief-editor` (**no `channels` arg** so it stays in `main`; subscribe to `narrative` on Turn 2 or read `channel:"*"`).
-     - `abstract`, `intro`, `discussion` → `channels:["narrative"]` (if H2-less `draft_full`, spawn `results-1` for `01_draft_full.md`).
-     - `results` sharded group (`name:"results", tasks:[...], channels:["narrative"]`) → `results-1..K` so `@results` wakes ONLY Results in Wave 1A.
-     - `supp-curator` *(if Supplement/Archive exists or may be created)* → `main` (strictly read-only; `kill`ed after Gate 2).
+     - `chief-editor`
+     - `abstract`, `intro`, `discussion` (if H2-less `draft_full`, spawn `results-1` for `01_draft_full.md`).
+     - `results` sharded group (`name:"results", tasks:[...]`) → `results-1..K` so `@results` wakes ONLY Results in Wave 1A.
+     - `supp-curator` *(if Supplement/Archive exists or may be created; strictly read-only; `kill`ed after Gate 2)*.
      - Write the Swarm UI Overview plan (`swarm_pane` `plan.json`) instead of adding a `narrator` (only add `narrator` if explicitly requested); if `swarm_monitor` is active on large runs, never brief, reply to, or `kill` it.
    - Print the verbatim `open_board` value on its own line and **end Turn 1** (no `post_message`/`swarm_wait` on Turn 1).
 2. **Board, Wave-2 Pooling & Hygiene:**
-   - Standard tags: `[DIAGNOSIS]`, `[TRANSFER-PROPOSE]`, `[TRANSFER-ACCEPT]`/`[TRANSFER-DECLINE]`, `[BLUEPRINT]`, `[done]`, `[FIX-REQUEST]`, `[AUDIT-PASS]`/`[AUDIT-FAIL]`. Cross-area traffic goes on `channel:"main"`.
+   - Standard tags on `main`: `[DIAGNOSIS]`, `[TRANSFER-PROPOSE]`, `[TRANSFER-ACCEPT]`/`[TRANSFER-DECLINE]`, `[BLUEPRINT]`, `[done]`, `[FIX-REQUEST]`, `[AUDIT-PASS]`/`[AUDIT-FAIL]`.
    - **Coordinator owns every wave transition** (workers report `[done]` to `@coordinator`; no peer `[BATON]` wakeups; **NEVER use `@all` for Wave 1A**). After Gate 2 `reorder`, include any changed `owned_legend_sections` in wakeups.
-   - **Wave-2 Pool Sizing (`W2` = remaining non-skipped editable `methods`/`methods_header`/`supp`/`supplement_header`/`archive`/`archive_preamble` after `SKILL.md` Phase-2 `settle-unchanged`):** `W2 ≤ 10` → 1 persistent worker/section; `W2 > 10` → keep Wave 1 `waiting` (0 token cost) and spawn bounded `methods-pool` (`min(6, n_methods)`) + `supp-pool` (`min(6, n_supp + n_archive)`) + `references`. Post `section_id -> worker_name` map on `main` before Phase 3.
+   - **Wave-2 Pool Sizing (`W2` = remaining non-skipped editable `methods`/`methods_header`/`supplement`/`supplement_preamble`/`supplement_header`/`archive`/`archive_preamble` after Phase-2 `settle-unchanged`; `manuscript_map.md` shows the initial Phase-0 count):** `W2 ≤ 10` → 1 persistent worker/section; `W2 > 10` → keep Wave 1 `waiting` (0 token cost) and spawn bounded `methods-pool` (`min(6, n_methods)`) + `supp-pool` (`min(6, n_supp + n_archive)`) + `references`. Post `section_id -> worker_name` map on `main` before Phase 3.
    - **Board Hygiene:** Keep posts `≤ 1,500 chars`, cite `#seq`, lowercase `[done]`, recover quota errors via `swarm{action:"model"}`, use `swarm_wait{since:<last_seq>}` while running, and end turn without `swarm_wait` at Gate 2.
 
 ---
@@ -32,16 +32,16 @@ Defines Antigravity **Swarm mode** (default) and **Subagent Fallback mode** (`de
 |---|---|---|---|
 | `chief-editor` | `venue_profiles.md`, `scidedense_rules.md`, `sections/tables_backmatter.md` | `<run_dir>/MASTER_BLUEPRINT.md` ONLY (never edits `sections/*`) | `manuscript_map.md`, `reverse_outline_*.md`, `assembled/*`, Tables, Backmatter, `COVER_LETTER.md`, `10_archive_*.md` |
 | `abstract` | `sections/abstract.md` (+ `introduction.md` if `has_unheaded_intro`; + `results.md` §4b if owning a legend) | `01_abstract.md` + **Title & approved Companion Frontmatter ONLY** of `00_frontmatter.md` (+ `06_other_*` `Highlights`/`Author Summary`, `owned_legend_sections` if assigned) | `manuscript_map.md`, `MASTER_BLUEPRINT.md`, finalized Wave 1A Results (`figure_spec_slices` if owning a legend) |
-| `intro` | `sections/introduction.md` (+ `results.md` §4b if owning a legend) | `02_introduction.md` (+ `00_frontmatter.md` Title if no `abstract`; + `owned_legend_sections` if assigned) | `manuscript_map.md`, `MASTER_BLUEPRINT.md`, finalized Wave 1A Results (`figure_spec_slices` if owning a legend) |
-| `results-1..K` | `sections/results.md`, `scidedense_rules.md` (+ `discussion.md` on final `results-K` if `combined_results_discussion`) | `03_results_XX_*.md` (or `01_draft_full.md`; + `00_header` on `results-1` if editable) + **`owned_legend_sections` ONLY** | `MASTER_BLUEPRINT.md`, `readonly_legend_sections`, `readonly_table_sections`, `figure_spec_slices` |
-| `discussion` | `sections/discussion.md` (+ `results.md` §4b if assigned an `unassigned_legend`) | `04_discussion.md` (+ `06_other_*` `Limitations` / `Conclusions` if assigned) | `manuscript_map.md`, `MASTER_BLUEPRINT.md`, finalized Wave 1A Results |
+| `intro` | `sections/introduction.md` (+ `results.md` §4b if owning a legend) | `02_introduction.md` (+ `00_frontmatter.md` Title under Frontmatter Lock if no `abstract`; + `owned_legend_sections` if assigned) | `manuscript_map.md`, `MASTER_BLUEPRINT.md`, finalized Wave 1A Results (`figure_spec_slices` if owning a legend) |
+| `results-1..K` | `sections/results.md`, `scidedense_rules.md` (+ `discussion.md` on final `results-K` if `combined_results_discussion`) | `03_results_XX_*.md` (or `01_draft_full.md`; + `00_header` on `results-1` if editable; + `00_frontmatter.md` Title under Frontmatter Lock if neither `abstract` nor `intro`) + **`owned_legend_sections` ONLY** | `MASTER_BLUEPRINT.md`, `readonly_legend_sections`, `readonly_table_sections`, `figure_spec_slices` |
+| `discussion` | `sections/discussion.md` (+ `results.md` §4b if assigned an `unassigned_legend`) | `04_discussion*.md` (incl. `## Conclusions`; + `06_other_*` `Limitations` if assigned) | `manuscript_map.md`, `MASTER_BLUEPRINT.md`, finalized Wave 1A Results |
 | `supp-curator` *(Ph 1)* | `sections/supplement.md` | **NONE** (read-only; `kill`ed after Gate 2) | `manuscript_map.md`, `sections/08_supp_*.md`, `sections/10_archive_*.md` |
 | `methods-* / pool` | `sections/methods.md` (+ `results.md` §4b if owning a legend) | Strictly 1 assigned `05_methods_XX_*.md` / `methods_header` at a time (+ `owned_legend_sections` if assigned) | `MASTER_BLUEPRINT.md`, `transfer_ledger.json`, finalized Results (`figure_spec_slices` if owning a legend) |
 | `supp-* / pool` | `sections/supplement.md` (+ `sections/references.md` no-fabrication/no-renumbering lock if editing SI `## References`) | Strictly 1 assigned `08_supp_*.md` / `supplement_header` / `10_archive_*.md` / `archive_preamble` at a time (`00_preamble.md` TOC **last**) | `MASTER_BLUEPRINT.md`, `transfer_ledger.json`, `baseline/` |
 | `references` | `sections/references.md` | `09_references*.md` (hygiene/advisory; no manual renumbering) | `manuscript_map.md`, `MASTER_BLUEPRINT.md`, finalized `sections/*` |
 | `integrity-auditor` *(Ph 4)* | **NONE** (checks against Blueprint + Layer A/B/C rules) | **NONE** (strictly read-only) | `manifest.json`, `MASTER_BLUEPRINT.md`, `reverse_outline_diff.md`, `transfer_ledger.json`, `baseline/*`, `assembled/*`, `verify_shadow/*` |
 
-*(Coordinator explicitly assigns any remaining `role == "other"` H2 or `unassigned_legends` item to the closest narrative owner so zero editable sections go unowned.)*
+*(Coordinator explicitly assigns any remaining `role == "other"` H2, `00_frontmatter.md`, or `unassigned_legends` item to the closest narrative owner so zero editable sections go unowned.)*
 
 ---
 
@@ -49,10 +49,10 @@ Defines Antigravity **Swarm mode** (default) and **Subagent Fallback mode** (`de
 
 **Shared Worker Contract *(prepend to Briefs A, B, E)*:**
 ```text
-HARD CONTRACT: All empirical findings, numbers, tests, sample sizes, and conclusions are ASSUMED CORRECT. Never critique validity, rerun analyses, fabricate missing values/citations (log gaps as [AUTHOR ADVISORY]), or silently resolve numeric conflicts (leave untouched and log [AUTHOR ADVISORY: INTERNAL CONTRADICTION]). Pre-Trim Conservation: never drop a section-unique number unless verified elsewhere in Main/Tables/Methods/Supplement or registered in the Transfer Ledger (valid precision rounding like 84.2% vs 84.18% is permitted). Maintain clean formal prose: 0 prose em dashes `—`, 0 spaced en dashes ` – ` (never swap dashes for parens), 0 AI staging, and 0 `>60w` sentences; preserve `$...$`/`$$...$$` math, table cells, citations, and `{{placeholder}}` tokens.
+HARD CONTRACT: All empirical findings, numbers, tests, sample sizes, and conclusions are ASSUMED CORRECT. Never critique validity, rerun analyses, fabricate missing values/citations (log gaps as [AUTHOR ADVISORY]), or silently resolve numeric conflicts (leave untouched and log [AUTHOR ADVISORY: INTERNAL CONTRADICTION]). Pre-Trim Conservation: never drop a section-unique number unless verified elsewhere in Main/Tables/Methods/Supplement or registered in the Transfer Ledger (valid precision rounding like 84.2% vs 84.18% is permitted). Frontmatter Lock (if owning 00_frontmatter.md): edit ONLY Title & approved Companion Frontmatter; never alter authors, affiliations, correspondence, or YAML. Maintain clean formal prose: 0 prose em dashes `—`, 0 spaced en dashes ` – ` (never swap dashes for parens), 0 AI staging, 0 `>60w` sentences; split `MONOLITH >200w`, `MONOLITH 9s+`, and `1-SENT WALL` paragraphs from reverse_outline_baseline.md; preserve `$...$`/`$$...$$` math, table cells, citations, and `{{placeholder}}` tokens.
 ```
 
-### A. `chief-editor` Brief (added without `channels` so it lives in `main`)
+### A. `chief-editor` Brief
 ```text
 You are Chief Editor (Overseer). Run dir: <run_dir> | Venue: <venue> | Archetype: <archetype> | Spelling: <uk_or_us>
 [Prepend Shared Worker Contract.] NEVER edit <run_dir>/sections/.
@@ -79,7 +79,7 @@ You own ONLY: <owned_section_paths> (DO NOT touch other files; read-only context
 Read before acting: <assigned_rubrics_from_§2> + <run_dir>/context/manuscript_map.md + your owned & read-only files.
 [Prepend Shared Worker Contract.]
 Phase 1 (Read-Only Diagnosis — DO NOT edit): Post on channel:"main": "@chief-editor [DIAGNOSIS]" (<=1,500 chars): core takeaway, rubric gaps, monolith/density & headline vs demotion triage, Figure Advisories, and [TRANSFER-PROPOSE] items (`move`/`demote_to_supp`/`copy_promote`, or `cut_to_archive`—never auto-cut; cross-area to supp-curator on channel:"main"; max 2 exchanges).
-Phase 2 (ONLY when paged by @coordinator after Gate 2; if `combined_results_discussion`, final `results-K` runs its closing synthesis in Wave 1B): Read <run_dir>/MASTER_BLUEPRINT.md (§1–§3) and <run_dir>/transfer_ledger.json. Pull incoming text STRICTLY from transfer_ledger.json["verbatim_excerpt"] (never read live sibling files). Edit owned file(s), mark every T-ID:
+Phase 2 (ONLY when paged by @coordinator after Gate 2; if `combined_results_discussion`, final `results-K` runs its closing synthesis in Wave 1B): Read <run_dir>/MASTER_BLUEPRINT.md (§1–§3, plus §4 for structural actions or pre-assigned temporary `[N]` IDs for any restored `CUT_FINDINGS.md` citations) and <run_dir>/transfer_ledger.json. Pull incoming text STRICTLY from transfer_ledger.json["verbatim_excerpt"] (never read live sibling files). Edit owned file(s), mark every T-ID:
   python3 <skill_dir>/scripts/transfer_ledger.py mark --run-dir <run_dir> --id <T-ID> --event sent|received --agent <your_name>
 Run local check on EVERY edited owned file (must exit 0):
   python3 <skill_dir>/scripts/check_integrity.py --section-check --new <each_owned_file>
@@ -99,19 +99,22 @@ Post on channel:"main": (a) "@chief-editor [DIAGNOSIS]" mapping existing section
 You are the independent Integrity Auditor (STRICTLY READ-ONLY — NEVER edit manuscript files).
 Read <run_dir>/manifest.json (exact baseline/ & assembled/ paths), <run_dir>/MASTER_BLUEPRINT.md, and <run_dir>/context/reverse_outline_diff.md.
 1. Run Layer A deterministic gates:
-   - python3 <skill_dir>/scripts/transfer_ledger.py verify --run-dir <run_dir> --assembled
-   - Draft: python3 <skill_dir>/scripts/audit_numbers.py --show-all --strict-architect --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp <run_dir>/<supp_baseline> ...] [--supp <run_dir>/<supp_assembled> ...] [--old-archive <run_dir>/<archive_baseline> ...] [--archive <run_dir>/<archive_assembled> ...]
-   - Each pre-existing modified Supplement AND any pre-existing modified Archive (`CUT_FINDINGS.md`): run `audit_numbers.py --show-all --strict-architect --old <base> --new <asm>` passing `draft` + sibling Supplements/Archives via `--old-supp`/`--supp` (proving zero accidental deletion of prior Supplement or archived entries).
-   - Integrity (always pass --old-refs/--refs whenever external refs exist; pass --archive/--old-archive when archive exists): python3 <skill_dir>/scripts/check_integrity.py --show-all --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp ...] [--supp ...] [--old-refs <run_dir>/<refs_baseline> --refs <run_dir>/<refs_assembled>] [--old-archive ...] [--archive ...]
-   - Independent SI bibliography check: for any pre-existing modified Supplement with its own embedded `## References`, also run `check_integrity.py --show-all --old <supp_base> --new <supp_asm>`.
-   - Local verify_*.py against <run_dir>/verify_shadow/<study_dir>/ (excludes non-submitted archives; if targeting `*.template.md` and `verify_*.py` requires rendered numbers, run the project's read-only render script into a scratch output from verify_shadow using discovered `numbers.json` first or log rendered-only checks as post-apply; if verify_*.py hard-codes a repo DOCS/data path, import it in a read-only Python snippet overriding that path variable in memory to <run_dir>/verify_shadow/<study_dir> — confirm printed word counts match assembled/, NOT baseline/!).
+   - Ledger: `python3 <skill_dir>/scripts/transfer_ledger.py verify --run-dir <run_dir> --assembled`
+   - Draft numbers: `python3 <skill_dir>/scripts/audit_numbers.py --show-all --strict-architect --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp <run_dir>/<supp_baseline> ...] [--supp <run_dir>/<supp_assembled> ...] [--old-archive <run_dir>/<archive_baseline> ...] [--archive <run_dir>/<archive_assembled> ...]`
+   - Each pre-existing modified Supplement: run `audit_numbers.py --show-all --strict-architect --old <supp_base> --new <supp_asm>` passing `draft` + sibling Supplements via `--old-supp`/`--supp` and any Archives strictly via `--old-archive`/`--archive` (never `--supp`, so archive dates stay masked).
+   - Each pre-existing modified Archive (`CUT_FINDINGS.md`): run `audit_numbers.py --show-all --strict-architect --old-is-archive --old <arch_base> --new <arch_asm>` passing `draft` + Supplements via `--old-supp`/`--supp` (and sibling Archives via `--old-archive`/`--archive`).
+   - Draft integrity (always pass `--old-refs`/`--refs` when external refs exist; pass `--old-archive`/`--archive` when archive exists): `python3 <skill_dir>/scripts/check_integrity.py --show-all --old <run_dir>/<draft_baseline> --new <run_dir>/<draft_assembled> [--old-supp ...] [--supp ...] [--old-refs <run_dir>/<refs_baseline> --refs <run_dir>/<refs_assembled>] [--old-archive ...] [--archive ...]`
+   - Independent SI bibliography check: for any pre-existing modified Supplement with its own embedded `## References`, also run `check_integrity.py --show-all --old <supp_base> --new <supp_asm> [--old-archive ... --archive ...]`.
+   - Local `verify_*.py` against `<run_dir>/verify_shadow/<study_dir>/` (excludes non-submitted archives):
+     - If targeting `*.template.md` and `verify_*.py` requires rendered numbers, render into a scratch output from `verify_shadow` using discovered `numbers.json` first (or log rendered-only checks as post-apply).
+     - If `verify_*.py` hard-codes a repo DOCS/data path, import it in a read-only Python snippet overriding that path variable in memory to `<run_dir>/verify_shadow/<study_dir>` — confirm printed word counts match `assembled/`, NOT `baseline/`!
 2. Run Layer B adversarial mistake review (baseline/ vs assembled/):
-   (1) Assumed-Correct Findings Lock (0 altered findings/signs/CIs/tests/denominators/claim strength/comparator pairs/conditioning subsets/metric labels/citation attachments),
-   (2) Zero unapproved drops: every claim, negative control, falsification, caveat, and `NS` flag stays in the submitted bundle UNLESS explicitly approved at Gate 2 as `cut_to_archive` and preserved verbatim in `CUT_FINDINGS.md` (NEVER block author-approved cuts or revision reserves once verbatim in `CUT_FINDINGS.md`; check the 4-point Cut Ripple items per scidedense_rules.md, log a non-blocking wording advisory only if a retained sentence now needs softened scope, and BLOCK any unapproved silent drop),
-   (3) Transfer Ledger fidelity (exact stats & context preserved, incl. verbatim `cut_to_archive` arrivals),
-   (4) Figure panel anchors, inline images/captions, Table immutability & Supplement pointers intact,
-   (5) Zero fabricated methods/citations/numbers (genuine gaps logged as [AUTHOR ADVISORY]),
-   (6) Blueprint compliance (Glossary, spelling lock, zero prose em-dash / AI-staging regressions).
+   - (1) Assumed-Correct Findings Lock: 0 altered findings/signs/CIs/tests/denominators/claim strength/comparator pairs/conditioning subsets/metric labels/citation attachments.
+   - (2) Zero unapproved drops: every claim, negative control, falsification, caveat, and `NS` flag stays in the submitted bundle UNLESS approved at Gate 2 as `cut_to_archive` and preserved verbatim in `CUT_FINDINGS.md` (never block approved cuts/reserves; check 4-point Cut Ripple per `scidedense_rules.md`, log a non-blocking advisory if a retained sentence needs softened scope, BLOCK any unapproved silent drop).
+   - (3) Transfer Ledger fidelity: exact stats & context preserved (incl. verbatim `cut_to_archive` arrivals).
+   - (4) Figure panel anchors, inline images/captions, Table immutability & Supplement pointers intact.
+   - (5) Zero fabricated methods/citations/numbers (genuine gaps logged as `[AUTHOR ADVISORY]`).
+   - (6) Blueprint compliance: Glossary, spelling lock, zero prose em-dash / AI-staging regressions.
 3. Run Layer C Before -> After Anti-Churn & Improvement Review (strictly presentation-focused; NEVER critique scientific/statistical validity):
    Produce a compact Markdown review block (saved verbatim by Coordinator to `<run_dir>/FINAL_REVIEW.md`):
    - Per-Section Verdict Table (`Section | Verdict: IMPROVED / NEUTRAL / REGRESSED | Key Delta`) for all edited sections.
@@ -128,7 +131,7 @@ Read once upfront: <assigned_rubrics_from_§2> and <run_dir>/MASTER_BLUEPRINT.md
 [Prepend Shared Worker Contract.]
 OWNERSHIP RULE: Edit ONLY your assigned section (<sec_id> -> <file_path>, plus any assigned `owned_legend_sections`); once you post `[done]`, it is LOCKED read-only unless targeted by a Coordinator `[FIX-REQUEST]`.
 For each assigned section:
-  1. Re-read <run_dir>/transfer_ledger.json fresh; pull incoming text STRICTLY from verbatim_excerpt; obey MASTER_BLUEPRINT.md §1–§3.
+  1. Re-read <run_dir>/transfer_ledger.json fresh; pull incoming text STRICTLY from verbatim_excerpt; obey MASTER_BLUEPRINT.md §1–§3 (plus §4 for any structural actions or restored-citation temporary `[N]` IDs).
   2. Apply your rubric surgically (for `10_archive_*.md` targets or restores, follow sections/supplement.md §2); log newly discovered out-of-scope moves as [AUTHOR ADVISORY].
   3. Mark every approved T-ID:
      python3 <skill_dir>/scripts/transfer_ledger.py mark --run-dir <run_dir> --id <T-ID> --event sent|received --agent <your_name>
@@ -143,7 +146,10 @@ For each assigned section:
 You are the References specialist (`references`). You own ONLY: <refs_section_path>.
 Read <skill_dir>/references/sections/references.md, <run_dir>/context/manuscript_map.md, <run_dir>/MASTER_BLUEPRINT.md, and finalized `sections/*` (read-only).
 HARD CONTRACT: NEVER invent or guess authors, years, titles, journals, pages, DOIs, or PMIDs, and NEVER manually renumber citations (Coordinator runs renumber_manuscript.py in Phase 3 if approved).
-Audit citation style (Numbered vs Author-Year), bijection, duplicates, formatting uniformity, independent SI bibliography rules, any Gate-2-approved `cut_to_archive` sole-cited ref removals, any restored findings' archived `### References` entries (append missing restored refs at the exact fresh temporary IDs pre-assigned in MASTER_BLUEPRINT.md §4 before Phase 3 renumbering), and comp-bio `[AUTHOR ADVISORY]` items. Apply only safe formatting hygiene, run:
+Audit & apply safe formatting hygiene only:
+  - Citation style (Numbered vs Author-Year), bijection, duplicates, formatting uniformity, independent SI bibliography rules, and comp-bio `[AUTHOR ADVISORY]` items.
+  - Gate-2-approved `cut_to_archive` sole-cited ref removals and restored findings' archived `### References` entries (append missing restored refs at the exact fresh temporary IDs pre-assigned in `MASTER_BLUEPRINT.md` §4 before Phase 3 renumbering).
+Run local check:
   python3 <skill_dir>/scripts/check_integrity.py --section-check --new <refs_section_path>
 [If >15 editable sections: python3 <skill_dir>/scripts/passport.py mark-section --run-dir <run_dir> --section <sec_id> --agent references]
 Post on channel:"main": "@coordinator [done] <sec_id>: <style, bijection status, advisories>".

@@ -61,12 +61,43 @@ def write_utf8_exact(path: Path, text: str) -> None:
     path.write_bytes(text.encode("utf-8"))
 
 
+class BatchRollbackError(RuntimeError):
+    """Raised by `atomic_write_batch` when a write fails AND rollback of earlier writes also fails."""
+
+    def __init__(self, original_error: Exception, rollback_errors: list[tuple[Path, Exception]]) -> None:
+        self.original_error = original_error
+        self.rollback_errors = rollback_errors
+        failed_paths = ", ".join(str(p) for p, _ in rollback_errors)
+        super().__init__(
+            f"Batch write failed ({original_error}) and rollback failed for {len(rollback_errors)} file(s): {failed_paths}"
+        )
+
+
+def is_rel_path(path: Path, parent: Path) -> bool:
+    """Return True if resolved `path` is equal to or inside resolved `parent`."""
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def load_json(path: Path) -> dict:
     return json.loads(path.read_bytes().decode("utf-8"))
 
 
-def save_json_atomic(path: Path, data: dict) -> None:
-    atomic_write_bytes(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+def save_json_atomic(
+    path: Path,
+    data: dict,
+    preserve_mode: bool = True,
+    mode: int | None = None,
+) -> None:
+    atomic_write_bytes(
+        path,
+        (json.dumps(data, indent=2) + "\n").encode("utf-8"),
+        preserve_mode=preserve_mode,
+        mode=mode,
+    )
 
 
 def atomic_write_bytes(
@@ -99,22 +130,25 @@ def atomic_write_bytes(
 
 
 def atomic_write_batch(writes: list[tuple[Path, bytes]], preserve_mode: bool = True) -> None:
-    """Write multiple files atomically with full rollback (restoring bytes or unlinking newly created files)."""
+    """Write multiple files atomically with full rollback; raises BatchRollbackError if rollback itself fails."""
     applied: list[tuple[Path, bytes | None]] = []
     try:
         for target, data in writes:
             prev = target.read_bytes() if target.exists() else None
             atomic_write_bytes(target, data, preserve_mode=preserve_mode)
             applied.append((target, prev))
-    except Exception:
+    except Exception as orig_exc:
+        rb_errors: list[tuple[Path, Exception]] = []
         for target, prev in reversed(applied):
             try:
                 if prev is None:
                     target.unlink(missing_ok=True)
                 else:
                     atomic_write_bytes(target, prev, preserve_mode=preserve_mode)
-            except Exception:
-                pass
+            except Exception as rb_exc:
+                rb_errors.append((target, rb_exc))
+        if rb_errors:
+            raise BatchRollbackError(orig_exc, rb_errors) from orig_exc
         raise
 
 
@@ -169,14 +203,12 @@ def yaml_frontmatter_end_line(lines: list[str]) -> int:
 def _strip_line_html_comments(
     line_no_eol: str,
     in_comment: bool,
-    mask_inline_code_fn: Callable[[str], str] | None = None,
 ) -> tuple[str, bool]:
     """
     Strip HTML comment segments on one line in a single left-to-right pass over raw indices
     (respecting CommonMark inline code spans without letting unmatched backticks inside comments
     corrupt comment boundaries or offset slices). Returns `(remaining_text, new_in_comment)`.
     """
-    del mask_inline_code_fn  # retained for signature compatibility; scanner handles inline code directly
     if in_comment:
         end_i = line_no_eol.find("-->")
         if end_i == -1:
@@ -255,7 +287,6 @@ def _strip_line_html_comments(
 
 def iter_markdown_lines(
     lines: list[str],
-    mask_inline_code_fn: Callable[[str], str],
     fence_toggle_fn: Callable[[str, str | None], tuple[bool, str | None]],
     skip_yaml: bool = True,
 ) -> Iterator[tuple[int, str, str]]:
@@ -272,14 +303,18 @@ def iter_markdown_lines(
         if idx == 0:
             s = s.lstrip("\ufeff")
         if in_comment:
-            s, in_comment = _strip_line_html_comments(s, True, mask_inline_code_fn)
+            s, in_comment = _strip_line_html_comments(s, True)
             if not s.strip():
                 continue
+            # A comment-closing line (`--> ...`) has already stripped any trailing comments
+            # and cannot start a CommonMark fenced code block.
+            yield idx, raw, s
+            continue
         toggled, fence_char = fence_toggle_fn(s, fence_char)
         if toggled or fence_char is not None:
             continue
         if "<!--" in s:
-            s, in_comment = _strip_line_html_comments(s, False, mask_inline_code_fn)
+            s, in_comment = _strip_line_html_comments(s, False)
             if not s.strip():
                 continue
         yield idx, raw, s

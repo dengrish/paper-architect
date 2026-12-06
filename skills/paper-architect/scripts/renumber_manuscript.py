@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 Deterministic, bijection-verified sequential renumberer for `paper-architect`.
 
 Run strictly AFTER Phase 3 `chief-editor` edits settle (and BEFORE Phase 4
@@ -88,20 +88,116 @@ def _mask_spans_preserving_newlines(text: str, spans: list[tuple[int, int]]) -> 
     return "".join(buf)
 
 
-def _protected_spans(text: str, skip_yaml: bool = True) -> list[tuple[int, int]]:
-    """Return sorted merged char spans matching check_integrity.py guards (single-pass fence/inline-code/comment safe)."""
+def _find_line_comment_spans(line: str) -> tuple[list[tuple[int, int]], bool]:
+    """Scan one line outside CommonMark inline code; return `(comment_spans, opened_unclosed_comment)`."""
+    if "<!--" not in line:
+        return [], False
     spans: list[tuple[int, int]] = []
-    if skip_yaml:
-        m_yaml = ci.YAML_FRONTMATTER_RE.match(text)
-        if m_yaml:
-            spans.append((m_yaml.start(), m_yaml.end()))
-    for m in ci.CODE_FENCE_RE.finditer(text):
-        spans.append((m.start(), m.end()))
+    i = 0
+    n = len(line)
+    no_close_lens: set[int] = set()
+    while i < n:
+        if line.startswith("<!--", i):
+            end_i = line.find("-->", i + 4)
+            if end_i == -1:
+                spans.append((i, n))
+                return spans, True
+            spans.append((i, end_i + 3))
+            i = end_i + 3
+            continue
+        if line[i] == "`":
+            bs = 0
+            b = i - 1
+            while b >= 0 and line[b] == "\\":
+                bs += 1
+                b -= 1
+            escaped = (bs % 2 == 1)
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            rlen = j - i
+            if escaped and rlen == 1:
+                i = j
+                continue
+            eff_rlen = (rlen - 1) if escaped else rlen
+            if eff_rlen not in no_close_lens:
+                k = j
+                closed = -1
+                while k < n:
+                    if line[k] == "`":
+                        k2 = k
+                        while k2 < n and line[k2] == "`":
+                            k2 += 1
+                        if (k2 - k) == eff_rlen:
+                            closed = k2
+                            break
+                        k = k2
+                    else:
+                        k += 1
+                if closed != -1:
+                    i = closed
+                    continue
+                no_close_lens.add(eff_rlen)
+            i = j
+            continue
+        i += 1
+    return spans, False
 
-    no_fence = _mask_spans_preserving_newlines(text, spans)
-    # Single-pass left-to-right comment scanner prevents both `` `<!--` `` AND `<!-- `unclosed -->` corruption
-    for st, en in ci._find_html_comment_spans_outside_code(no_fence):
-        spans.append((st, en))
+
+def _protected_spans(text: str, skip_yaml: bool = True) -> list[tuple[int, int]]:
+    """Return sorted merged char spans matching check_integrity.py guards (YAML, fences, HTML comments, links, code, math)."""
+    spans: list[tuple[int, int]] = []
+    lines = text.splitlines(keepends=True)
+    start_line = ps.yaml_frontmatter_end_line(lines) if skip_yaml else 0
+    line_off = 0
+    if start_line > 0:
+        yaml_end = sum(len(lines[i]) for i in range(start_line))
+        spans.append((0, yaml_end))
+        line_off = yaml_end
+
+    # Single-pass line state machine handles BOTH fences inside HTML comments AND HTML comments inside fences
+    fence_char: str | None = None
+    fence_start: int | None = None
+    in_comment = False
+    for idx in range(start_line, len(lines)):
+        raw = lines[idx]
+        s = raw.rstrip("\r\n")
+        if idx == 0:
+            s = s.lstrip("\ufeff")
+        if fence_char is not None:
+            _toggled, fence_char = ci._fence_toggle(s, fence_char)
+            if fence_char is None and fence_start is not None:
+                spans.append((fence_start, line_off + len(raw)))
+                fence_start = None
+            line_off += len(raw)
+            continue
+        if in_comment:
+            end_i = raw.find("-->")
+            if end_i == -1:
+                spans.append((line_off, line_off + len(raw)))
+                line_off += len(raw)
+                continue
+            spans.append((line_off, line_off + end_i + 3))
+            in_comment = False
+            rest = raw[end_i + 3 :]
+            if "<!--" in rest:
+                c_spans, in_comment = _find_line_comment_spans(rest)
+                for cst, cen in c_spans:
+                    spans.append((line_off + end_i + 3 + cst, line_off + end_i + 3 + cen))
+            line_off += len(raw)
+            continue
+        toggled, fence_char = ci._fence_toggle(s, fence_char)
+        if toggled:
+            fence_start = line_off
+            line_off += len(raw)
+            continue
+        if "<!--" in raw:
+            c_spans, in_comment = _find_line_comment_spans(raw)
+            for cst, cen in c_spans:
+                spans.append((line_off + cst, line_off + cen))
+        line_off += len(raw)
+    if fence_start is not None:
+        spans.append((fence_start, len(text)))
 
     no_fence_or_comment = _mask_spans_preserving_newlines(text, spans)
     inline_code_masked = ci._mask_inline_code(no_fence_or_comment, " ", preserve_len=True)
@@ -113,7 +209,9 @@ def _protected_spans(text: str, skip_yaml: bool = True) -> list[tuple[int, int]]
     if ref_def_ids:
         for m in ci.MD_REF_LINK_RE.finditer(inline_code_masked):
             if int(m.group(1)) in ref_def_ids:
-                spans.append((m.start(), m.end()))
+                # Keep link label `[Supplementary Note 2]` editable; mask only the trailing `[N]` ref-link bracket
+                brk_idx = inline_code_masked.rfind("[", m.start(), m.start(1))
+                spans.append((brk_idx if brk_idx != -1 else m.start(), m.end()))
     for pat in (ci.MD_IMAGE_RE, ci.BARE_URL_RE):
         for m in pat.finditer(inline_code_masked):
             spans.append((m.start(), m.end()))
@@ -154,7 +252,7 @@ def _find_embedded_refs_span(text: str) -> tuple[int, int] | None:
 
     ref_start_line: int | None = None
     ref_level = 2
-    for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+    for idx, _raw, s in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=True):
         m_h = re.match(r"^(#{1,6})\s+(.+?)\s*$", s)
         if m_h:
             lvl = len(m_h.group(1))
@@ -264,9 +362,9 @@ def _parse_reference_entries(
     """
     lines = refs_text.splitlines(keepends=True)
     bom = "\ufeff" if (lines and lines[0].startswith("\ufeff")) else ""
-    entry_starts: list[tuple[int, int, str, str, str]] = []  # (line_idx, num, pre_num, post_num, first_body)
+    raw_candidates: list[tuple[int, int, int, str, str, str]] = []  # (line_idx, indent, num, pre_num, post_num, first_body)
 
-    for idx, raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=False):
+    for idx, raw, s in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=False):
         m = REF_ENTRY_LINE_RE.match(s)
         if m:
             num = int(m.group("num"))
@@ -278,8 +376,26 @@ def _parse_reference_entries(
                 use_m, use_line = (m_raw, raw_no_eol) if m_raw else (m, s)
                 pre_num = use_m.group("lead") + use_m.group("open")
                 post_num = use_m.group("close") + use_m.group("trail")
+                lead_ws = re.match(r"^[ \t]*", pre_num)
+                indent_len = len((lead_ws.group(0) if lead_ws else "").expandtabs(4))
                 rest = use_line[use_m.end() :]
-                entry_starts.append((idx, num, pre_num, post_num, rest))
+                raw_candidates.append((idx, indent_len, num, pre_num, post_num, rest))
+
+    if not raw_candidates:
+        return refs_text, "", {}, [], [], []
+
+    # Guard against hard-wrapped continuation lines beginning with a year (`   1953. Vol 171...`)
+    # or indented numbered sub-items while preserving right-aligned lists (`  1.` .. `100.`).
+    min_indent = min(c[1] for c in raw_candidates)
+    entry_starts: list[tuple[int, int, str, str, str]] = []
+    for idx, indent_len, num, pre_num, post_num, rest in raw_candidates:
+        if entry_starts and indent_len >= min_indent + 2:
+            prev_idx, prev_num, prev_pre, prev_post, _ = entry_starts[-1]
+            prev_prefix_len = len(f"{prev_pre}{prev_num}{prev_post}".expandtabs(4))
+            prev_line_nonempty = idx > prev_idx and bool(lines[idx - 1].strip())
+            if prev_line_nonempty and (num >= 1900 or indent_len >= prev_prefix_len):
+                continue
+        entry_starts.append((idx, num, pre_num, post_num, rest))
 
     if not entry_starts:
         return refs_text, "", {}, [], [], []
@@ -547,17 +663,22 @@ def renumber_citations(
                 f"(preventing Main-Text bibliography cross-contamination)."
             )
             continue
-        c_matches = _iter_valid_citation_matches(c_txt, exclude_span=None)
+        c_excl = c_emb if is_arch else None
+        c_matches = _iter_valid_citation_matches(c_txt, exclude_span=c_excl)
         c_ids = {n for _, _, ns in c_matches for n in ns}
         unmapped = sorted(n for n in c_ids if n not in full_perm)
         if unmapped:
-            kind_lbl = "archive" if is_arch else "companion"
+            if not is_arch:
+                return False, msgs + [
+                    f"ERROR: companion {cp.name} shares the main bibliography but cites unmapped/missing citation ID(s) "
+                    f"{unmapped}; aborting to prevent silently desyncing {cp.name} from renumbered references."
+                ], {}
             msgs.append(
-                f"  WARNING: SKIPPED citation sync for {kind_lbl} {cp.name}: citation ID(s) {unmapped} "
+                f"  WARNING: SKIPPED citation sync for archive {cp.name}: citation ID(s) {unmapped} "
                 f"were removed from live references (skipping rewrite prevents ID collision; original IDs preserved)."
             )
             continue
-        c_new = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=None)
+        c_new = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=c_excl)
         if c_new != c_txt:
             pending_map[cp.resolve()] = c_new
             msgs.append(f"  {'Archive' if is_arch else 'Companion'} synced: {cp.name}")
@@ -640,20 +761,37 @@ def _iter_supp_note_xref_matches(
     return raw_hits
 
 
+def _match_raw_supp_note_heading(raw_no_eol: str) -> re.Match[str] | None:
+    """Match a Supplementary Note heading on a raw line while preserving leading `-->` / inline `<!-- ... -->` comments."""
+    return re.match(
+        r"^(?P<pre>(?:(?:(?!<!--).)*?-->[ \t]*)?(?:[ \t]*<!--.*?-->[ \t]*)*"
+        r"#{2,3}[ \t]+(?:<!--.*?-->[ \t]*)*(?:\*{1,2}|_{1,2})?"
+        r"(?i:(?:Supplementary|Supporting|Supp\.?)\s+Note\s+))"
+        r"(?P<sflag>S?)(?P<num>\d+)\b(?P<rest>.*)$",
+        raw_no_eol,
+    )
+
+
 def _extract_supp_note_headings(supp_text: str) -> tuple[dict[tuple[str, int], str], list[tuple[str, int]]]:
     """Return `({(s_flag, num): normalized_heading_rest_and_body}, duplicate_keys)` for H2/H3 Supplementary Note blocks."""
     lines = supp_text.splitlines(keepends=True)
-    blocks: list[tuple[int, int, str, int, str]] = []  # (line_idx, level, s_flag, num, rest)
+    blocks: list[tuple[int, int, str, int, str]] = []  # (line_idx, level, s_flag, num, raw_rest)
     all_headings: list[tuple[int, int]] = []  # (line_idx, level) outside YAML/fences/HTML comments
 
-    for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+    for idx, raw, s in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=True):
         mh = re.match(r"^(#{1,6})\s+", s)
         if mh:
             all_headings.append((idx, len(mh.group(1))))
         m_n = SUPP_NOTE_HEADING_RE.match(s)
         if m_n:
             lvl = len(m_n.group("hashes").strip())
-            blocks.append((idx, lvl, m_n.group("sflag"), int(m_n.group("num")), m_n.group("rest").strip()))
+            raw_no_eol = raw.rstrip("\r\n")
+            if idx == 0:
+                raw_no_eol = raw_no_eol.lstrip("\ufeff")
+            m_raw = _match_raw_supp_note_heading(raw_no_eol)
+            # Keep raw trailing text (including any unclosed `<!-- ...` opener) so body bijection stays comment-balanced
+            rest_txt = m_raw.group("rest").strip() if m_raw else m_n.group("rest").strip()
+            blocks.append((idx, lvl, m_n.group("sflag"), int(m_n.group("num")), rest_txt))
 
     out: dict[tuple[str, int], str] = {}
     dups: list[tuple[str, int]] = []
@@ -679,6 +817,7 @@ def _format_note_list(pairs: list[tuple[str, int]], orig_spec: str) -> str:
         return f"{uniq[0][0]}{uniq[0][1]}"
     dash = "-" if ("-" in orig_spec and "–" not in orig_spec) else "–"
     has_and = bool(re.search(r"\band\b", orig_spec))
+    was_range = ("–" in orig_spec) or ("-" in orig_spec)
     if len(uniq) == 2 and has_and and "," not in orig_spec:
         return f"{uniq[0][0]}{uniq[0][1]} and {uniq[1][0]}{uniq[1][1]}"
     # Compress consecutive runs of 3+
@@ -706,7 +845,7 @@ def _format_note_list(pairs: list[tuple[str, int]], orig_spec: str) -> str:
 
     if len(runs) == 1:
         return runs[0]
-    if has_and:
+    if has_and or was_range:
         if len(runs) == 2:
             return f"{runs[0]} and {runs[1]}"
         return ", ".join(runs[:-1]) + f", and {runs[-1]}"
@@ -764,23 +903,18 @@ def _rewrite_and_reorder_supp_note_blocks(
 
     heading_repls: list[tuple[int, int, str]] = []
     heading_spans: list[tuple[int, int]] = []
-    for idx, raw, s in ps.iter_markdown_lines(raw_lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+    for idx, raw, s in ps.iter_markdown_lines(raw_lines, ci._fence_toggle, skip_yaml=True):
         m_n = SUPP_NOTE_HEADING_RE.match(s)
         if m_n:
             raw_no_eol = raw.rstrip("\r\n")
             line_eol = raw[len(raw_no_eol) :]
             old_k = (m_n.group("sflag"), int(m_n.group("num")))
             new_sf, new_num = perm.get(old_k, old_k)
-            # Splice on the raw line (preserving any inline/leading/trailing HTML comments intact!)
-            m_lead = re.match(r"^(?:[ \t]*<!--.*?-->[ \t]*)*", raw_no_eol)
-            lead_prefix = m_lead.group(0) if m_lead else ""
-            m_raw = SUPP_NOTE_HEADING_RE.match(raw_no_eol[len(lead_prefix) :])
+            # Splice on the raw line (preserving closing `-->`, leading/inline/trailing HTML comments intact!)
+            m_raw = _match_raw_supp_note_heading(raw_no_eol)
             if m_raw:
                 new_rest = _rewrite_supp_notes_in_text(m_raw.group("rest"), perm, skip_yaml=False)
-                new_line = (
-                    f"{lead_prefix}{m_raw.group('hashes')}{m_raw.group('emph')}"
-                    f"{m_raw.group('prefix')}{new_sf}{new_num}{new_rest}{line_eol}"
-                )
+                new_line = f"{m_raw.group('pre')}{new_sf}{new_num}{new_rest}{line_eol}"
             else:
                 new_rest = _rewrite_supp_notes_in_text(m_n.group("rest"), perm, skip_yaml=False)
                 new_line = (
@@ -817,7 +951,7 @@ def _rewrite_and_reorder_supp_note_blocks(
 
     for target_lvl in (2, 3):
         heading_starts: list[tuple[int, int, int | None]] = []  # (idx, lvl, note_num_or_None)
-        for idx, _raw, s in ps.iter_markdown_lines(lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True):
+        for idx, _raw, s in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=True):
             mh = re.match(r"^(#{1,6})\s+", s)
             if mh:
                 lvl = len(mh.group(1))
@@ -966,7 +1100,7 @@ def renumber_supp_notes(
         s_old = _get(sp)
         s_lines = s_old.splitlines(keepends=True)
         first_h2_idx = next(
-            (idx for idx, _r, s in ps.iter_markdown_lines(s_lines, ci._mask_inline_code, ci._fence_toggle, skip_yaml=True) if re.match(r"^##\s+", s)),
+            (idx for idx, _r, s in ps.iter_markdown_lines(s_lines, ci._fence_toggle, skip_yaml=True) if re.match(r"^##\s+", s)),
             None,
         )
         if first_h2_idx is not None:
@@ -1010,6 +1144,13 @@ def renumber_supp_notes(
             return False, msgs + [
                 f"ERROR: Supplementary Note mention count changed ({len(draft_hits)} -> {len(new_draft_hits)}); aborting."
             ], {}
+        for old_h, new_h in zip(draft_hits, new_draft_hits):
+            exp_pairs = {perm.get(p, p) for p in old_h[4]}
+            got_pairs = set(new_h[4])
+            if exp_pairs != got_pairs:
+                return False, msgs + [
+                    f"ERROR: Supplementary Note mention bijection mismatch ({sorted(exp_pairs)} != {sorted(got_pairs)}); aborting."
+                ], {}
         for old_k, new_k in perm.items():
             if old_k in old_note_bodies:
                 if new_k not in new_note_bodies:

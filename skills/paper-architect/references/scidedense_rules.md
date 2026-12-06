@@ -4,19 +4,18 @@
 
 ---
 
-## Hard Invariants
+## De-Densification Invariants *(in addition to the Shared Worker Contract)*
 
-1. **Zero unapproved dropped claims, controls, or caveats.** Every finding, negative control, `NS` flag, sensitivity caveat, baseline, and protocol qualifier stays in the submitted bundle unless explicitly approved by the author at **Gate 2** as `cut_to_archive` into non-submitted `CUT_FINDINGS.md`. Agents **never auto-cut**.
-2. **100% numeric conservation, zero mutation & exact binding.** Every non-redundant lifted number must live in a cited Supplementary Note/Table, Methods section, or Gate-2-approved `CUT_FINDINGS.md`, verified by `audit_numbers.py --strict-architect` (passing `--archive`/`--old-archive` when an archive exists) and `transfer_ledger.py verify`.
+1. **Exact Statistical Binding:** Every non-redundant lifted number must live in a cited Supplementary Note/Table, Methods section, or Gate-2-approved `CUT_FINDINGS.md` (`audit_numbers.py --strict-architect` + `transfer_ledger.py verify`).
    - Never collapse distinct thresholds or tests under one shared modifier, `*P*`-value, or `[CI]`.
    - Never replace explicit comparators with vague filler (`"outperformed baselines"` unnamed).
    - Never cosmetically unwrap Rule-1 parentheticals or invent ranking/glue adjectives (`led by`, `approaching`) solely to lower parenthetical counts.
-3. **Internal Contradiction Protocol (Never Guess!).** Distinguish valid precision rounding (`84.2%` vs. `84.18%`, auto-reconciled by `audit_numbers.py`) from genuine contradictions (`84.1%` vs. `84.2%`, mismatched `n`, conflicting thresholds). Leave conflicting values untouched and emit `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` citing exact sections, lines, and verbatim quotes.
-4. **Acronym Preservation Across Moves & Demotions:**
-   - If editing or moving prose shifts an acronym's earliest occurrence, move the full expansion to the new first Main-Text occurrence.
-   - If demoting prose removes the sole Main-Text occurrence of an acronym still used bare in `Methods` or `Figure Legends`: keep the expansion in the Main-Text qualitative summary (when Legends use it) or flag it to `@coordinator` so Wave-2 `Methods` expands it on earliest use (within any Methods cap).
+2. **Valid Precision Rounding vs. Genuine Conflict:** Valid precision rounding (`84.2%` vs. `84.18%`, auto-reconciled by `audit_numbers.py`) is permitted; genuine conflicts (`84.1%` vs. `84.2%`, mismatched `n`, conflicting thresholds) stay untouched and are logged as `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` with exact sections, lines, and verbatim quotes.
+3. **Acronym Preservation Across Moves & Demotions:**
+   - If editing/moving prose shifts an acronym's earliest occurrence, move the full expansion to the new first Main-Text occurrence.
+   - If demoting prose removes the sole Main-Text occurrence of an acronym still used bare in `Methods` or `Figure Legends`: keep the expansion in the Main-Text qualitative summary (for Legends) or flag it to `@coordinator` so Wave-2 `Methods` expands it on earliest use.
    - Standalone Legends, Tables, and Supplementary Notes may locally expand non-universal acronyms on first use.
-5. **Idempotency.** Never force cuts on an already-lean section (`≤ 4.0 nums/sent`, `≤ 1.0 content paren/sent`, clear arc)—zero edits on a clean subsection is success.
+4. **Idempotency:** Never force cuts on an already-lean section (`≤ 4.0 nums/sent`, `≤ 1.0 content paren/sent`, clear arc)—zero edits on a clean subsection is success.
 
 ---
 
@@ -43,6 +42,6 @@ Flag a non-Abstract body section for de-densification whenever it hits any trigg
 ## Archival, Cutting & Copy-Promotion
 
 - **Section-mapped Supplement archival (default):** Append relocated stats + concise narrative context into the **matching existing `Supplementary Note` or `Supplementary Table`** so Note order stays intact; use descriptive scientific headings on any new Note (never meta-editing titles).
-- **Cutting or reserving findings (`cut_to_archive` → `CUT_FINDINGS.md`):** Workers may propose `cut_to_archive` in Phase 1 for any off-thesis, weak/redundant, revision-reserve, or control/caveat-adjacent finding (never auto-cut). `chief-editor` lists each proposal at Gate 2 with its cut category and **4-point Cut Ripple notes**: (a) sole-cited `[N]` refs (archive under `### References` in `CUT_FINDINGS.md` + ask `REFERENCES.md` decision), (b) sole-cited Fig/panel/Legend (Figure Revision Advisory), (c) sole-cited Supp Note/Table (co-archive or flag orphan), and (d) sole first-use acronym expansion (migrate to earliest surviving use). Every entry preserves verbatim prose, numbers, citations, template tokens, and origin for clean restoration (`--archive` / `--old-archive`) or peer-review revision responses.
+- **Cutting or reserving findings (`cut_to_archive` → `CUT_FINDINGS.md`):** Workers may propose `cut_to_archive` in Phase 1 for any off-thesis, weak/redundant, revision-reserve, or control/caveat-adjacent finding (never auto-cut). `chief-editor` lists each proposal at Gate 2 with its cut category and **4-point Cut Ripple notes**: (a) sole-cited `[N]` refs, (b) sole-cited Fig/panel/Legend (Figure Revision Advisory), (c) sole-cited Supp Note/Table, and (d) sole first-use acronym expansion. Archive/restore formatting follows `sections/supplement.md` §2.
 - **Copy-promoting Supplement → Main Text:** Default to **`copy_promote`** (retaining Supplement provenance verbatim), sanitize internal run IDs/code backticks to Main-Text register, and coordinate matching Wave 1B Abstract/Discussion updates.
 

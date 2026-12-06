@@ -15,5 +15,5 @@ Respect the active Discussion paragraph/word budget and venue requirements in `M
 
 ## 2. Computational Biology Specifics & Transfers
 - **No brand-new empirical findings:** Anchor Discussion qualitatively or with at most 1–2 headline magnitudes already in Results (every result interpreted here must already appear in Results or Supplement; propose moving Discussion-only results to `results-*` in Phase 1).
-- **Cohesion & monoliths:** Keep a backward-linking Topic/Stress thematic chain across paragraphs, split `MONOLITH >200w`, `MONOLITH 9s+`, and `1-SENT WALL` blocks, and strip stacked defensive hedging without altering claim strength.
+- **Cohesion & tone:** Keep a backward-linking Topic/Stress thematic chain across paragraphs and strip stacked defensive hedging without altering claim strength.
 - **Transfers (propose in Phase 1):** Push OUT `-> results-*` (Discussion-only findings), `-> intro` (foundational definitions needed before Results §1), or `-> archive` (`cut_to_archive`, never auto-cut); Pull IN `<- results-*` / `methods-*` (leaked literature debates, mechanistic speculation, scope boundaries).

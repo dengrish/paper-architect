@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import difflib
-import json
 import os
 import re
 import shutil
@@ -50,9 +49,6 @@ BLOCK_START_RE = re.compile(
     rb"^(?:#{1,6}\s+|(?:\*{1,3}|_{1,3})?(?:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supporting\s+)?(?:Fig(?:ure)?\.?|Table|Note)\s+S?\d+|!\[|[-*+]\s+|\d+\.\s+|---|\||>|\{\{)",
     re.IGNORECASE,
 )
-
-sha256_bytes = ps.sha256_bytes
-sha256_file = ps.sha256_file
 
 
 def _detect_eol(chunks: list[bytes]) -> bytes:
@@ -142,7 +138,7 @@ def assemble_and_verify(
 
         asm_path = run_dir / src["assembled_file"]
         ps.atomic_write_bytes(asm_path, assembled_bytes)
-        asm_sha = sha256_bytes(assembled_bytes)
+        asm_sha = ps.sha256_bytes(assembled_bytes)
 
         if verify_roundtrip:
             expected_sha = src.get("baseline_sha256")
@@ -260,8 +256,8 @@ def _word_or_unified_diff(old_path: Path, new_path: Path, old_label: str | None 
         )
         if cp.returncode in (0, 1):
             return _clean_word_diff(cp.stdout, olbl, nlbl)
-    old_lines = old_path.read_bytes().decode("utf-8", errors="replace").splitlines(keepends=True) if old_path.is_file() else []
-    new_lines = new_path.read_bytes().decode("utf-8", errors="replace").splitlines(keepends=True) if new_path.is_file() else []
+    old_lines = ps.read_utf8_exact(old_path, errors="replace").splitlines(keepends=True) if old_path.is_file() else []
+    new_lines = ps.read_utf8_exact(new_path, errors="replace").splitlines(keepends=True) if new_path.is_file() else []
     raw_u = "".join(difflib.unified_diff(old_lines, new_lines, fromfile=olbl, tofile=nlbl, n=2))
     return _clean_word_diff(raw_u, olbl, nlbl)
 
@@ -279,7 +275,12 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
     if (run_dir / "passport.json").is_file():
         try:
             pdata = ps.load_json(run_dir / "passport.json")
-            if not pdata.get("audit_verdict"):
+            verdict = pdata.get("audit_verdict")
+            if verdict == "FAIL":
+                warn_msgs.append(
+                    "WARNING: passport.json records audit_verdict='FAIL'; resolve Phase 4 BLOCKERs before sharing or applying."
+                )
+            elif not verdict:
                 warn_msgs.append(
                     "NOTE: passport.json audit_verdict is unset (record via `passport.py set-phase ... --audit-verdict PASS` after Phase 4 audit)."
                 )
@@ -290,9 +291,14 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         "# Paper Architect — Coauthor Revision Diff",
         "",
     ]
+    if any("audit_verdict='FAIL'" in w for w in warn_msgs):
+        lines.extend([
+            "> **WARNING:** `passport.json` records `audit_verdict='FAIL'` — resolve Phase 4 BLOCKERs before sharing or applying.",
+            "",
+        ])
     final_rev_p = run_dir / "FINAL_REVIEW.md"
     if final_rev_p.is_file():
-        fr_body = final_rev_p.read_bytes().decode("utf-8").lstrip("\ufeff").strip()
+        fr_body = ps.read_utf8_exact(final_rev_p).lstrip("\ufeff").strip()
         fr_body = re.sub(r"^#\s+[^\n]+\n+", "", fr_body)
         if fr_body:
             lines.extend(["## Final Editorial Improvement Review (Before -> After)", "", fr_body, ""])
@@ -358,7 +364,7 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
                 b_rel = s.get("baseline_section_file")
                 bp = (run_dir / b_rel) if b_rel else None
                 if s.get("is_new") or bp is None or not bp.is_file():
-                    sec_diff_blocks.append(f"--- /dev/null\n+++ final/{s['id']} (NEW)\n" + "\n".join(f"+{ln}" for ln in sp.read_bytes().decode("utf-8", errors="replace").splitlines()))
+                    sec_diff_blocks.append(f"--- /dev/null\n+++ final/{s['id']} (NEW)\n" + "\n".join(f"+{ln}" for ln in ps.read_utf8_exact(sp, errors="replace").splitlines()))
                 elif bp.read_bytes() != sp.read_bytes():
                     d_sec = _word_or_unified_diff(bp, sp, f"baseline/{s['id']}", f"final/{s['id']}")
                     if d_sec.strip():
@@ -393,7 +399,7 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
                 unchanged_cnt += 1
                 continue
         old_m = sec.get("metrics") or {}
-        new_m = sm.section_metrics(sec_p.read_bytes().decode("utf-8"), sec["role"])
+        new_m = sm.section_metrics(ps.read_utf8_exact(sec_p), sec["role"])
         ow, nw = old_m.get("words", 0), new_m.get("words", 0)
         if sec.get("is_new"):
             w_col = f"NEW -> {nw}"
@@ -427,7 +433,7 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
     lines.extend(["", "## Reverse Outline Comparison (Before -> After)", ""])
     ro_diff_p = run_dir / "context/reverse_outline_diff.md"
     if ro_diff_p.is_file():
-        ro_body = ro_diff_p.read_bytes().decode("utf-8")
+        ro_body = ps.read_utf8_exact(ro_diff_p)
         ro_body = re.sub(r"^#\s+[^\n]+\n+", "", ro_body)
         lines.append(ro_body.rstrip())
     else:
@@ -468,7 +474,7 @@ def _canon_fig_key(prefix: str | None, num: str) -> str:
 
 
 _FIG_HEAD_RE = re.compile(
-    r"^[ \t]{0,3}#{2,4}[ \t]+(?:Main\s+)?(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:|\.|—|–)\s*(.+?)[ \t]*$",
+    r"^[ \t]{0,3}#{2,4}[ \t]+(?:\*{1,3}|_{1,2})?(?:Main\s+)?(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:|\.|—|–)(?:\*{1,3}|_{1,2})?\s*(.+?)[ \t]*$",
     re.IGNORECASE,
 )
 
@@ -478,26 +484,26 @@ def _extract_draft_fig_titles(text: str) -> dict[str, str]:
     import check_integrity as ci
 
     titles: dict[str, str] = {}
-    # 1. Whole bold title: `**Fig. 1 | Title.**` or `**Fig. 1. Title.**`
+    # 1. Whole bold title: `**Fig. 1 | Title.**`, `**Fig. 1. Title.**`, `**Fig. 1 — Title.**`
     bold_wrap_re = re.compile(
-        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.])\s*((?:(?!\*\*|__).)+?)(?:\*\*|__)",
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.—–])\s*((?:(?!\*\*|__).)+?)(?:\*\*|__)",
         re.IGNORECASE,
     )
-    # 2. Bold label + separate bold title: `**Fig. 1.** **Title.** ...` or `**Fig. 1** | **Title.**`
+    # 2. Bold label + separate bold title: `**Fig. 1.** **Title.** ...` or `**Fig. 1** — **Title.**`
     bold_split_re = re.compile(
-        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.])?(?:\*\*|__)\s*(?:\||[:.])?\s*(?:\*\*|__)((?:(?!\*\*|__).)+?)(?:\*\*|__)",
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.—–])?(?:\*\*|__)\s*(?:\||[:.—–])?\s*(?:\*\*|__)((?:(?!\*\*|__).)+?)(?:\*\*|__)",
         re.IGNORECASE,
     )
-    # 3. Bold label + plain/italic title sentence: `**Fig. 1.** *E. coli* host range. **a**, ...` or `**Fig. 4** | Title.`
+    # 3. Bold label + plain/italic title sentence: `**Fig. 1.** *E. coli* host range. **a**, ...` or `**Fig. 4** — Title.`
     bold_label_re = re.compile(
-        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:(?:\||[:.])(?:\*\*|__)|(?:\*\*|__)\s*(?:\||[:.]))\s+(.+)$",
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:(?:\||[:.—–])(?:\*\*|__)|(?:\*\*|__)\s*(?:\||[:.—–]))\s+(.+)$",
         re.IGNORECASE,
     )
-    for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._mask_inline_code, ci._fence_toggle):
+    for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._fence_toggle):
         m = bold_wrap_re.match(clean) or bold_split_re.match(clean) or _FIG_HEAD_RE.match(clean)
         if m:
             key = _canon_fig_key(m.group(1), m.group(2))
-            title = ps.strip_closing_atx(m.group(3))
+            title = ps.strip_closing_atx(m.group(3)).strip("*_ ")
         else:
             ml = bold_label_re.match(clean)
             if not ml:
@@ -522,12 +528,12 @@ def _extract_figspec_titles(text: str) -> dict[str, str]:
         re.IGNORECASE,
     )
     trailing_meta_re = re.compile(r"\s*\((?:panels?\b|`)[^)]*\)\s*:?\s*$", re.IGNORECASE)
-    for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._mask_inline_code, ci._fence_toggle):
+    for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._fence_toggle):
         m = _FIG_HEAD_RE.match(clean) or bullet_re.match(clean)
         if not m:
             continue
         key = _canon_fig_key(m.group(1), m.group(2))
-        raw_t = trailing_meta_re.sub("", ps.strip_closing_atx(m.group(3))).rstrip(":").strip()
+        raw_t = trailing_meta_re.sub("", ps.strip_closing_atx(m.group(3)).strip("*_ ")).rstrip(":").strip()
         if key not in titles and raw_t:
             titles[key] = raw_t
     return titles
@@ -548,8 +554,8 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     import split_manuscript as sm
     import check_integrity as ci
 
-    asm_txt = asm_p.read_bytes().decode("utf-8")
-    base_txt = base_p.read_bytes().decode("utf-8") if base_p.is_file() else ""
+    asm_txt = ps.read_utf8_exact(asm_p)
+    base_txt = ps.read_utf8_exact(base_p) if base_p.is_file() else ""
     new_title = sm._extract_h1_title(asm_txt)
     old_title = sm._extract_h1_title(base_txt) if base_txt else None
     new_figs = {x for x in ci.extract_xref_bases(asm_txt) if x.startswith(("Fig. ", "Extended Data Fig. "))}
@@ -559,7 +565,7 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     # 1. COVER_LETTER.md check
     cover_p = draft_dir / "COVER_LETTER.md"
     if cover_p.is_file():
-        cover_txt = cover_p.read_bytes().decode("utf-8", errors="replace")
+        cover_txt = ps.read_utf8_exact(cover_p, errors="replace")
         issues: list[str] = []
         if new_title and new_title not in cover_txt:
             if old_title and old_title in cover_txt:
@@ -579,7 +585,7 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     # 2. FIGURE_SPEC.md check (inventory + H1 title + per-figure titles)
     figspec_p = Path(manifest["figure_spec_path"]) if manifest.get("figure_spec_path") else (draft_dir / "FIGURE_SPEC.md")
     if figspec_p.is_file():
-        fs_txt = figspec_p.read_bytes().decode("utf-8", errors="replace")
+        fs_txt = ps.read_utf8_exact(figspec_p, errors="replace")
         fs_norm = re.sub(r"\bED\s+(Fig(?:ure)?s?\.?|Tables?)\b", r"Extended Data \1", fs_txt, flags=re.IGNORECASE)
         fs_figs = {x for x in ci.extract_xref_bases(fs_norm) if x.startswith(("Fig. ", "Extended Data Fig. "))}
         added_figs = sorted(new_figs - old_figs)
@@ -617,12 +623,16 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     return notes
 
 
-def _is_rel_path(child: Path, parent: Path) -> bool:
+def _cleanup_backup_dir(bk_dir: Path, created_new: bool) -> None:
     try:
-        child.relative_to(parent)
-        return True
-    except ValueError:
-        return False
+        if created_new:
+            shutil.rmtree(bk_dir, ignore_errors=True)
+        else:
+            for p_child in bk_dir.iterdir():
+                if p_child.is_file():
+                    p_child.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[bool, list[str]]:
@@ -642,11 +652,11 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
     dest_dir = (shadow_dir if shadow_dir is not None else (shadow_root / draft_parent.name)).resolve()
     sentinel = dest_dir / ".pa_verify_shadow"
 
-    if dest_dir == draft_parent or _is_rel_path(draft_parent, dest_dir):
+    if dest_dir == draft_parent or ps.is_rel_path(draft_parent, dest_dir):
         return False, [
             f"ABORT: --stage-verify-shadow destination cannot be the live manuscript directory or an ancestor of it: {dest_dir}"
         ]
-    if dest_dir == run_root or _is_rel_path(run_root, dest_dir):
+    if dest_dir == run_root or ps.is_rel_path(run_root, dest_dir):
         return False, [
             f"ABORT: --stage-verify-shadow destination cannot be run_dir or an ancestor of it: {dest_dir}"
         ]
@@ -654,7 +664,7 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
         return False, [
             f"ABORT: --stage-verify-shadow destination must be a subdirectory under verify_shadow, not verify_shadow root: {dest_dir}"
         ]
-    if _is_rel_path(dest_dir, run_root) and not _is_rel_path(dest_dir, shadow_root):
+    if ps.is_rel_path(dest_dir, run_root) and not ps.is_rel_path(dest_dir, shadow_root):
         return False, [
             f"ABORT: refusing to stage verify_shadow inside run_dir outside verify_shadow/: {dest_dir}"
         ]
@@ -662,7 +672,7 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
     if dest_dir.exists():
         if not dest_dir.is_dir():
             return False, [f"ABORT: --stage-verify-shadow destination exists and is not a directory: {dest_dir}"]
-        in_shadow_subdir = _is_rel_path(dest_dir, shadow_root) and dest_dir != shadow_root
+        in_shadow_subdir = ps.is_rel_path(dest_dir, shadow_root) and dest_dir != shadow_root
         if not in_shadow_subdir and not sentinel.is_file():
             return False, [
                 f"ABORT: refusing to overwrite pre-existing directory outside verify_shadow/ without .pa_verify_shadow marker: {dest_dir}"
@@ -697,7 +707,7 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
         if src.get("kind") == "archive":
             continue
         orig_p = Path(src["original_path"]).resolve()
-        if _is_rel_path(orig_p, draft_parent):
+        if ps.is_rel_path(orig_p, draft_parent):
             in_tree_srcs.append((src, orig_p))
         else:
             ext_srcs.append((src, orig_p))
@@ -741,7 +751,7 @@ def write_audit_hashes(run_dir: Path) -> tuple[bool, list[str]]:
         asm_path = run_dir / src["assembled_file"]
         if not asm_path.is_file():
             return False, [f"ERROR: cannot record audit hash; staged file missing: {asm_path}"]
-        hashes[src["id"]] = sha256_file(asm_path)
+        hashes[src["id"]] = ps.sha256_file(asm_path)
     out_p = run_dir / AUDIT_HASH_FILENAME
     ps.save_json_atomic(out_p, {"hashes": hashes})
     return True, [f"AUDIT HASHES RECORDED: {out_p} ({len(hashes)} file(s))"]
@@ -763,7 +773,7 @@ def _verify_audit_hashes_if_present(run_dir: Path, manifest: dict, force: bool) 
                 f"ABORT: source '{sid}' ('{src['assembled_file']}') is missing from {AUDIT_HASH_FILENAME}. "
                 f"Re-run --write-audit-hashes and Phase 4 audit or pass --force."
             )
-        actual = sha256_file(asm_path)
+        actual = ps.sha256_file(asm_path)
         if actual != expected:
             return False, (
                 f"ABORT: staged file '{src['assembled_file']}' changed after audit hash was recorded "
@@ -794,7 +804,7 @@ def _default_backup_dir(manifest: dict, run_dir: Path) -> Path:
     raw_slug = Path(draft_src["original_path"]).parent.name if draft_src else "manuscript"
     slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_slug).strip("_").lower()[:32] or "manuscript"
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    short = sha256_bytes(f"{run_dir}:{time.time_ns()}".encode("utf-8"))[:8]
+    short = ps.sha256_bytes(f"{run_dir}:{time.time_ns()}".encode("utf-8"))[:8]
     return (root / f"{slug}_{ts}_{short}").resolve()
 
 
@@ -811,7 +821,7 @@ def _write_pre_apply_backup(
     """
     bk_dir = backup_dir.resolve()
     run_root = run_dir.resolve()
-    if bk_dir == run_root or _is_rel_path(bk_dir, run_root):
+    if bk_dir == run_root or ps.is_rel_path(bk_dir, run_root):
         return (
             False,
             [f"ABORT: backup directory cannot be inside run_dir ({run_root}): {bk_dir}"],
@@ -820,7 +830,7 @@ def _write_pre_apply_backup(
         )
     for target, _ in writes:
         t_res = target.resolve()
-        if _is_rel_path(t_res, bk_dir):
+        if ps.is_rel_path(t_res, bk_dir):
             return (
                 False,
                 [f"ABORT: backup directory cannot be the live manuscript directory or an ancestor of target {t_res}: {bk_dir}"],
@@ -853,7 +863,7 @@ def _write_pre_apply_backup(
             os.chmod(bk_dir, 0o700)
         for idx, (src, (target, new_bytes)) in enumerate(zip(manifest["sources"], writes)):
             t_res = target.resolve()
-            new_sha = sha256_bytes(new_bytes)
+            new_sha = ps.sha256_bytes(new_bytes)
             old_bytes: bytes | None = None
             if t_res.is_file():
                 old_bytes = t_res.read_bytes()
@@ -863,12 +873,12 @@ def _write_pre_apply_backup(
                 if base_p.is_file():
                     old_bytes = base_p.read_bytes()
             if old_bytes is not None:
-                old_sha = sha256_bytes(old_bytes)
+                old_sha = ps.sha256_bytes(old_bytes)
                 safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(src["id"]))
                 bk_name = f"{idx:02d}_{safe_sid}_{t_res.name}"
                 bk_file = bk_dir / bk_name
                 ps.atomic_write_bytes(bk_file, old_bytes, preserve_mode=False, mode=0o600)
-                if sha256_file(bk_file) != old_sha:
+                if ps.sha256_file(bk_file) != old_sha:
                     raise RuntimeError(f"backup SHA-256 verification failed for {bk_file}")
                 overwritten_entries.append({
                     "source_id": src["id"],
@@ -884,30 +894,20 @@ def _write_pre_apply_backup(
                     "original_path": str(t_res),
                     "applied_sha256": new_sha,
                 })
-        man_bytes = (
-            json.dumps(
-                {
-                    "version": 1,
-                    "created_at": ps.now_iso(),
-                    "run_dir": str(run_dir),
-                    "overwritten_files": overwritten_entries,
-                    "created_files": created_entries,
-                },
-                indent=2,
-            )
-            + "\n"
-        ).encode("utf-8")
-        ps.atomic_write_bytes(bk_dir / BACKUP_MANIFEST_FILENAME, man_bytes, preserve_mode=False, mode=0o600)
+        ps.save_json_atomic(
+            bk_dir / BACKUP_MANIFEST_FILENAME,
+            {
+                "version": 1,
+                "created_at": ps.now_iso(),
+                "run_dir": str(run_root),
+                "overwritten_files": overwritten_entries,
+                "created_files": created_entries,
+            },
+            preserve_mode=False,
+            mode=0o600,
+        )
     except Exception as exc:
-        try:
-            if not existed_before:
-                shutil.rmtree(bk_dir, ignore_errors=True)
-            else:
-                for p_child in bk_dir.iterdir():
-                    if p_child.is_file():
-                        p_child.unlink(missing_ok=True)
-        except Exception:
-            pass
+        _cleanup_backup_dir(bk_dir, created_new=(not existed_before))
         return False, [f"ABORT: failed to create pre-apply backup in {bk_dir} (no live files modified): {exc}"], None, False
 
     extra = f", {len(created_entries)} new file(s) recorded" if created_entries else ""
@@ -951,23 +951,23 @@ def restore_backup(
         if not isinstance(entry, dict) or not all(k in entry for k in ("source_id", "original_path", "backup_file")):
             return False, [f"ERROR: malformed overwritten_files entry in {BACKUP_MANIFEST_FILENAME}."]
         bk_file = (bk_dir / str(entry["backup_file"])).resolve()
-        if not _is_rel_path(bk_file, bk_dir):
+        if not ps.is_rel_path(bk_file, bk_dir):
             return False, [f"ABORT: backup entry escapes backup directory: {entry['backup_file']}"]
         if not bk_file.is_file():
             return False, [f"ABORT: backup file missing: {bk_file}"]
         bk_bytes = bk_file.read_bytes()
-        if sha256_bytes(bk_bytes) != entry.get("pre_apply_sha256"):
+        if ps.sha256_bytes(bk_bytes) != entry.get("pre_apply_sha256"):
             return False, [
                 f"ABORT: backup file failed SHA-256 integrity check: {bk_file} "
-                f"(expected {str(entry.get('pre_apply_sha256'))[:12]}..., got {sha256_bytes(bk_bytes)[:12]}...)"
+                f"(expected {str(entry.get('pre_apply_sha256'))[:12]}..., got {ps.sha256_bytes(bk_bytes)[:12]}...)"
             ]
-        target = Path(str(entry["original_path"]))
+        target = Path(str(entry["original_path"])).resolve()
         if target.exists() and not target.is_file():
             return False, [f"ABORT: restore target exists and is not a regular file: {target}"]
         if target.is_file():
             live_bytes = target.read_bytes()
             if not force:
-                cur_sha = sha256_bytes(live_bytes)
+                cur_sha = ps.sha256_bytes(live_bytes)
                 if cur_sha not in (entry.get("applied_sha256"), entry.get("pre_apply_sha256")):
                     return False, [
                         f"ABORT: live file was modified after --apply-staged: {target} "
@@ -985,14 +985,14 @@ def restore_backup(
             return False, [f"ERROR: malformed created_files entry in {BACKUP_MANIFEST_FILENAME}."]
     if remove_created:
         for entry in created:
-            target = Path(str(entry["original_path"]))
+            target = Path(str(entry["original_path"])).resolve()
             if not target.exists():
                 continue
             if not target.is_file():
                 return False, [f"ABORT: created target exists and is not a regular file: {target}"]
             cur_bytes = target.read_bytes()
             if not force:
-                cur_sha = sha256_bytes(cur_bytes)
+                cur_sha = ps.sha256_bytes(cur_bytes)
                 if cur_sha != entry.get("applied_sha256"):
                     return False, [
                         f"ABORT: newly created file was modified after --apply-staged: {target}. "
@@ -1040,11 +1040,11 @@ def restore_backup(
             msgs.append(f"REMOVED CREATED [{sid}]: {target}")
     else:
         for entry in created:
-            target = Path(str(entry["original_path"]))
+            target = Path(str(entry["original_path"])).resolve()
             if target.is_file():
                 msgs.append(f"NOTE: newly created file left intact (pass --remove-created to delete): {target}")
 
-    # Synchronize passport.json if the originating run_dir still exists and points to this backup
+    # Synchronize passport.json if the originating run_dir still exists and references this backup
     raw_run = bman.get("run_dir")
     if isinstance(raw_run, str) and raw_run:
         orig_run = Path(raw_run)
@@ -1053,11 +1053,12 @@ def restore_backup(
                 import passport as pp
                 with pp._passport_lock(orig_run, exclusive=True):
                     pdata = pp.load_passport(orig_run)
-                    if pdata.get("applied") and pdata.get("backup_dir") == str(bk_dir):
+                    known_bks = {pdata.get("backup_dir")} | set(pdata.get("backup_history") or [])
+                    if pdata.get("applied") and str(bk_dir) in known_bks:
                         pdata["applied"] = False
                         pdata["phase"] = "phase_3_staged_locked"
                         pp.save_passport(orig_run, pdata)
-                        msgs.append(f"PASSPORT UPDATED: restored -> phase=phase_3_staged_locked (applied=False)")
+                        msgs.append("PASSPORT UPDATED: restored -> phase=phase_3_staged_locked (applied=False)")
             except Exception:
                 pass
 
@@ -1098,7 +1099,7 @@ def apply_staged(
                     f"Refusing to recreate silently; pass --force only after verifying."
                 ]
         elif not force:
-            cur_sha = sha256_file(target)
+            cur_sha = ps.sha256_file(target)
             if cur_sha != src.get("baseline_sha256"):
                 return False, [
                     f"ABORT: target file modified externally since Phase 0 split: {target} "
@@ -1118,25 +1119,23 @@ def apply_staged(
 
     try:
         ps.atomic_write_batch(writes, preserve_mode=True)
+    except ps.BatchRollbackError as exc:
+        # Rollback was incomplete — PRESERVE persistent backup so the user can recover live files!
+        err_msgs = [f"CRITICAL ERROR during apply AND rollback failed: {exc}"]
+        if saved_backup_dir is not None:
+            err_msgs.append(f"PERSISTENT BACKUP PRESERVED AT: {saved_backup_dir}")
+            err_msgs.append(f'RESTORE COMMAND: python3 "{Path(__file__).resolve()}" --restore-backup "{saved_backup_dir}" --force')
+        return False, err_msgs
     except Exception as exc:
         if saved_backup_dir is not None:
-            try:
-                if bk_created_new:
-                    shutil.rmtree(saved_backup_dir, ignore_errors=True)
-                else:
-                    for p_child in saved_backup_dir.iterdir():
-                        if p_child.is_file():
-                            p_child.unlink(missing_ok=True)
-            except Exception:
-                pass
+            _cleanup_backup_dir(saved_backup_dir, created_new=bk_created_new)
         return False, [f"ERROR during apply (rolled back cleanly): {exc}"]
 
     msgs.extend(bk_msgs)
     for src, (target, _) in zip(manifest["sources"], writes):
         msgs.append(f"APPLIED [{src['id']}]: {target}")
 
-    # Automatically synchronize passport.json on clean apply
-    has_audit_hashes = (run_dir / AUDIT_HASH_FILENAME).is_file()
+    # Automatically synchronize passport.json on clean apply (preserving explicit Phase 4 audit_verdict!)
     if (run_dir / "passport.json").is_file():
         try:
             import passport as pp
@@ -1144,8 +1143,6 @@ def apply_staged(
                 pdata = pp.load_passport(run_dir)
                 pdata["phase"] = "applied"
                 pdata["applied"] = True
-                if has_audit_hashes and not force:
-                    pdata["audit_verdict"] = "PASS"
                 if saved_backup_dir is not None:
                     bk_s = str(saved_backup_dir)
                     pdata["backup_dir"] = bk_s
@@ -1166,22 +1163,38 @@ def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple
     if not g_ok:
         return False, [g_err or "ERROR: staged audit check failed"]
 
-    export_dir.mkdir(parents=True, exist_ok=True)
-    msgs: list[str] = []
+    exp_res = export_dir.resolve()
+    run_root = run_dir.resolve()
+    if exp_res == run_root or ps.is_rel_path(exp_res, run_root):
+        return False, [f"ABORT: --export-staged destination cannot be inside run_dir ({run_root}): {exp_res}"]
+    for src in manifest["sources"]:
+        orig_res = Path(src["original_path"]).resolve()
+        if ps.is_rel_path(orig_res, exp_res) or ps.is_rel_path(exp_res, orig_res.parent):
+            return False, [
+                f"ABORT: --export-staged destination cannot be the live manuscript directory or overlap target {orig_res}: {exp_res}"
+            ]
+    if exp_res.exists() and not exp_res.is_dir():
+        return False, [f"ABORT: --export-staged destination exists and is not a directory: {exp_res}"]
+
+    # Pre-verify ALL staged assembled inputs exist BEFORE creating export_dir or writing any file
+    planned: list[tuple[str, Path, Path]] = []
     basename_counts: dict[str, int] = {}
     for src in manifest["sources"]:
         b = src["basename"]
         basename_counts[b] = basename_counts.get(b, 0) + 1
-
     for src in manifest["sources"]:
         asm_path = run_dir / src["assembled_file"]
         if not asm_path.is_file():
             return False, [f"ERROR: staged assembled file missing: {asm_path}"]
         b = src["basename"]
         out_name = f"{src['id']}_{b}" if basename_counts[b] > 1 else b
-        dest = export_dir / out_name
+        planned.append((src["id"], asm_path, exp_res / out_name))
+
+    exp_res.mkdir(parents=True, exist_ok=True)
+    msgs: list[str] = []
+    for sid, asm_path, dest in planned:
         shutil.copy2(asm_path, dest)
-        msgs.append(f"EXPORTED [{src['id']}]: {dest}")
+        msgs.append(f"EXPORTED [{sid}]: {dest}")
 
     return True, msgs
 
@@ -1210,7 +1223,7 @@ def main() -> int:
             or args.backup_dir
             or args.no_backup
             or args.apply_staged
-            or args.export_staged
+            or args.export_staged is not None
             or args.write_audit_hashes
             or args.verify_roundtrip
             or args.check_ledger
@@ -1235,25 +1248,34 @@ def main() -> int:
         ap.error("--backup-dir cannot be combined with --no-backup")
     if (args.backup_dir or args.no_backup) and not args.apply_staged:
         ap.error("--backup-dir and --no-backup can only be used with --apply-staged")
+    if args.export_staged is not None and not args.export_staged.strip():
+        ap.error("--export-staged requires a non-empty directory path")
 
     # Reject mutually incompatible flag combinations that would bypass tamper locks or silently no-op
-    if args.apply_staged and args.write_audit_hashes:
-        ap.error("--apply-staged cannot be combined with --write-audit-hashes (record audit hashes BEFORE Phase 4 audit)")
+    if (args.apply_staged or args.export_staged is not None) and args.write_audit_hashes:
+        ap.error("--apply-staged / --export-staged cannot be combined with --write-audit-hashes (record audit hashes BEFORE Phase 4 audit)")
     if args.verify_roundtrip and (
         args.apply_staged
-        or args.export_staged
+        or args.export_staged is not None
         or args.write_audit_hashes
         or args.stage_verify_shadow is not None
         or args.write_revision_diff is not None
     ):
         ap.error("--verify-roundtrip cannot be combined with staged apply/export/hash/diff flags")
 
+    diff_dest: Path | None = None
+    if args.write_revision_diff is not None:
+        diff_dest = None if args.write_revision_diff == "__DEFAULT__" else Path(args.write_revision_diff).expanduser().resolve()
+        if diff_dest is not None and diff_dest.exists() and diff_dest.is_dir():
+            print(f"ERROR: --write-revision-diff destination is a directory, not a file: {diff_dest}", file=sys.stderr)
+            return 1
+
     run_dir = Path(args.run_dir).resolve()
 
     # Pure staged operations NEVER re-assemble over audited/renumbered assembled/ files!
     pure_staged_only = bool(
         args.apply_staged
-        or args.export_staged
+        or args.export_staged is not None
         or args.write_audit_hashes
         or args.stage_verify_shadow is not None
         or args.write_revision_diff is not None
@@ -1289,17 +1311,11 @@ def main() -> int:
             print(m)
         if not s_ok:
             return 1
-    if args.export_staged:
+    if args.export_staged is not None:
         e_ok, e_msgs = export_staged(run_dir, Path(args.export_staged).expanduser().resolve(), force=args.force)
         for m in e_msgs:
             print(m)
         if not e_ok:
-            return 1
-    diff_dest: Path | None = None
-    if args.write_revision_diff is not None:
-        diff_dest = None if args.write_revision_diff == "__DEFAULT__" else Path(args.write_revision_diff).expanduser().resolve()
-        if diff_dest is not None and diff_dest.exists() and diff_dest.is_dir():
-            print(f"ERROR: --write-revision-diff destination is a directory, not a file: {diff_dest}", file=sys.stderr)
             return 1
     if args.apply_staged:
         bk_dest = Path(args.backup_dir).expanduser().resolve() if args.backup_dir else None

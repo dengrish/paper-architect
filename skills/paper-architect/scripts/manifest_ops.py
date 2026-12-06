@@ -102,6 +102,17 @@ def cmd_reorder(run_dir: Path, source_id: str, ordered_ids: list[str]) -> int:
         return 0
 
 
+VALID_ROLES = frozenset({
+    "frontmatter", "abstract", "intro", "results", "results_header",
+    "discussion", "methods", "methods_header",
+    "figure_legends_main", "figure_legends_ed",
+    "tables", "tables_header", "tables_ed", "tables_ed_header",
+    "backmatter", "references",
+    "supplement", "supplement_preamble", "supplement_header",
+    "archive", "archive_preamble", "other",
+})
+
+
 def cmd_add_section(
     run_dir: Path,
     source_id: str,
@@ -116,6 +127,12 @@ def cmd_add_section(
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", sec_id) or ".." in sec_id:
         print(
             f"ERROR: invalid section ID '{sec_id}'; must match [A-Za-z0-9][A-Za-z0-9_.-]{{0,63}} without '..'.",
+            file=sys.stderr,
+        )
+        return 1
+    if role not in VALID_ROLES:
+        print(
+            f"ERROR: invalid --role '{role}'; expected one of: {', '.join(sorted(VALID_ROLES))}.",
             file=sys.stderr,
         )
         return 1
@@ -326,45 +343,20 @@ def cmd_revert_section(run_dir: Path, sec_id: str, force: bool = False) -> int:
             print(f"ERROR: baseline section snapshot missing: {bsec_path}", file=sys.stderr)
             return 1
 
-        # Guard against breaking approved Transfer Ledger transfers (read under transfer_ledger lock)
+        # Guard against breaking approved Transfer Ledger transfers under a single exclusive lock (no TOCTOU window)
         incoming: list[dict] = []
         outgoing: list[dict] = []
         ledger_p = run_dir / "transfer_ledger.json"
-        if ledger_p.is_file():
-            import transfer_ledger as tl
-            with tl._ledger_lock(run_dir, exclusive=False):
-                ledger = tl.load_ledger(run_dir)
-                for t in ledger.get("transfers", []):
-                    if t.get("status") not in ("approved", "verified"):
-                        continue
-                    if t.get("target_section") == sec_id:
-                        incoming.append(t)
-                    if t.get("source_section") == sec_id:
-                        outgoing.append(t)
 
-        if incoming and not force:
-            tids = ", ".join(t["id"] for t in incoming)
-            print(
-                f"ABORT: section '{sec_id}' is the target of approved incoming transfer(s) ({tids}). "
-                f"Blind revert would delete transferred statistics and fail audit_numbers / transfer_ledger. "
-                f"Restore baseline prose + re-insert incoming verbatim_excerpt(s), or pass --force to overwrite anyway.",
-                file=sys.stderr,
-            )
-            return 1
-
-        raw_bytes = bsec_path.read_bytes()
-        sec_path = run_dir / sec["file"]
-        ps.atomic_write_bytes(sec_path, raw_bytes)
-        text = raw_bytes.decode("utf-8")
-        sec["metrics"] = sm.section_metrics(text, sec["role"])
-        sec["preview"] = sm.first_prose_preview(text)
-        _save_manifest(run_dir, manifest)
-
-        # Clear stale ledger marks for any affected transfers when reverting
-        if ledger_p.is_file() and (incoming or outgoing):
-            import transfer_ledger as tl
-            with tl._ledger_lock(run_dir, exclusive=True):
-                ledger = tl.load_ledger(run_dir)
+        def _do_revert_and_clear(ledger: dict | None = None) -> None:
+            raw_bytes = bsec_path.read_bytes()
+            sec_path = run_dir / sec["file"]
+            ps.atomic_write_bytes(sec_path, raw_bytes)
+            text = raw_bytes.decode("utf-8")
+            sec["metrics"] = sm.section_metrics(text, sec["role"])
+            sec["preview"] = sm.first_prose_preview(text)
+            _save_manifest(run_dir, manifest)
+            if ledger is not None and (incoming or outgoing):
                 led_changed = False
                 for t in ledger.get("transfers", []):
                     if t.get("status") not in ("approved", "verified"):
@@ -384,6 +376,30 @@ def cmd_revert_section(run_dir: Path, sec_id: str, force: bool = False) -> int:
                 if led_changed:
                     tl.save_ledger(run_dir, ledger)
 
+        if ledger_p.is_file():
+            import transfer_ledger as tl
+            with tl._ledger_lock(run_dir, exclusive=True):
+                ledger = tl.load_ledger(run_dir)
+                for t in ledger.get("transfers", []):
+                    if t.get("status") not in ("approved", "verified"):
+                        continue
+                    if t.get("target_section") == sec_id:
+                        incoming.append(t)
+                    if t.get("source_section") == sec_id:
+                        outgoing.append(t)
+                if incoming and not force:
+                    tids = ", ".join(t["id"] for t in incoming)
+                    print(
+                        f"ABORT: section '{sec_id}' is the target of approved incoming transfer(s) ({tids}). "
+                        f"Blind revert would delete transferred statistics and fail audit_numbers / transfer_ledger. "
+                        f"Restore baseline prose + re-insert incoming verbatim_excerpt(s), or pass --force to overwrite anyway.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                _do_revert_and_clear(ledger)
+        else:
+            _do_revert_and_clear(None)
+
         # Clear stale passport checkpoint for this reverted section if present
         if (run_dir / "passport.json").is_file():
             import passport as pp
@@ -397,7 +413,14 @@ def cmd_revert_section(run_dir: Path, sec_id: str, force: bool = False) -> int:
             tids = ", ".join(f"{t['id']} ({t['kind']} -> {t['target_section']})" for t in outgoing)
             print(
                 f"  WARNING: '{sec_id}' had approved outgoing transfer(s): {tids}. "
-                f"Verify no unintended duplication or spelling/glossary drift before re-assembling."
+                f"Re-apply outgoing removal(s), re-mark via `transfer_ledger.py mark --event sent`, "
+                f"and verify no unintended duplication or spelling/glossary drift before re-assembling."
+            )
+        if incoming and force:
+            tids = ", ".join(f"{t['id']} ({t['source_section']} -> {sec_id})" for t in incoming)
+            print(
+                f"  WARNING: '{sec_id}' was force-reverted with approved incoming transfer(s): {tids}. "
+                f"Re-insert incoming excerpt(s) and re-mark via `transfer_ledger.py mark --event received`."
             )
         owned_leg = (manifest.get("figure_pairing", {}).get(sec_id) or {}).get("owned_legend_sections") or []
         if owned_leg:

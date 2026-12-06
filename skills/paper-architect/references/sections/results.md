@@ -9,7 +9,7 @@ Results is a **figure-driven logical argument**, never a chronological lab noteb
 - Reading Title → Abstract Move 4 → Results `###` subheadings in order → Discussion ¶1 must form an unbroken **Skim-Read Spine** using identical terms ("Banana Rule").
 
 ## 2. Paragraph C-C-C Arc, Gopen–Swan Cohesion & Schimel Ladder
-Build each paragraph around **one unified idea** (split any `MONOLITH >200w`, `MONOLITH 9s+`, or `1-SENT WALL` in `reverse_outline_baseline.md`):
+Build each paragraph around **one unified idea**:
 1. **Context (1 sent):** State the biological/computational question and minimal conceptual approach (`"To test whether X reflects host adaptation rather than shared ancestry, we..."`).
 2. **Content (2–4 sents):** Report primary quantified findings in logical order, **leading with the finding and citing display items in parentheses** (`"X improved cross-family AUROC from 0.71 to 0.86 (Fig. 2a)"`—never `"Figure 2a shows..."`).
 3. **Conclusion (1 sent):** Deliver the interim takeaway + primary control/caveat bound setting up the next paragraph/subsection.

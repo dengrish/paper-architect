@@ -6,7 +6,7 @@
 
 **Multi-agent computational biology manuscript architect** for Antigravity (and Agent Skills–compatible coding agents).
 
-`paper-architect` optimizes **macro-structure, section-by-section presentation, cross-section result placement, figure–text alignment, and statistical density** for computational biology manuscripts targeting *Nature*, *Science*, *Cell*, *Nature Methods*, *Nature Biotechnology*, *Nature Communications*, and *PLOS Computational Biology*—while treating all empirical findings and numbers as **assumed correct** and proving **100% lossless numeric and structural conservation**.
+`paper-architect` optimizes **macro-structure, section-by-section presentation, cross-section result placement, figure–text alignment, and statistical density** for computational biology Markdown manuscripts targeting *Nature*, *Science*, *Cell*, *PNAS*, *Nature Methods*, *Nature Biotechnology*, *Nature Communications*, *PLOS Computational Biology*, *Bioinformatics*, and *bioRxiv*—while treating all empirical findings and numbers as **assumed correct** and proving **100% lossless numeric and structural conservation**.
 
 ---
 
@@ -59,7 +59,7 @@ Copy or symlink `skills/paper-architect` into your agent's skills directory (for
 paper-architect/
 ├── plugin.json                                # Antigravity plugin manifest
 ├── assets/logo.svg                            # Plugin icon
-├── .github/workflows/ci.yml                   # Python 3.10–3.12 regression CI
+├── .github/workflows/ci.yml                   # Python 3.10–3.13 regression CI (Linux, macOS, Windows)
 └── skills/paper-architect/
     ├── SKILL.md                               # 5-phase Coordinator runbook
     ├── references/

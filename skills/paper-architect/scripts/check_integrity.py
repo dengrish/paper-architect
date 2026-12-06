@@ -45,7 +45,7 @@ MD_REF_LINK_RE = re.compile(r"\[[\d \t,\-–]*[^\d\s,\-–\[\]\n][^\[\]\n]*\]\[\
 MD_REF_DEF_RE = re.compile(
     r"(?m)^[ \t]*\[(\d+)\]:[ \t]*(?:<[^>\n]+>|(?:https?://|mailto:|/|#|\./|\.\./)\S+|\S+\.[A-Za-z]{2,}\S*)(?:[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*\r?$"
 )
-BARE_URL_RE = re.compile(r"https?://[^\s<>)\]]+")
+BARE_URL_RE = re.compile(r"""https?://[^\s<>)\]"']+""")
 YAML_FRONTMATTER_RE = re.compile(r"\A\ufeff?---[ \t]*\r?\n.*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _HR_RE = re.compile(r"^(?:-{3,}|\*{3,}|_{3,})$")
 TEMPLATE_TOKEN_RE = re.compile(r"\{\{[^{}\n]+\}\}")
@@ -212,7 +212,7 @@ XREF_PLURAL_RE = re.compile(
     rf"Extended{_XWS}Data{_XWS}(?:Figs\.?|Figures|Tables)"
     rf"|(?:Supplementary|Supporting){_XWS}(?:Figs\.?|Figures|Tables|Notes)"
     rf"|Supp\.?{_XWS_OPT}(?:Figs\.?|Figures|Tables|Notes)"
-    r"|Figs\.?|Figures|Tables"
+    r"|Figs\.?|Figures|Tables|Notes(?=[ \t]+S\d)"
     rf"){_XWS_OPT}"
     rf"({_XITEM}{_XPLURAL_TAIL})"
 )
@@ -229,7 +229,7 @@ XREF_SINGULAR_RE = re.compile(
     rf"Extended{_XWS}Data{_XWS}Table"
     rf"|(?:Supplementary|Supporting){_XWS}(?:Table|Note)"
     rf"|Supp\.?{_XWS_OPT}(?:Table|Note)"
-    r"|Table"
+    r"|Table|Note(?=[ \t]+S\d)"
     rf"){_XWS_OPT}"
     rf"({_XITEM})"
     r")"
@@ -514,7 +514,7 @@ def _fence_toggle(s: str, fence_char: str | None) -> tuple[bool, str | None]:
 
 def _update_skip_level(ln: str, skip_level: int | None, skip_heading_re: re.Pattern[str]) -> tuple[bool, int | None]:
     """Check if `ln` is an H1–H3 heading and update non-body `skip_level`; returns (is_h1_to_h3, new_skip_level)."""
-    m = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
+    m = re.match(r"^[ \t]{0,3}(#{1,3})\s+(.+?)\s*$", ln)
     if not m:
         return False, skip_level
     lvl = len(m.group(1))
@@ -536,7 +536,7 @@ def _scan_references_lines(text: str, stop_after_first: bool = False) -> list[tu
     for ln in text.splitlines(keepends=True):
         is_fence, fence_char = _fence_toggle(ln, fence_char)
         if not is_fence and fence_char is None:
-            m = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
+            m = re.match(r"^[ \t]{0,3}(#{1,3})\s+(.+?)\s*$", ln)
             if m:
                 lvl = len(m.group(1))
                 sec = _clean_heading_text(m.group(2))
@@ -586,17 +586,29 @@ INLINE_NON_BODY_PARA_RE = re.compile(
 )
 
 
+def _fenced_div_step(s: str, div_depth: int) -> tuple[bool, int]:
+    """Track nested Pandoc fenced divs (`::::` containing `:::`). Returns `(is_div_line_or_inside, new_depth)`."""
+    if FENCED_DIV_OPEN_RE.match(s):
+        return True, div_depth + 1
+    if div_depth > 0:
+        if FENCED_DIV_CLOSE_RE.match(s):
+            return True, div_depth - 1
+        return True, div_depth
+    return False, 0
+
+
 def iter_paragraphs(
     text: str,
     body_only: bool = False,
     skip_heading_re: re.Pattern[str] = NON_BODY_HEADING_RE,
+    ignore_leading_h3_non_body: bool = False,
 ) -> list[tuple[int, str]]:
     """
     Group consecutive prose lines into paragraphs, returning (start_line_1based, joined_text).
     Handles both unwrapped 1-line paragraphs and hard-wrapped (80-column) Markdown cleanly.
     When `body_only=True`, excludes sections matching `skip_heading_re` (default: Methods/Legends/
-    Back-matter/References), Pandoc fenced figure divs (`:::figure ... :::`), inline figure/table
-    legends, table footnotes, and author affiliation/correspondence lines.
+    Back-matter/References), Pandoc fenced figure divs (`:::figure ... :::`), standalone display
+    math blocks (`$$...$$`), inline figure/table legends, table footnotes, and author affiliation lines.
     """
     clean = strip_yaml_frontmatter(text)
     paras: list[tuple[int, str]] = []
@@ -604,9 +616,10 @@ def iter_paragraphs(
     start_line = 0
     skip_level: int | None = None
     fence_char: str | None = None
-    in_fenced_div = False
+    div_depth = 0
     in_blockquote = False
     in_display_math = False
+    seen_first_nonempty = False
 
     def flush() -> None:
         nonlocal buf, start_line, in_blockquote, in_display_math
@@ -628,36 +641,43 @@ def iter_paragraphs(
         if fence_char is not None:
             continue
         if body_only:
-            if not in_fenced_div and FENCED_DIV_OPEN_RE.match(s):
+            in_div, div_depth = _fenced_div_step(s, div_depth)
+            if in_div:
                 flush()
-                in_fenced_div = True
                 continue
-            if in_fenced_div:
-                if FENCED_DIV_CLOSE_RE.match(s):
-                    in_fenced_div = False
-                continue
+        elif FENCED_DIV_OPEN_RE.match(s) or FENCED_DIV_CLOSE_RE.match(s):
+            flush()
+            continue
         if not s:
             flush()
             continue
+        first_line_here = not seen_first_nonempty
+        seen_first_nonempty = True
         dd_count = _count_display_math_delims(s)
         if in_display_math:
-            if not (body_only and skip_level is not None):
+            if not body_only:
                 buf.append(s)
             if dd_count % 2 == 1:
                 in_display_math = False
             continue
         if dd_count % 2 == 1 and not s.startswith("|"):
-            if not (body_only and skip_level is not None):
+            if body_only:
+                flush()
+            else:
                 if not buf:
                     start_line = idx
                 buf.append(s)
             in_display_math = True
             continue
+        if body_only and dd_count >= 2 and s.startswith("$$") and s.endswith("$$") and len(s) >= 4:
+            flush()
+            continue
         is_h, new_skip = _update_skip_level(ln, skip_level, skip_heading_re)
         if is_h:
             flush()
             if body_only:
-                skip_level = new_skip
+                if not (ignore_leading_h3_non_body and first_line_here and s.startswith("### ")):
+                    skip_level = new_skip
             continue
         if s.startswith("#"):
             flush()
@@ -665,9 +685,6 @@ def iter_paragraphs(
         if body_only and skip_level is not None:
             continue
         if s.startswith("|") or _HR_RE.match(s) or MD_REF_DEF_RE.match(ln):
-            flush()
-            continue
-        if not body_only and (FENCED_DIV_OPEN_RE.match(s) or FENCED_DIV_CLOSE_RE.match(s)):
             flush()
             continue
         if body_only and s.startswith("!["):
@@ -695,9 +712,9 @@ def iter_paragraphs(
     return paras
 
 
-def body_lines_with_numbers(text: str) -> list[tuple[int, str]]:
+def body_lines_with_numbers(text: str, ignore_leading_h3_non_body: bool = False) -> list[tuple[int, str]]:
     """Return (1-based start_line, paragraph_text) for body prose."""
-    return iter_paragraphs(text, body_only=True)
+    return iter_paragraphs(text, body_only=True, ignore_leading_h3_non_body=ignore_leading_h3_non_body)
 
 
 HTML_INLINE_TAG_RE = re.compile(
@@ -864,10 +881,10 @@ _HTML_SUB_SPAN_RE = re.compile(r"<sub>(?:(?!</?sub\b)[^\n])*?</sub>", re.IGNOREC
 _INLINE_INT_PART = r"(?:[1-9]\d{0,2}(?:,\d{3}){1,6}(?!,\d{3}(?!\d))|0\d+(?!,\d{3}(?!\d))|0|\d{4,}|[1-9]\d{0,2}(?!,\d{3}(?!\d)))"
 _INLINE_NUM_RE = re.compile(
     r"(?<![A-Za-z0-9.])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)(?:"
-    r"10(?:\^\{?[−\-–+]?\d+\}?|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]+)"
+    r"10(?:\^\{\s*[−\-–+]?\d+\s*\}|\^[−\-–+]?\d+|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]+)"
     rf"|(?:{_INLINE_INT_PART}(?:\.\d+)?|\.\d+)"
-    r"(?:(?:\s*(?:[×xX]|\\times)\s*10(?:\^\{?[−\-–+]?\d+\}?|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]+))|[eE][−\-–+]?\d+)?"
-    r")(?!(?:\d|\.\d|\^\{?[−\-–+]?\d|[eE][−\-–+]?\d|\s*(?:[×xX]|\\times)\s*10(?:\^\{?[−\-–+]?\d|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹])|\}_{1,2}[A-Za-z0-9]|(?i:st|nd|rd|th)\b|(?<![A-Za-z])_{1,2}[A-Za-z0-9]))"
+    r"(?:(?:\s*(?:[×xX·⋅]|\\times|\\cdot)\s*10(?:\^\{\s*[−\-–+]?\d+\s*\}|\^[−\-–+]?\d+|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]+))|[eE][−\-–+]?\d+)?"
+    r")(?!(?:\d|\.\d|\^\{\s*[−\-–+]?\d|\^[−\-–+]?\d|[eE][−\-–+]?\d|\s*(?:[×xX·⋅]|\\times|\\cdot)\s*10(?:\^\{\s*[−\-–+]?\d|\^[−\-–+]?\d|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹])|\}_{1,2}[A-Za-z0-9]|(?i:st|nd|rd|th)\b|(?<![A-Za-z])_{1,2}[A-Za-z0-9]))"
 )
 _INLINE_AUX_XREF_RE = re.compile(
     r"\b(?:(?:Supplementary|Supporting|Supp\.?)\s+Data|Sections?|Sec\.|Refs?\.|Eqs?\.)\s+S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?(?![0-9A-Za-z%×]|\.\d)"
@@ -908,7 +925,7 @@ def _heading_map(text: str) -> list[tuple[int, str]]:
         is_fence, fence_char = _fence_toggle(ln, fence_char)
         if is_fence or fence_char is not None:
             continue
-        m = re.match(r"^(#{1,3})\s+(.+?)\s*$", ln)
+        m = re.match(r"^[ \t]{0,3}(#{1,3})\s+(.+?)\s*$", ln)
         if m:
             title = _clean_heading_text(m.group(2))
             if not _DISPLAY_HEADING_RE.match(title):
@@ -916,8 +933,8 @@ def _heading_map(text: str) -> list[tuple[int, str]]:
     return out
 
 
-def compute_density(text: str) -> dict:
-    lines = body_lines_with_numbers(text)
+def compute_density(text: str, ignore_leading_h3_non_body: bool = False) -> dict:
+    lines = body_lines_with_numbers(text, ignore_leading_h3_non_body=ignore_leading_h3_non_body)
     headings = _heading_map(text)
     total_words = 0
     total_sents = 0
@@ -1021,9 +1038,10 @@ def compute_density(text: str) -> dict:
 def parse_citations(text: str) -> list[int]:
     # Discover Markdown reference-link definitions `[N]: <url>` across the whole file
     # (including under ## References) before masking embedded ## References prose.
-    full_no_code = CODE_FENCE_RE.sub(" ", strip_yaml_frontmatter(text))
+    no_yaml = strip_yaml_frontmatter(text)
+    full_no_code = CODE_FENCE_RE.sub(" ", no_yaml)
     defined_ref_links = set(MD_REF_DEF_RE.findall(full_no_code))
-    body_text = strip_references_section(strip_yaml_frontmatter(text))
+    body_text = strip_references_section(no_yaml)
     raw_clean = strip_non_prose(body_text)
     cm_spans = _code_and_math_spans(raw_clean)
     if cm_spans:
@@ -1068,18 +1086,72 @@ def first_appearance_out_of_order(cites: list[int]) -> list[dict]:
     return ooo
 
 
+_REF_ENTRY_START_RE = re.compile(
+    r"^([ \t]*)(?:[-*]\s+)?(?:\*{0,2})(?:\[(\d+)\]\.?|(\d+)(?:\\\.|[.)]))(?:\*{0,2})\s+(.+)$"
+)
+_REF_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s,;>)\]]+)", re.IGNORECASE)
+_REF_VENUE_NOISE = frozenset({
+    "biorxiv", "medrxiv", "arxiv", "preprint", "nature", "science", "cell",
+    "journal", "proc", "natl", "acad", "sci", "usa", "pnas", "biotechnol",
+    "biotechnology", "methods", "commun", "communications", "biol", "biology",
+    "comput", "computational", "plos", "bmc", "front", "frontiers", "vol",
+    "pages", "doi", "https", "http", "org", "com", "www", "press", "rev",
+    "review", "reviews", "lett", "letters", "res", "research", "genome",
+    "nucleic", "acids", "bioinformatics", "oxford", "springer", "elsevier",
+})
+
+
 def _extract_ref_entry_map(refs_text: str) -> dict[int, str]:
-    """Map numbered reference ID -> normalized first-line fingerprint for renumbering bijection checks."""
+    """Map numbered reference ID -> full normalized entry text (joining hard-wrapped continuation lines; setdefault protects against trailing note sublists)."""
     out: dict[int, str] = {}
     refs_clean = CODE_FENCE_RE.sub("", strip_yaml_frontmatter(refs_text))
-    for ln in refs_clean.splitlines():
-        m = re.match(r"^\s*(?:[-*]\s+)?(?:\*{0,2})(?:\[(\d+)\]\.?|(\d+)(?:\\\.|[.)]))(?:\*{0,2})\s+(.+)$", ln)
+    lines = refs_clean.splitlines()
+
+    # Pass 1: find minimum entry indentation so wrapped year continuations (`   1953. Vol 171...`) stay attached
+    raw_indents: list[int] = []
+    for ln in lines:
+        m = _REF_ENTRY_START_RE.match(ln)
         if m:
-            rid_s = m.group(1) or m.group(2)
-            if len(rid_s) <= 4:
-                rid = int(rid_s)
-                if 1 <= rid <= 2000:
-                    out[rid] = re.sub(r"\s+", " ", m.group(3).strip())
+            rid_s = m.group(2) or m.group(3)
+            if len(rid_s) <= 4 and 1 <= int(rid_s) <= 2000:
+                raw_indents.append(len(m.group(1).expandtabs(4)))
+    min_indent = min(raw_indents) if raw_indents else 0
+
+    cur_rid: int | None = None
+    cur_parts: list[str] = []
+    cur_prefix_len = 0
+
+    def _flush() -> None:
+        nonlocal cur_rid, cur_parts
+        if cur_rid is not None and cur_parts:
+            out.setdefault(cur_rid, re.sub(r"\s+", " ", " ".join(cur_parts)).strip())
+        cur_rid = None
+        cur_parts = []
+
+    for ln in lines:
+        s = ln.strip()
+        if not s or re.match(r"^[ \t]{0,3}#{1,6}\s+", ln) or _HR_RE.match(s):
+            _flush()
+            continue
+        m = _REF_ENTRY_START_RE.match(ln)
+        if m:
+            rid_s = m.group(2) or m.group(3)
+            rid = int(rid_s) if len(rid_s) <= 4 else 0
+            indent_len = len(m.group(1).expandtabs(4))
+            is_wrapped_cont = (
+                cur_rid is not None
+                and indent_len >= min_indent + 2
+                and (rid >= 1900 or indent_len >= cur_prefix_len)
+            )
+            if 1 <= rid <= 2000 and not is_wrapped_cont:
+                _flush()
+                cur_rid = rid
+                cur_parts = [m.group(4).strip()]
+                cur_prefix_len = len(ln[: m.start(4)].expandtabs(4))
+                continue
+        if cur_rid is not None:
+            cur_parts.append(s)
+    _flush()
     return out
 
 
@@ -1107,36 +1179,90 @@ def check_citations(
     def _norm_ref(body: str) -> str:
         return re.sub(r"[^a-z0-9]+", " ", body.lower()).strip()
 
-    def _ref_body_matches(old_body: str, new_body: str) -> bool:
+    def _extract_doi(body: str) -> str | None:
+        m = _REF_DOI_RE.search(body)
+        return m.group(1).rstrip(".").lower() if m else None
+
+    def _title_content_tokens(body: str) -> set[str]:
+        """Extract post-author title/content tokens (excluding URLs, DOIs, and journal/preprint names)."""
+        no_url = BARE_URL_RE.sub(" ", _REF_DOI_RE.sub(" ", body))
+        tail = no_url
+        m_etal = re.search(r"\bet\s+al\.?\s+", no_url)
+        if m_etal:
+            tail = no_url[m_etal.end() :]
+        else:
+            m_yr = re.search(r"\(\d{4}[a-z]?\)\.?\s+", no_url)
+            if m_yr and m_yr.start() < len(no_url) * 0.7:
+                tail = no_url[m_yr.end() :]
+            else:
+                # Surname-first initials author list ending in `, M. Title...` or `, F. H. C. Title...`
+                m_init = re.search(r",\s+(?:[A-Z]\.(?:[- ]?[A-Z]\.)*)\s+(?=[A-Z][a-z]{2,}|[0-9\"'“])", no_url)
+                if m_init:
+                    # Take the last matching author-ending initial before a title word
+                    for m_cand in re.finditer(r",\s+(?:[A-Z]\.(?:[- ]?[A-Z]\.)*)\s+(?=[A-Z][a-z]{2,}|[0-9\"'“])", no_url):
+                        m_init = m_cand
+                    tail = no_url[m_init.end() :]
+                else:
+                    parts = re.split(r"(?<![A-Z])\.\s+(?=[A-Z0-9\"'“])", no_url, maxsplit=1)
+                    if len(parts) > 1:
+                        tail = parts[1]
+        toks = {t for t in re.findall(r"[a-z]{3,}", tail.lower()) if t not in _REF_VENUE_NOISE}
+        if len(toks) < 3:
+            toks = {t for t in re.findall(r"[a-z]{3,}", no_url.lower()) if t not in _REF_VENUE_NOISE}
+        return toks
+
+    def _ref_match_score(old_body: str, new_body: str) -> float:
         if old_body == new_body:
-            return True
+            return 1.0
         on, nn = _norm_ref(old_body), _norm_ref(new_body)
         if on == nn:
-            return True
-        ot = set(re.findall(r"[a-z0-9]{3,}", on))
-        nt = set(re.findall(r"[a-z0-9]{3,}", nn))
+            return 0.99
+        odoi, ndoi = _extract_doi(old_body), _extract_doi(new_body)
+        if odoi and ndoi:
+            return 0.98 if odoi == ndoi else 0.0
+        o_stripped = _norm_ref(BARE_URL_RE.sub(" ", _REF_DOI_RE.sub(" ", old_body)))
+        n_stripped = _norm_ref(BARE_URL_RE.sub(" ", _REF_DOI_RE.sub(" ", new_body)))
+        if o_stripped and o_stripped == n_stripped:
+            return 0.97
+        ot = set(re.findall(r"[a-z0-9]{3,}", o_stripped))
+        nt = set(re.findall(r"[a-z0-9]{3,}", n_stripped))
+        ot_t = _title_content_tokens(old_body)
+        nt_t = _title_content_tokens(new_body)
+        # Guard against consortium false negatives: identical 10+ author block with a totally different title
+        if len(ot_t) >= 4 and len(nt_t) >= 4:
+            ti = len(ot_t & nt_t)
+            if ti < 2 or ((ti / len(ot_t)) < 0.40 and (ti / len(nt_t)) < 0.40):
+                return 0.0
         if len(ot) >= 4 and len(nt) >= 4:
             inter = len(ot & nt)
-            return inter >= 3 and (inter / len(ot)) >= 0.60 and (inter / len(nt)) >= 0.45
+            if inter >= 3 and (inter / len(ot)) >= 0.60 and (inter / len(nt)) >= 0.45:
+                return 0.50 + 0.45 * (inter / len(ot | nt))
+        # Author-list expansion/compression (`et al.` <-> full authors) or preprint -> journal update anchored on title
+        if len(ot_t) >= 4 and len(nt_t) >= 4:
+            ti = len(ot_t & nt_t)
+            if ti >= 3 and (ti / len(ot_t)) >= 0.70 and (ti / len(nt_t)) >= 0.60 and len(ot & nt) >= 4:
+                return 0.40 + 0.40 * (ti / len(ot_t | nt_t))
         if len(ot) >= 2 and ot <= nt and len(nt) <= len(ot) + 3:
-            return True
-        return False
+            return 0.50
+        return 0.0
+
+    def _ref_body_matches(old_body: str, new_body: str) -> bool:
+        return _ref_match_score(old_body, new_body) > 0.0
 
     eff_old_refs = old_refs_text if old_refs_text is not None else _extract_embedded_refs_text(old_text)
     eff_new_refs = refs_text if refs_text is not None else _extract_embedded_refs_text(new_text)
     old_ref_map = _extract_ref_entry_map(eff_old_refs) if eff_old_refs else {}
     new_ref_map = _extract_ref_entry_map(eff_new_refs) if eff_new_refs else {}
     # Verify 1-to-1 reference-body bijection per-element across ALL old cited refs present in `old_ref_map`
-    # (consuming each matched new citation slot once) so deleting one of two closely related citations,
-    # compacting `[1, 3] -> [1, 2]`, silently replacing `[1]` with an unrelated paper, or having 1
-    # pre-existing unresolved `[99]` cannot mask a dropped citation, while still allowing hygiene edits
-    # (e.g. `Nat. Biotechnol.` -> `Nature Biotechnology`) alongside renumbering.
+    # using exact/DOI pre-passes + Kuhn's maximum-cardinality bipartite matching (prioritizing same-slot &
+    # highest-similarity edges) so greedy slot stealing cannot cause false BLOCKERs while deleting one of
+    # two closely related refs, compacting `[1, 3] -> [1, 2]`, or consortium title swaps still fail closed.
     if old_ref_map and new_ref_map:
         avail_new: list[int] = sorted(m for m in new_seen if m in new_ref_map)
         unmatched_old: list[int] = [n for n in sorted(old_seen) if n in old_ref_map]
         dropped_by_body: list[int] = [n for n in sorted(old_seen) if n not in old_ref_map and n not in new_seen]
 
-        def _consume_pass(match_fn, same_slot_only: bool) -> None:
+        def _consume_exact(match_fn, same_slot_only: bool) -> None:
             nonlocal unmatched_old
             nxt: list[int] = []
             for n in unmatched_old:
@@ -1154,12 +1280,42 @@ def check_citations(
                         nxt.append(n)
             unmatched_old = nxt
 
-        _consume_pass(lambda ob, nb: ob == nb, same_slot_only=True)
-        _consume_pass(lambda ob, nb: _norm_ref(ob) == _norm_ref(nb), same_slot_only=True)
-        _consume_pass(lambda ob, nb: ob == nb, same_slot_only=False)
-        _consume_pass(lambda ob, nb: _norm_ref(ob) == _norm_ref(nb), same_slot_only=False)
-        _consume_pass(_ref_body_matches, same_slot_only=True)
-        _consume_pass(_ref_body_matches, same_slot_only=False)
+        _consume_exact(lambda ob, nb: ob == nb, same_slot_only=True)
+        _consume_exact(lambda ob, nb: _norm_ref(ob) == _norm_ref(nb), same_slot_only=True)
+        _consume_exact(lambda ob, nb: (_extract_doi(ob) is not None and _extract_doi(ob) == _extract_doi(nb)), same_slot_only=True)
+        _consume_exact(lambda ob, nb: ob == nb, same_slot_only=False)
+        _consume_exact(lambda ob, nb: _norm_ref(ob) == _norm_ref(nb), same_slot_only=False)
+        _consume_exact(lambda ob, nb: (_extract_doi(ob) is not None and _extract_doi(ob) == _extract_doi(nb)), same_slot_only=False)
+
+        if unmatched_old and avail_new:
+            adj: dict[int, list[int]] = {}
+            for u in unmatched_old:
+                ob = old_ref_map[u]
+                scored: list[tuple[float, int]] = []
+                for v in avail_new:
+                    sc = _ref_match_score(ob, new_ref_map[v])
+                    if sc > 0.0:
+                        scored.append((sc + (0.05 if v == u else 0.0), v))
+                scored.sort(key=lambda x: (-x[0], x[1]))
+                adj[u] = [v for _, v in scored]
+            # Order most-constrained old refs first (fewest candidate edges) before Kuhn's augmenting paths
+            match_to_old: dict[int, int] = {}
+            matched_old: set[int] = set()
+
+            def _kuhn(u: int, visited: set[int]) -> bool:
+                for v in adj[u]:
+                    if v in visited:
+                        continue
+                    visited.add(v)
+                    if v not in match_to_old or _kuhn(match_to_old[v], visited):
+                        match_to_old[v] = u
+                        return True
+                return False
+
+            for u in sorted(unmatched_old, key=lambda x: (len(adj[x]), x)):
+                if _kuhn(u, set()):
+                    matched_old.add(u)
+            unmatched_old = [u for u in unmatched_old if u not in matched_old]
 
         dropped_by_body.extend(unmatched_old)
         dropped_by_body.sort()
@@ -1244,6 +1400,8 @@ def canonical_xref_prefix(prefix: str) -> str:
         return "Supplementary Note"
     if low.startswith("table"):
         return "Table"
+    if low.startswith("note"):
+        return "Note"
     return "Fig."
 
 
@@ -1252,6 +1410,8 @@ def _expand_xref_spec_ordered(prefix: str, nums_spec: str) -> list[tuple[str, in
         if s_flag:
             if pref == "Table":
                 pref = "Supplementary Table"
+            elif pref == "Note":
+                pref = "Supplementary Note"
             elif pref == "Fig.":
                 pref = "Supplementary Fig."
         return pref, num
@@ -1279,12 +1439,19 @@ def _expand_xref_spec_ordered(prefix: str, nums_spec: str) -> list[tuple[str, in
                         items.append(norm_pair(prefix, s_flag, a))
                         items.append(norm_pair(prefix, s_flag, b))
                     continue
+                if a > b > 0:
+                    items.append(norm_pair(prefix, s_flag, a))
+                    items.append(norm_pair(prefix, s_flag, b))
+                    continue
         num_m = re.match(r"^(S?)(\d+)", part)
         if num_m and len(num_m.group(2)) <= 9:
+            num = int(num_m.group(2))
+            if num <= 0:
+                continue
             s_flag = num_m.group(1) or sticky_s
             if num_m.group(1):
                 sticky_s = "S"
-            items.append(norm_pair(prefix, s_flag, int(num_m.group(2))))
+            items.append(norm_pair(prefix, s_flag, num))
     return items
 
 
@@ -1300,8 +1467,17 @@ def _xref_match_parts(m: re.Match) -> tuple[str, str]:
     return m.group(3), m.group(4)
 
 
-def _extract_ordered_xrefs_from_text(clean_text: str) -> dict[str, list[int]]:
-    clean = _mask_inline_code(BARE_URL_RE.sub(" ", MD_LINK_TEXT_RE.sub(r"\1", clean_text)), " ")
+def _extract_ordered_xrefs_from_text(
+    clean_text: str,
+    already_cleaned: bool = False,
+    strip_inline_code: bool = True,
+) -> dict[str, list[int]]:
+    if already_cleaned:
+        clean = clean_text
+    else:
+        clean = BARE_URL_RE.sub(" ", MD_LINK_TEXT_RE.sub(r"\1", clean_text))
+        if strip_inline_code:
+            clean = _mask_inline_code(clean, " ")
     matches: list[tuple[int, str, str]] = []
     occupied: list[tuple[int, int]] = []
     for m in XREF_PLURAL_RE.finditer(clean):
@@ -1404,7 +1580,7 @@ def extract_xref_bases(text: str, strip_inline_code: bool = True) -> set[str]:
         clean = _mask_inline_code(clean, " ")
     bases: set[str] = set()
     for chunk in _split_heading_isolated_chunks(clean):
-        for pref, nums in _extract_ordered_xrefs_from_text(chunk).items():
+        for pref, nums in _extract_ordered_xrefs_from_text(chunk, already_cleaned=True).items():
             for num in nums:
                 bases.add(f"{pref} {num}")
     return bases
@@ -1461,7 +1637,7 @@ def _normalize_supp_def_lead(lead: str) -> str:
         flags=re.IGNORECASE,
     )
     return re.sub(
-        r"^(Tables?|Figs?\.?|Figures?)(?=\s+S\d+\b)",
+        r"^(Tables?|Notes?|Figs?\.?|Figures?)(?=\s+S\d+\b)",
         lambda m: m.group(1).capitalize(),
         s,
         flags=re.IGNORECASE,
@@ -1543,7 +1719,7 @@ def find_missing_supp_targets(
 
 
 _SUPP_NOTE_DEF_HEADING_RE = re.compile(
-    r"^[ \t]{0,3}(#{2,3})\s+(?:\*{1,2}|_{1,2})?(?i:(?:Supplementary|Supporting|Supp\.?)\s+Note\s+)(S?)(\d+)\b(.*)$"
+    r"^[ \t]{0,3}(#{1,4})\s+(?:\*{1,2}|_{1,2})?(?i:(?:Supplementary|Supporting|Supp\.?)\s+Note\s+)(S?)(\d+)(?!\.\d)\b(.*)$"
 )
 _SUPP_NOTE_INLINE_NORM_RE = re.compile(
     r"\b(?:Supplementary|Supporting|Supp\.?)\s+Notes?\s+S?\d+\b",
@@ -1586,7 +1762,7 @@ def _extract_supp_note_body_map(supp: list[tuple[str, str]] | str) -> dict[str, 
             norm_title = re.sub(r"\s+", " ", re.sub(r"^[\s:.\-—–]+", "", title_clean)).strip().lower()
             raw_body = "".join(lines[st + 1 : en])
             norm_body = re.sub(r"\s+", " ", _SUPP_NOTE_INLINE_NORM_RE.sub("SUPP_NOTE_REF", raw_body)).strip().lower()
-            out[label] = (norm_title, norm_body)
+            out.setdefault(label, (norm_title, norm_body))
     return out
 
 
@@ -1843,26 +2019,43 @@ def acr_usage_variants(acr: str) -> list[str]:
     return out
 
 
+_HTML_ANY_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9]*(?:\s+[^>\n]*)?/?>")
+_HTML_ENTITY_RE = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,12}|#\d{1,6}|#x[0-9A-Fa-f]{1,6});")
+_AUTHOR_ADVISORY_RE = re.compile(r"\[AUTHOR\s+ADVISORY(?:[^\[\]]|\[[^\[\]]*\])*\]")
+
+
+def _mask_non_acronym_markup(text: str, preserve_len: bool = False) -> str:
+    """Mask template tokens, HTML tags/entities, and `[AUTHOR ADVISORY...]` spans (optionally preserving char offsets)."""
+    pats = (TEMPLATE_TOKEN_RE, _HTML_ANY_TAG_RE, _HTML_ENTITY_RE, _AUTHOR_ADVISORY_RE)
+    if not preserve_len:
+        out = text
+        for pat in pats:
+            out = pat.sub(" ", out)
+        return out
+    buf = list(text)
+    for pat in pats:
+        for m in pat.finditer(text):
+            for k in range(m.start(), m.end()):
+                if buf[k] != "\n":
+                    buf[k] = " "
+    return "".join(buf)
+
+
 def find_used_before_defined(text: str, defs: dict[str, int]) -> list[dict]:
     """Flag acronyms used bare in prose earlier than their earliest parenthetical definition."""
     clean = _clean_for_acronyms(text)
     masked_lines = []
-    in_fenced_div = False
+    div_depth = 0
     in_inline_non_body = False
     in_para = False
     in_blockquote = False
     for ln in clean.splitlines(keepends=True):
         s = ln.strip()
-        if not in_fenced_div and FENCED_DIV_OPEN_RE.match(s):
-            in_fenced_div = True
+        in_div, div_depth = _fenced_div_step(s, div_depth)
+        if in_div:
             in_inline_non_body = False
             in_para = False
             in_blockquote = False
-            masked_lines.append(" " * len(ln))
-            continue
-        if in_fenced_div:
-            if FENCED_DIV_CLOSE_RE.match(s):
-                in_fenced_div = False
             masked_lines.append(" " * len(ln))
             continue
         if not s or ln.lstrip().startswith("#") or ln.lstrip().startswith("|") or _HR_RE.match(s) or MD_REF_DEF_RE.match(ln):
@@ -1895,7 +2088,7 @@ def find_used_before_defined(text: str, defs: dict[str, int]) -> list[dict]:
         in_para = True
         masked_lines.append(ln)
     masked = "".join(masked_lines)
-    # Mask inline `$...$` and display `$$...$$` math spans preserving exact char offsets/line numbers
+    # Mask inline `$...$` / display `$$...$$` math, template tokens, HTML tags/entities, and advisories preserving offsets
     cm_spans = _code_and_math_spans(masked)
     if cm_spans:
         buf = list(masked)
@@ -1904,6 +2097,7 @@ def find_used_before_defined(text: str, defs: dict[str, int]) -> list[dict]:
                 if buf[k] != "\n":
                     buf[k] = " "
         masked = "".join(buf)
+    masked = _mask_non_acronym_markup(masked, preserve_len=True)
 
     skip_short = {
         "OR", "ID", "NO", "IN", "AT", "US", "AM", "PM", "IS", "IT", "AS", "TO",
@@ -2006,8 +2200,6 @@ def check_template_tokens(
         old_all = old_draft
         new_all = new_draft
         dropped = sorted(set(old_all.keys()) - set(new_all.keys()))
-        allowed_old = set(old_all.keys()) | set(old_arch_toks.keys())
-        novel = sorted((set(new_all.keys()) | set(arch_toks.keys())) - allowed_old) if allowed_old else []
     else:
         old_all = Counter(old_draft)
         for _, txt in (old_supp_files or []):
@@ -2020,8 +2212,9 @@ def check_template_tokens(
         old_draft_struct = {t for t in old_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
         new_draft_struct = {t for t in new_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
         dropped = sorted(dropped_set | (old_draft_struct - new_draft_struct))
-        allowed_old = set(old_all.keys()) | set(old_arch_toks.keys())
-        novel = sorted((set(new_all.keys()) | set(arch_toks.keys())) - allowed_old) if allowed_old else []
+
+    allowed_old = set(old_all.keys()) | set(old_arch_toks.keys())
+    novel = sorted((set(new_all.keys()) | set(arch_toks.keys())) - allowed_old) if allowed_old else []
 
     archived_in_cut = [t for t in dropped if t in arch_toks]
     dropped = [t for t in dropped if t not in arch_toks]
@@ -2055,9 +2248,8 @@ _UNDEF_ACR_ALLOWLIST = UNIVERSAL_COMPBIO_ACRONYMS | frozenset({
     "FIG", "FIGS", "SUPP", "REF", "REFS", "TAB", "EQS",
     "ALL", "ANY", "NOT", "AND", "THE", "FOR", "YES", "NEW", "OLD", "MAX", "MIN", "AVG", "STD", "SUM",
     "PASS", "FAIL", "WARN", "NOTE", "TODO", "TBD", "FIXME", "CHECK", "MAIN",
-    "AUTHOR", "MAJOR", "MINOR", "SENT", "LEDGER",
     "STAR", "CARS", "FAIR", "DOME", "PRISMA", "ARRIVE", "STROBE", "TRIPOD",
-    "PHAGE", "HOST", "TEST", "DATA", "CODE", "FILE", "LINE", "SIZE", "TYPE", "NAME",
+    "TEST", "DATA", "CODE", "FILE", "LINE", "SIZE", "TYPE", "NAME",
 })
 
 
@@ -2078,10 +2270,8 @@ def extract_undefined_acronyms(text: str, defs: dict[str, int]) -> list[dict]:
                 if buf[k] != "\n":
                     buf[k] = " "
         clean = "".join(buf)
-    # Exclude template placeholders (`{{BENCH}}`), HTML tags (`<SUP>`), and `[AUTHOR ADVISORY...]` markers
-    clean = TEMPLATE_TOKEN_RE.sub(" ", clean)
-    clean = HTML_INLINE_TAG_RE.sub(" ", clean)
-    clean = re.sub(r"\[AUTHOR\s+ADVISORY[^\]]*\]", " ", clean)
+    # Exclude template placeholders (`{{BENCH}}`), HTML tags/entities (`<SUP>`, `&NBSP;`), and `[AUTHOR ADVISORY...]`
+    clean = _mask_non_acronym_markup(clean, preserve_len=False)
     counts: Counter[str] = Counter()
     for m in re.finditer(r"(?<![A-Za-z0-9_\-])([A-Z]{3,6}s?)(?![A-Za-z0-9_\-])", clean):
         tok = m.group(1)
@@ -2572,8 +2762,11 @@ def _find_unbalanced_markup_with_fp(
             unbalanced.append((item, (issue, fp_prefix)))
 
     if check_table_cells:
+        malformed_rows = {item["line"] for item, _ in _find_malformed_md_tables_with_fp(text, file_label=file_label)}
         for (hdr_idx, hdr_s), _sep, body_rows in _iter_gfm_tables(text):
             for idx, row_s in [(hdr_idx, hdr_s), *body_rows]:
+                if idx in malformed_rows:
+                    continue
                 for cell in _split_unescaped_pipes(row_s):
                     c_s = cell.strip()
                     if not c_s:
@@ -2718,14 +2911,12 @@ def count_prose_spelling(word: str, prose: str) -> int:
 def _iter_prose_lines(
     text: str,
     body_only: bool = False,
-    skip_heading_re: re.Pattern[str] = NON_BODY_HEADING_RE,
-    skip_tables: bool = True,
 ) -> list[tuple[int, str]]:
-    """Yield `(1-based line_no, raw_line)` outside code fences, fenced divs, non-body sections, and inline figure/caption blocks."""
+    """Yield `(1-based line_no, raw_line)` outside code fences, fenced divs, display math, tables, non-body sections, and inline captions."""
     out: list[tuple[int, str]] = []
     fence_char: str | None = None
     skip_level: int | None = None
-    in_fenced_div = False
+    div_depth = 0
     in_inline_non_body = False
     in_para = False
     in_blockquote = False
@@ -2745,15 +2936,16 @@ def _iter_prose_lines(
             reset_para()
             continue
         if body_only:
-            if not in_fenced_div and FENCED_DIV_OPEN_RE.match(s_strip):
-                in_fenced_div = True
+            in_div, div_depth = _fenced_div_step(s_strip, div_depth)
+            if in_div:
                 in_display_math = False
                 reset_para()
                 continue
-            if in_fenced_div:
-                if FENCED_DIV_CLOSE_RE.match(s_strip):
-                    in_fenced_div = False
-                continue
+        elif FENCED_DIV_OPEN_RE.match(s_strip) or FENCED_DIV_CLOSE_RE.match(s_strip):
+            # Even when body_only=False, fenced-div boundaries reset any unclosed `$$` inside the div
+            in_display_math = False
+            reset_para()
+            continue
         if not s_strip:
             in_display_math = False
             if body_only:
@@ -2768,11 +2960,11 @@ def _iter_prose_lines(
             in_display_math = True
             reset_para()
             continue
-        if skip_tables and ln.lstrip().startswith("|"):
+        if ln.lstrip().startswith("|"):
             reset_para()
             continue
         if body_only:
-            is_h, skip_level = _update_skip_level(ln, skip_level, skip_heading_re)
+            is_h, skip_level = _update_skip_level(ln, skip_level, NON_BODY_HEADING_RE)
             if is_h or s_strip.startswith("#"):
                 reset_para()
                 continue
@@ -2814,16 +3006,22 @@ def count_em_dashes_prose(text: str, body_only: bool = False) -> tuple[int, list
     return total, lines
 
 
-def check_hygiene(old_text: str, new_text: str, is_preflight: bool = False) -> dict:
+def check_hygiene(
+    old_text: str,
+    new_text: str,
+    is_preflight: bool = False,
+    ignore_leading_h3_non_body: bool = False,
+) -> dict:
     old_em, _ = count_em_dashes_prose(old_text, body_only=False)
     new_em, new_em_lines = count_em_dashes_prose(new_text, body_only=False)
     old_body_em, _ = count_em_dashes_prose(old_text, body_only=True)
     new_body_em, new_body_em_lines = count_em_dashes_prose(new_text, body_only=True)
 
-    density = compute_density(new_text)
-    old_density = density if is_preflight else compute_density(old_text)
+    density = compute_density(new_text, ignore_leading_h3_non_body=ignore_leading_h3_non_body)
+    old_density = density if is_preflight else compute_density(old_text, ignore_leading_h3_non_body=ignore_leading_h3_non_body)
 
-    prose_only = BARE_URL_RE.sub(" ", _mask_inline_code(strip_non_prose(strip_references_section(strip_yaml_frontmatter(new_text))), " "))
+    new_no_yaml = strip_yaml_frontmatter(new_text)
+    prose_only = BARE_URL_RE.sub(" ", _mask_inline_code(strip_non_prose(strip_references_section(new_no_yaml)), " "))
     mixed_spelling = []
     for uk_forms, us_forms in UK_US_FAMILIES:
         uk_hits = [(w, count_prose_spelling(w, prose_only)) for w in uk_forms]
@@ -2898,7 +3096,7 @@ def check_hygiene(old_text: str, new_text: str, is_preflight: bool = False) -> d
     }
 
 
-def preflight_recommendations(hyg: dict, has_supp: bool) -> dict:
+def preflight_recommendations(hyg: dict, has_supp: bool, first_heading: str = "") -> dict:
     d = hyg["density"]
     n_gt60 = len(d["body_sentences_gt_60w"])
     n_trig = len(d["dense_trigger_sentences"])
@@ -2928,9 +3126,8 @@ def preflight_recommendations(hyg: dict, has_supp: bool) -> dict:
         p2 = f"SURGICAL_OR_SKIP (0 body em/spaced-en dashes{nb_note}, 0 regex AI-tell hits; scan body for structural tells on first polish, or touched paragraphs only on repeat runs)"
 
     crowded = d.get("crowded_sections", [])
-    is_standalone_abstract = False
-    if hyg.get("_first_heading"):
-        is_standalone_abstract = bool(re.match(r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:abstract|summary)\b", hyg["_first_heading"], re.IGNORECASE))
+    fh = first_heading or hyg.get("_first_heading", "")
+    is_standalone_abstract = bool(fh and re.match(r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:abstract|summary)\b", fh, re.IGNORECASE))
     high_density = (
         (d["body_sentences"] >= 5 and not is_standalone_abstract and d.get("numbers_per_sentence", 0.0) > 4.5)
         or bool(crowded)
@@ -2987,18 +3184,6 @@ def main() -> int:
         ap.error("--old is required unless --preflight or --section-check is set")
 
     new_text = load_text(args.new)
-    if args.section_check:
-        # Prevent Results `### Methods comparison...` from being skipped as a Methods section in single-section checks
-        # even when preceded by blank lines or HTML comments.
-        _stripped_lines = strip_yaml_frontmatter(new_text).splitlines(keepends=True)
-        _raw_lines = new_text.splitlines(keepends=True)
-        for _li, _sln in enumerate(_stripped_lines):
-            if not _sln.strip():
-                continue
-            if _sln.lstrip().startswith("### ") and NON_BODY_HEADING_RE.match(_clean_heading_text(_sln.lstrip()[4:].strip())):
-                _raw_lines[_li] = "### Section\n"
-                new_text = "".join(_raw_lines)
-            break
     old_text = new_text if is_single_file_mode else load_text(args.old)
     supp_files = [(Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1], load_text(p)) for p in args.supp]
     old_supp_files = (
@@ -3036,13 +3221,18 @@ def main() -> int:
         old_archive_files=old_archive_files,
         archive_files=archive_files,
     )
-    hyg = check_hygiene(old_text, new_text, is_preflight=is_single_file_mode)
+    hyg = check_hygiene(
+        old_text,
+        new_text,
+        is_preflight=is_single_file_mode,
+        ignore_leading_h3_non_body=args.section_check,
+    )
     _hmap = _heading_map(new_text)
-    hyg["_first_heading"] = _hmap[0][1] if (len(_hmap) == 1) else ""
+    first_heading = _hmap[0][1] if (len(_hmap) == 1) else ""
     supp_chk = check_supp_integrity(old_supp_files, supp_files)
     arch_baseline_files = (old_archive_files or []) + [("old_draft", old_text)] + (old_supp_source or [])
     archive_chk = check_supp_integrity(arch_baseline_files, archive_files) if archive_files else None
-    recs = preflight_recommendations(hyg, has_supp=bool(args.supp))
+    recs = preflight_recommendations(hyg, has_supp=bool(args.supp), first_heading=first_heading)
 
     blockers = []
     preexisting = []
@@ -3072,7 +3262,9 @@ def main() -> int:
 
     if cites["unresolved_cites"]:
         new_unres = sorted(set(cites["unresolved_cites"]) - set(cites["old_unresolved_cites"]))
-        if args.preflight or not new_unres:
+        if args.section_check:
+            blockers.append(f"Unresolved citation numbers not in REFERENCES: {cites['unresolved_cites']}")
+        elif args.preflight or not new_unres:
             preexisting.append(f"Unresolved citation numbers (pre-existing): {cites['unresolved_cites']}")
         else:
             blockers.append(f"Unresolved citation numbers not in REFERENCES: {new_unres}")
@@ -3087,7 +3279,9 @@ def main() -> int:
 
     if xrefs["missing_supp_targets"]:
         newly_missing = sorted(set(xrefs["missing_supp_targets"]) - set(xrefs["old_missing_supp_targets"]))
-        if args.preflight or not newly_missing:
+        if args.section_check:
+            blockers.append(f"Cited Supplementary targets missing from --supp: {xrefs['missing_supp_targets']}")
+        elif args.preflight or not newly_missing:
             preexisting.append(f"Cited Supplementary targets missing from --supp (pre-existing): {xrefs['missing_supp_targets']}")
         else:
             blockers.append(f"Cited Supplementary targets missing from --supp: {newly_missing}")
@@ -3161,9 +3355,9 @@ def main() -> int:
     if acros["used_before_defined"]:
         old_ubd_acrs = {x["acronym"] for x in acros.get("old_used_before_defined", [])}
         new_ubd_only = [x for x in acros["used_before_defined"] if x["acronym"] not in old_ubd_acrs]
-        if args.preflight or not new_ubd_only:
+        if is_single_file_mode or not new_ubd_only:
             ubd = acros["used_before_defined"] if args.show_all else acros["used_before_defined"][:8]
-            tag = " (pre-existing)" if not args.preflight else ""
+            tag = "" if is_single_file_mode else " (pre-existing)"
             warnings.append(f"Acronyms used bare before earliest definition{tag}: {ubd}")
         else:
             ubd = new_ubd_only if args.show_all else new_ubd_only[:8]
@@ -3178,10 +3372,12 @@ def main() -> int:
         warnings.append(
             f"Bare uppercase acronyms without parenthetical definition in body prose (advisory): {ud_slice}"
         )
-    if hyg["em_dashes_new"] > 0:
-        non_body_em = hyg["em_dashes_new"] - hyg["em_dashes_body_new"]
-        em_detail = f"{hyg['em_dashes_new']} total; {hyg['em_dashes_body_new']} body, {non_body_em} Methods/Legends" if non_body_em > 0 else f"{hyg['em_dashes_new']}"
-        warnings.append(f"Em-dashes remaining ({em_detail}) on lines: {hyg['em_dash_lines']}")
+    if hyg["em_dashes_new"] > 0 or hyg["em_dashes_body_new"] > 0:
+        em_tot = max(hyg["em_dashes_new"], hyg["em_dashes_body_new"])
+        non_body_em = max(0, em_tot - hyg["em_dashes_body_new"])
+        em_detail = f"{em_tot} total; {hyg['em_dashes_body_new']} body, {non_body_em} Methods/Legends" if non_body_em > 0 else f"{em_tot}"
+        em_lines = hyg["em_dash_lines"] or hyg.get("em_dash_body_lines", [])
+        warnings.append(f"Em-dashes remaining ({em_detail}) on lines: {em_lines}")
     if hyg["spaced_en_dashes_body"] > 0:
         warnings.append(f"Spaced en-dashes (' – ') in body prose ({hyg['spaced_en_dashes_body']}) on lines: {hyg['spaced_en_dash_body_lines']}")
     if hyg["body_sentences_gt_60w"]:

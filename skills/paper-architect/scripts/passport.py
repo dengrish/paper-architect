@@ -48,16 +48,12 @@ NEXT_STEP_HINTS = {
     "applied": "Completed! Proceed to /paper-polish using the Final Editorial Report Handoff Block.",
 }
 
-now_iso = ps.now_iso
-sha256_file = ps.sha256_file
-
-
 def _passport_lock(run_dir: Path, exclusive: bool):
     return ps.file_lock(run_dir / ".passport.lock", exclusive=exclusive)
 
 
 def default_passport(run_dir: Path) -> dict:
-    ts = now_iso()
+    ts = ps.now_iso()
     return {
         "version": 1,
         "run_dir": str(run_dir),
@@ -87,18 +83,24 @@ def load_passport(run_dir: Path) -> dict:
 
 
 def save_passport(run_dir: Path, data: dict) -> None:
-    data["updated_at"] = now_iso()
+    data["updated_at"] = ps.now_iso()
     ps.save_json_atomic(run_dir / "passport.json", data)
 
 
-def init_passport(run_dir: Path) -> dict:
+def init_passport(run_dir: Path, overwrite: bool = False) -> dict:
     with _passport_lock(run_dir, exclusive=True):
+        p = run_dir / "passport.json"
+        if p.exists() and not overwrite:
+            raise FileExistsError(f"passport.json already exists in {run_dir} (pass --overwrite to reset).")
         data = default_passport(run_dir)
         save_passport(run_dir, data)
         return data
 
 
 def cmd_status(run_dir: Path, as_json: bool) -> int:
+    if not (run_dir / "passport.json").is_file():
+        print(f"ERROR: passport.json not found in {run_dir} (run `passport.py init --run-dir ...` first).", file=sys.stderr)
+        return 1
     with _passport_lock(run_dir, exclusive=False):
         data = load_passport(run_dir)
         manifest_p = run_dir / "manifest.json"
@@ -164,7 +166,7 @@ def cmd_verify_resume(run_dir: Path) -> int:
                 if target.exists():
                     issues.append(f"New source target already exists on disk: {target}")
             elif target.is_file():
-                cur = sha256_file(target)
+                cur = ps.sha256_file(target)
                 if cur != src.get("baseline_sha256"):
                     issues.append(
                         f"Live file modified externally since Phase 0: {target} "
@@ -184,7 +186,7 @@ def cmd_verify_resume(run_dir: Path) -> int:
     if bp_sha:
         if not bp_p.is_file():
             issues.append(f"Locked blueprint file is missing: {bp_p.name}")
-        elif sha256_file(bp_p) != bp_sha:
+        elif ps.sha256_file(bp_p) != bp_sha:
             issues.append(f"{bp_p.name} changed since Gate 2 lock; re-confirm with user before resuming.")
 
     # Verify checkpointed section files still exist (and match recorded SHA-256 prior to Phase 3/apply)
@@ -201,11 +203,22 @@ def cmd_verify_resume(run_dir: Path) -> int:
         sp = run_dir / s_meta["file"]
         if not sp.is_file():
             issues.append(f"Checkpointed section file missing on disk: {sp}")
-        elif check_section_hashes and rec.get("sha256") and sha256_file(sp) != rec["sha256"]:
+        elif check_section_hashes and rec.get("sha256") and ps.sha256_file(sp) != rec["sha256"]:
             issues.append(
                 f"Checkpointed section '{sid}' modified after mark-section "
-                f"(recorded {rec['sha256'][:12]}..., current {sha256_file(sp)[:12]}...)."
+                f"(recorded {rec['sha256'][:12]}..., current {ps.sha256_file(sp)[:12]}...)."
             )
+
+    # In phase_3_staged_locked, verify staged assembled/ files exist AND match assembled_audit.sha256.json if present
+    if data.get("phase") == "phase_3_staged_locked" and not data.get("applied"):
+        import assemble_manuscript as am
+        for src in manifest.get("sources", []):
+            asm_p = run_dir / src["assembled_file"]
+            if not asm_p.is_file():
+                issues.append(f"Staged assembled file missing in phase_3_staged_locked: {asm_p}")
+        h_ok, h_err = am._verify_audit_hashes_if_present(run_dir, manifest, force=False)
+        if not h_ok and h_err:
+            issues.append(h_err)
 
     if issues:
         for iss in issues:
@@ -223,6 +236,7 @@ def main() -> int:
 
     p_init = sub.add_parser("init", help="Initialize passport.json")
     p_init.add_argument("--run-dir", required=True)
+    p_init.add_argument("--overwrite", action="store_true", help="Reset an existing passport.json")
 
     p_st = sub.add_parser("status", help="Show current checkpoint phase and remaining sections")
     p_st.add_argument("--run-dir", required=True)
@@ -251,7 +265,11 @@ def main() -> int:
     run_dir = Path(args.run_dir).resolve()
 
     if args.cmd == "init":
-        init_passport(run_dir)
+        try:
+            init_passport(run_dir, overwrite=args.overwrite)
+        except FileExistsError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         print(f"Initialized {run_dir / 'passport.json'}")
         return 0
 
@@ -282,7 +300,7 @@ def main() -> int:
                     data["blueprint_file"] = bp.relative_to(run_dir).as_posix()
                 except ValueError:
                     data["blueprint_file"] = str(bp)
-                data["blueprint_sha256"] = sha256_file(bp)
+                data["blueprint_sha256"] = ps.sha256_file(bp)
             if args.renumbered:
                 data["renumbered"] = True
             if args.audit_verdict is not None:
@@ -298,23 +316,25 @@ def main() -> int:
             print("ERROR: --section must specify at least one section ID.", file=sys.stderr)
             return 1
         manifest_p = run_dir / "manifest.json"
-        sec_shas: dict[str, str | None] = {}
-        if manifest_p.is_file():
-            manifest = ps.load_json(manifest_p)
-            sec_by_id = {s["id"]: s for s in manifest.get("sections", [])}
-            for sid in sec_ids:
-                match = sec_by_id.get(sid)
-                if match is None:
-                    print(f"ERROR: unknown section ID '{sid}' (not in manifest.json).", file=sys.stderr)
-                    return 1
-                sp = run_dir / match["file"]
-                sec_shas[sid] = sha256_file(sp) if sp.is_file() else None
-        else:
-            for sid in sec_ids:
-                sec_shas[sid] = None
+        if not manifest_p.is_file():
+            print(f"ERROR: manifest.json missing in {run_dir}.", file=sys.stderr)
+            return 1
+        manifest = ps.load_json(manifest_p)
+        sec_by_id = {s["id"]: s for s in manifest.get("sections", [])}
+        sec_shas: dict[str, str] = {}
+        for sid in sec_ids:
+            match = sec_by_id.get(sid)
+            if match is None:
+                print(f"ERROR: unknown section ID '{sid}' (not in manifest.json).", file=sys.stderr)
+                return 1
+            sp = run_dir / match["file"]
+            if not sp.is_file():
+                print(f"ERROR: section file missing on disk for '{sid}': {sp}", file=sys.stderr)
+                return 1
+            sec_shas[sid] = ps.sha256_file(sp)
         with _passport_lock(run_dir, exclusive=True):
             data = load_passport(run_dir)
-            ts = now_iso()
+            ts = ps.now_iso()
             for sid in sec_ids:
                 data.setdefault("completed_sections", {})[sid] = {
                     "agent": args.agent,

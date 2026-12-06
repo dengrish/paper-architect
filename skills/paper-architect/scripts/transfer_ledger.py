@@ -64,8 +64,47 @@ def extract_excerpt_template_counts(excerpt: str) -> dict[str, int]:
     return dict(sorted(ci.extract_template_tokens(excerpt).items()))
 
 
-def _build_file_pool(file_path: Path) -> tuple[Counter, Counter, dict, Counter]:
-    txt = file_path.read_bytes().decode("utf-8")
+def _req_number_counts(t: dict) -> dict[str, int]:
+    """Return required numeric token multiplicity map (backwards-compatible with v1 extracted_numbers list)."""
+    return t.get("extracted_number_counts") or {tok: 1 for tok in t.get("extracted_numbers", [])}
+
+
+def _validate_transfer_endpoints(
+    kind: str,
+    src_sec: str,
+    dst_sec: str,
+    sec_by_id: dict[str, dict],
+    src_by_id: dict[str, dict],
+    allow_new_target: bool = False,
+    check_source: bool = True,
+) -> str | None:
+    """Validate transfer endpoints, editability, and archive-kind compatibility. Returns error message or None."""
+    if src_sec == dst_sec:
+        return f"self-transfer rejected (--from and --to are both '{src_sec}')."
+    if check_source and src_sec not in sec_by_id:
+        return f"unknown source section ID '{src_sec}' (not in manifest.json)."
+    if dst_sec not in sec_by_id:
+        if allow_new_target:
+            return None
+        return (
+            f"unknown target section ID '{dst_sec}' (not in manifest.json; "
+            f"run manifest_ops.py add-source / add-section first or pass --allow-new-target on propose)."
+        )
+    dst_meta = sec_by_id[dst_sec]
+    if dst_meta.get("editable") is False:
+        return f"target section '{dst_sec}' is read-only (editable=False) and cannot receive transfers."
+    dst_kind = src_by_id.get(dst_meta["source_id"], {}).get("kind", "unknown")
+    if kind == "cut_to_archive" and dst_kind != "archive":
+        return f"cut_to_archive target '{dst_sec}' must belong to an archive source (kind='archive'), not '{dst_kind}'."
+    if kind != "cut_to_archive" and dst_kind == "archive":
+        return f"non-cut transfer kind '{kind}' cannot target archive section '{dst_sec}' (use cut_to_archive)."
+    return None
+
+
+def _build_file_pool(file_path: Path, is_archive: bool = False) -> tuple[Counter, Counter, dict, Counter]:
+    txt = ps.read_utf8_exact(file_path)
+    if is_archive:
+        txt = an._ARCHIVE_DATE_META_RE.sub(" ", txt)
     by_tok = an.extract_numbers_with_context(txt)
     exact_cnt: Counter = Counter({t: len(ctxs) for t, ctxs in by_tok.items()})
     relaxed_cnt: Counter = Counter()
@@ -134,17 +173,27 @@ _SETTLE_STOPWORDS = frozenset({
     "across", "after", "before", "between", "under", "within", "without", "using",
     "used", "show", "shown", "shows", "results", "result", "table", "note", "supplementary",
 })
+_SETTLE_STAT_ACRS = frozenset({
+    "AUC", "CI", "FDR", "SD", "SE", "SEM", "OR", "RR", "HR", "IQR", "ROC", "PRC",
+    "MSE", "MAE", "CV", "DF", "NS", "NA", "ND", "NR", "BH", "OLS", "GLM", "LMM",
+    "MLE", "AIC", "BIC", "VIF", "ICC", "MAD", "STD", "VAR", "AVG", "MIN", "MAX",
+    "SUM", "LOG", "EXP", "FIG", "TAB", "SUP", "REF", "EQ",
+})
 
 
 def _excerpt_lexical_overlap(excerpt: str, target_text: str) -> float:
+    ex_clean = ci.TEMPLATE_TOKEN_RE.sub(" ", excerpt)
+    tgt_clean = ci.TEMPLATE_TOKEN_RE.sub(" ", target_text)
     ex_words = {
-        w for w in re.findall(r"[a-z]{4,}", excerpt.lower())
+        w for w in re.findall(r"[a-z]{4,}", ex_clean.lower())
         if w not in _SETTLE_STOPWORDS
-    } | set(re.findall(r"\b[A-Z]{2,3}\b", excerpt))
+    } | {a for a in re.findall(r"\b[A-Z]{2,3}\b", ex_clean) if a not in _SETTLE_STAT_ACRS}
     if not ex_words:
-        # Fail safe on stat-only excerpts (e.g. `P = 0.001, r = 0.42, n = 150`): require Wave-2 worker review
+        # Fail safe on stat-only excerpts (e.g. `AUC = 0.87 (95% CI: 0.84–0.90)`): require Wave-2 worker review
         return 0.0
-    tgt_words = set(re.findall(r"[a-z]{4,}", target_text.lower())) | set(re.findall(r"\b[A-Z]{2,3}\b", target_text))
+    tgt_words = set(re.findall(r"[a-z]{4,}", tgt_clean.lower())) | {
+        a for a in re.findall(r"\b[A-Z]{2,3}\b", tgt_clean) if a not in _SETTLE_STAT_ACRS
+    }
     return len(ex_words & tgt_words) / len(ex_words)
 
 
@@ -155,7 +204,7 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
       - `demote_to_supp` target (`received`): auto-marked ONLY if the target section ALREADY holds
         all cumulative required numeric & template tokens, includes at least one non-trivial stat or
         template token, AND has >=50% lexical content-word overlap with `verbatim_excerpt` (preventing
-        false auto-settlement on coincidental generic numbers like `2`, `3`, `0.05`).
+        false auto-settlement on coincidental generic numbers like `2`, `3`, `0.05` or stat-only excerpts).
     Returns `(settled_messages, pending_wave2_sections)` including BOTH unreceived targets AND unsent
     Wave-2 sources (`promote_to_main` / `move` / `cut_to_archive`).
     """
@@ -165,14 +214,15 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
             raise FileNotFoundError(f"manifest.json missing in {run_dir}")
         manifest = ps.load_json(manifest_p)
         sec_by_id = {s["id"]: s for s in manifest["sections"]}
-        ledger = load_ledger(run_dir)
-        pool_cache: dict[str, tuple[Counter, Counter, dict, Counter]] = {}
+        src_by_id = {s["id"]: s for s in manifest["sources"]}
+        pool_cache: dict[tuple[str, bool], tuple[Counter, Counter, dict, Counter]] = {}
         text_cache: dict[str, str] = {}
+        ledger = load_ledger(run_dir)
 
-        def get_pool(file_path: Path) -> tuple[Counter, Counter, dict, Counter]:
-            key = str(file_path)
+        def get_pool(file_path: Path, is_archive: bool = False) -> tuple[Counter, Counter, dict, Counter]:
+            key = (str(file_path), is_archive)
             if key not in pool_cache:
-                pool_cache[key] = _build_file_pool(file_path)
+                pool_cache[key] = _build_file_pool(file_path, is_archive=is_archive)
             return pool_cache[key]
 
         def get_text(file_path: Path) -> str:
@@ -185,7 +235,10 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
         pending_w2: list[str] = []
         changed = False
         ts = ps.now_iso()
-        w2_roles = ("supplement", "supplement_preamble", "supplement_header", "methods", "methods_header", "archive", "archive_preamble")
+        w2_roles = (
+            "supplement", "supplement_preamble", "supplement_header",
+            "methods", "methods_header", "references", "archive", "archive_preamble",
+        )
 
         # Track cumulative required tokens per target section (pre-seeded with already-received transfers
         # so repeat settle-unchanged calls remain idempotent and two demotions cannot share 1 pre-existing number)
@@ -194,10 +247,8 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
         for t in ledger.get("transfers", []):
             if t.get("status") in ("approved", "verified") and t.get("received_by"):
                 dst_s = t["target_section"]
-                rc = t.get("extracted_number_counts") or {tok: 1 for tok in t.get("extracted_numbers", [])}
-                rt = t.get("extracted_template_tokens") or {}
-                cum_req_nums.setdefault(dst_s, Counter()).update(rc)
-                cum_req_tpl.setdefault(dst_s, Counter()).update(rt)
+                cum_req_nums.setdefault(dst_s, Counter()).update(_req_number_counts(t))
+                cum_req_tpl.setdefault(dst_s, Counter()).update(t.get("extracted_template_tokens") or {})
 
         for t in ledger.get("transfers", []):
             if t.get("status") not in ("approved", "verified"):
@@ -206,14 +257,13 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
             kind = t["kind"]
             src_sec = t["source_section"]
             dst_sec = t["target_section"]
-            req_counts: dict[str, int] = t.get("extracted_number_counts") or {
-                tok: 1 for tok in t.get("extracted_numbers", [])
-            }
+            req_counts = _req_number_counts(t)
             req_tpl: dict[str, int] = t.get("extracted_template_tokens") or {}
 
             if kind == "copy_promote" and not t.get("sent_by") and src_sec in sec_by_id:
                 src_p = run_dir / sec_by_id[src_sec]["file"]
-                if src_p.is_file() and not _missing_from_pool(get_pool(src_p), req_counts, req_tpl):
+                src_is_arch = src_by_id.get(sec_by_id[src_sec]["source_id"], {}).get("kind") == "archive"
+                if src_p.is_file() and not _missing_from_pool(get_pool(src_p, is_archive=src_is_arch), req_counts, req_tpl):
                     t["sent_by"] = "auto-copy-promote"
                     t["sent_at"] = ts
                     changed = True
@@ -228,7 +278,7 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
                     trial_tpl = Counter(cum_req_tpl.get(dst_sec, Counter()))
                     trial_tpl.update(req_tpl)
                     overlap = _excerpt_lexical_overlap(t.get("verbatim_excerpt", ""), get_text(dst_p))
-                    if not _missing_from_pool(get_pool(dst_p), dict(trial_nums), dict(trial_tpl)) and (bool(req_tpl) or overlap >= 0.50):
+                    if not _missing_from_pool(get_pool(dst_p), dict(trial_nums), dict(trial_tpl)) and overlap >= 0.50:
                         cum_req_nums[dst_sec] = trial_nums
                         cum_req_tpl[dst_sec] = trial_tpl
                         t["received_by"] = "auto-verified-target"
@@ -282,12 +332,12 @@ def verify_ledger(
                 msgs.append("LEDGER OK: 0 approved transfers to verify.")
             return ok, msgs
 
-        pool_cache: dict[str, tuple[Counter, Counter, dict, Counter]] = {}
+        pool_cache: dict[tuple[str, bool], tuple[Counter, Counter, dict, Counter]] = {}
 
-        def get_pool(file_path: Path) -> tuple[Counter, Counter, dict, Counter]:
-            key = str(file_path)
+        def get_pool(file_path: Path, is_archive: bool = False) -> tuple[Counter, Counter, dict, Counter]:
+            key = (str(file_path), is_archive)
             if key not in pool_cache:
-                pool_cache[key] = _build_file_pool(file_path)
+                pool_cache[key] = _build_file_pool(file_path, is_archive=is_archive)
             return pool_cache[key]
 
         for t in approved:
@@ -305,42 +355,25 @@ def verify_ledger(
                 ok = t_ok = False
                 msgs.append(f"LEDGER FAIL [{tid}]: approved {kind} ({src_sec} -> {dst_sec}) NOT marked RECEIVED.")
 
-            # 2. Target section existence & archive kind guard (always required, even for 0-number transfers)
-            if dst_sec not in sec_by_id:
+            # 2. Target section existence, editability & archive-kind guard (always required, even for 0-number transfers)
+            ep_err = _validate_transfer_endpoints(kind, src_sec, dst_sec, sec_by_id, src_by_id, check_source=False)
+            if ep_err:
                 ok = t_ok = False
-                msgs.append(f"LEDGER FAIL [{tid}]: target section ID '{dst_sec}' does not exist in manifest.json.")
+                msgs.append(f"LEDGER FAIL [{tid}]: {ep_err}")
                 continue
             dst_sec_path = run_dir / sec_by_id[dst_sec]["file"]
             if not dst_sec_path.is_file():
                 ok = t_ok = False
                 msgs.append(f"LEDGER FAIL [{tid}]: target section file missing on disk: {dst_sec_path}")
                 continue
-            dst_src_meta = src_by_id.get(sec_by_id[dst_sec]["source_id"], {})
-            if kind == "cut_to_archive":
-                if dst_src_meta.get("kind") != "archive":
-                    ok = t_ok = False
-                    msgs.append(
-                        f"LEDGER FAIL [{tid}]: cut_to_archive target '{dst_sec}' must belong to an archive source (e.g. CUT_FINDINGS.md), "
-                        f"not '{dst_src_meta.get('kind', 'unknown')}'."
-                    )
-                    continue
-            elif dst_src_meta.get("kind") == "archive":
-                ok = t_ok = False
-                msgs.append(
-                    f"LEDGER FAIL [{tid}]: non-cut transfer kind '{kind}' cannot target archive section '{dst_sec}'; "
-                    f"use --kind cut_to_archive (explicitly approved at Gate 2)."
-                )
-                continue
+            dst_is_arch = src_by_id.get(sec_by_id[dst_sec]["source_id"], {}).get("kind") == "archive"
 
-            # Build required token counts (backwards-compatible with v1 extracted_numbers list)
-            req_counts: dict[str, int] = t.get("extracted_number_counts") or {
-                tok: 1 for tok in t.get("extracted_numbers", [])
-            }
+            req_counts = _req_number_counts(t)
             req_tpl: dict[str, int] = t.get("extracted_template_tokens") or {}
 
             # 3. Verify arrival strictly inside target section file
             if req_counts or req_tpl:
-                missing_sec = _missing_from_pool(get_pool(dst_sec_path), req_counts, req_tpl)
+                missing_sec = _missing_from_pool(get_pool(dst_sec_path, is_archive=dst_is_arch), req_counts, req_tpl)
                 if missing_sec:
                     ok = t_ok = False
                     msgs.append(
@@ -356,7 +389,7 @@ def verify_ledger(
                     ok = t_ok = False
                     msgs.append(f"LEDGER FAIL [{tid}]: assembled target file missing: {asm_path}")
                 elif req_counts or req_tpl:
-                    missing_asm = _missing_from_pool(get_pool(asm_path), req_counts, req_tpl)
+                    missing_asm = _missing_from_pool(get_pool(asm_path, is_archive=dst_is_arch), req_counts, req_tpl)
                     if missing_asm:
                         ok = t_ok = False
                         msgs.append(
@@ -371,11 +404,12 @@ def verify_ledger(
                     msgs.append(f"LEDGER FAIL [{tid}]: copy_promote source section '{src_sec}' not in manifest.json.")
                 else:
                     src_sec_path = run_dir / sec_by_id[src_sec]["file"]
+                    src_is_arch = src_by_id.get(sec_by_id[src_sec]["source_id"], {}).get("kind") == "archive"
                     if not src_sec_path.is_file():
                         ok = t_ok = False
                         msgs.append(f"LEDGER FAIL [{tid}]: copy_promote source section file missing: {src_sec_path}")
                     elif req_counts or req_tpl:
-                        missing_src = _missing_from_pool(get_pool(src_sec_path), req_counts, req_tpl)
+                        missing_src = _missing_from_pool(get_pool(src_sec_path, is_archive=src_is_arch), req_counts, req_tpl)
                         if missing_src:
                             ok = t_ok = False
                             msgs.append(
@@ -430,6 +464,7 @@ def main() -> int:
 
     p_init = sub.add_parser("init", help="Initialize empty transfer_ledger.json")
     p_init.add_argument("--run-dir", required=True)
+    p_init.add_argument("--overwrite", action="store_true", help="Reset an existing transfer_ledger.json")
 
     p_prop = sub.add_parser("propose", help="Propose a cross-section transfer")
     p_prop.add_argument("--run-dir", required=True)
@@ -474,6 +509,10 @@ def main() -> int:
 
     if args.cmd == "init":
         with _ledger_lock(run_dir, exclusive=True):
+            lp = run_dir / "transfer_ledger.json"
+            if lp.exists() and not args.overwrite:
+                print(f"ERROR: transfer_ledger.json already exists in {run_dir} (pass --overwrite to reset).", file=sys.stderr)
+                return 1
             save_ledger(run_dir, {"version": 2, "transfers": []})
         print(f"Initialized {run_dir / 'transfer_ledger.json'}")
         return 0
@@ -490,9 +529,6 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        if args.source_section == args.target_section:
-            print(f"ERROR: self-transfer rejected (--from and --to are both '{args.source_section}').", file=sys.stderr)
-            return 1
 
         with _ledger_lock(run_dir, exclusive=True):
             manifest_p = run_dir / "manifest.json"
@@ -502,30 +538,18 @@ def main() -> int:
             manifest = ps.load_json(manifest_p)
             sec_by_id = {s["id"]: s for s in manifest["sections"]}
             src_by_id = {s["id"]: s for s in manifest["sources"]}
-            if args.source_section not in sec_by_id:
-                print(f"ERROR: unknown --from section ID '{args.source_section}' (not in manifest.json).", file=sys.stderr)
+            ep_err = _validate_transfer_endpoints(
+                args.kind,
+                args.source_section,
+                args.target_section,
+                sec_by_id,
+                src_by_id,
+                allow_new_target=args.allow_new_target,
+                check_source=True,
+            )
+            if ep_err:
+                print(f"ERROR: {ep_err}", file=sys.stderr)
                 return 1
-            if args.target_section not in sec_by_id and not args.allow_new_target:
-                print(
-                    f"ERROR: unknown --to section ID '{args.target_section}' (not in manifest.json; "
-                    f"pass --allow-new-target if this section will be created via manifest_ops.py at Gate 2).",
-                    file=sys.stderr,
-                )
-                return 1
-            if args.target_section in sec_by_id:
-                dst_kind = src_by_id.get(sec_by_id[args.target_section]["source_id"], {}).get("kind")
-                if args.kind == "cut_to_archive" and dst_kind != "archive":
-                    print(
-                        f"ERROR: cut_to_archive target '{args.target_section}' must belong to an archive source (kind='archive'), not '{dst_kind}'.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                if args.kind != "cut_to_archive" and dst_kind == "archive":
-                    print(
-                        f"ERROR: transfer kind '{args.kind}' cannot target archive section '{args.target_section}' (use cut_to_archive).",
-                        file=sys.stderr,
-                    )
-                    return 1
 
             ledger = load_ledger(run_dir)
             if any(t["id"] == args.id for t in ledger["transfers"]):
@@ -571,41 +595,32 @@ def main() -> int:
                         manifest = ps.load_json(manifest_p)
                         sec_by_id = {s["id"]: s for s in manifest["sections"]}
                         src_by_id = {s["id"]: s for s in manifest["sources"]}
-                        if t["source_section"] == t["target_section"]:
-                            print(f"ERROR: cannot approve self-transfer '{args.id}' on '{t['source_section']}'.", file=sys.stderr)
+                        ep_err = _validate_transfer_endpoints(
+                            t.get("kind", ""),
+                            t["source_section"],
+                            t["target_section"],
+                            sec_by_id,
+                            src_by_id,
+                            allow_new_target=False,
+                            check_source=True,
+                        )
+                        if ep_err:
+                            print(f"ERROR: cannot approve transfer '{args.id}': {ep_err}", file=sys.stderr)
                             return 1
-                        if t["source_section"] not in sec_by_id:
-                            print(
-                                f"ERROR: cannot approve transfer '{args.id}': source section '{t['source_section']}' "
-                                f"is not in manifest.json.",
-                                file=sys.stderr,
-                            )
-                            return 1
-                        if t["target_section"] not in sec_by_id:
-                            print(
-                                f"ERROR: cannot approve transfer '{args.id}': target section '{t['target_section']}' "
-                                f"is not in manifest.json yet. Run manifest_ops.py add-source / add-section first.",
-                                file=sys.stderr,
-                            )
-                            return 1
-                        dst_kind = src_by_id.get(sec_by_id[t["target_section"]]["source_id"], {}).get("kind")
-                        if t.get("kind") == "cut_to_archive" and dst_kind != "archive":
-                            print(
-                                f"ERROR: cannot approve cut_to_archive '{args.id}': target '{t['target_section']}' "
-                                f"must belong to an archive source (kind='archive'), not '{dst_kind}'.",
-                                file=sys.stderr,
-                            )
-                            return 1
-                        if t.get("kind") != "cut_to_archive" and dst_kind == "archive":
-                            print(
-                                f"ERROR: cannot approve '{args.id}' ({t.get('kind')}): cannot target archive section "
-                                f"'{t['target_section']}' (use cut_to_archive).",
-                                file=sys.stderr,
-                            )
-                            return 1
+                    warn_handoff = (
+                        args.status == "rejected"
+                        and (t.get("sent_by") or t.get("received_by"))
+                    )
                     t["status"] = args.status
+                    t.pop("verified_at", None)
                     save_ledger(run_dir, ledger)
                     print(f"Transfer {args.id} marked {args.status}.")
+                    if warn_handoff:
+                        print(
+                            f"WARNING: rejected transfer '{args.id}' already recorded handoff marks "
+                            f"(sent_by={t.get('sent_by')}, received_by={t.get('received_by')}); "
+                            f"verify source/target sections were not left partially edited."
+                        )
                     return 0
         print(f"ERROR: transfer ID '{args.id}' not found.", file=sys.stderr)
         return 1

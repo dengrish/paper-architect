@@ -48,27 +48,34 @@ _HTML_SYMBOL_SUP_RE = ci._HTML_SYMBOL_SUP_RE
 _HTML_SUB_SPAN_RE = ci._HTML_SUB_SPAN_RE
 
 # Normalize Unicode superscript exponents & LaTeX braces on base 10
-LATEX_TIMES_RE = re.compile(r"\\times(?![A-Za-z])")
-LATEX_TEN_EXP_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)|(?<=\d[×xX]))10\^\{([-+]?\d+)\}")
+LATEX_TIMES_RE = re.compile(r"(?:\\times|\\cdot)(?![A-Za-z])")
+LATEX_PM_RE = re.compile(r"\\pm(?![A-Za-z])")
+LATEX_TEN_EXP_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)|(?<=\d[×xX]))10\^\{\s*([-+]?\d+)\s*\}")
 TEN_UNICODE_EXP_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)|(?<=\d[×xX]))10([⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
 
-# Unit suffixes (longest first; supports SI & microbiology/lab units including Nature-style `ml`/`µl`/`dl`, `kDa`/`Da`, `PFU`/`CFU`, `rpm`, `Pa`, `IU`, `mol`, `hr`/`hrs`, and slash denominators)
-_SIMPLE_UNIT = r"(?:%|pp|PFU|CFU|rpm|IU|min|hrs?|k?Da|[kMG]?Hz|[kMG]?Pa|kb|Mb|Gb|bp|nt|aa|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B|[gLmMsVhK]|[×xXkMB])"
-_DENOM_UNIT = r"(?:[kcdmunpfµ][gLlmMsV]|[gLlmMsVhK]|k?Da|mol|min|hrs?|day|wk|yr|bp|kb|Mb|Gb)"
+# Unit suffixes (longest first; supports SI & microbiology/lab/physics units and slash denominators)
+_SIMPLE_UNIT = (
+    r"(?:%|pp|PFU|CFU|rpm|IU|min|hrs?|days?|wks?|yrs?|k?Da|[kMG]?Hz|[kMG]?Pa"
+    r"|kbp|Mbp|Gbp|kb|Mb|Gb|bp|nt|aa|[kMGT]?eV|dB|[mkMG]W|[munµ]A|[kM]J|k?cal|kN"
+    r"|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B|[gLmMsVhK]|[×xXkMB])"
+)
+_DENOM_UNIT = r"(?:[kcdmunpfµ][gLlmMsV]|[gLlmMsVhK]|k?Da|mol|min|hrs?|days?|wks?|yrs?|kbp|Mbp|Gbp|bp|kb|Mb|Gb)"
 _UNIT_ALT = rf"(?:{_SIMPLE_UNIT}(?:/{_DENOM_UNIT})?)"
 
 _SCI_INT_PART = ci._INLINE_INT_PART
 SCI_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)"
+    r"(?<![A-Za-z0-9.])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)(?<!10\^)"
     r"(?:"
-    rf"(?:[-+])?10\^[-+]?\d+{_UNIT_ALT}?"
+    rf"(?:[-+])?10\^[-+]?\d+{_UNIT_ALT}?(?!(?:[A-Za-z0-9µ]|\.\d|\^[-+]?\d|_{{1,2}}[A-Za-z0-9]))"
     rf"|(?:[-+])?(?:{_SCI_INT_PART}(?:\.\d+)?|\.\d+)(?:\s*[×xX]\s*10\^[-+]?\d+|[eE][-+]?\d+)?{_UNIT_ALT}?"
+    r"(?!(?:[A-Za-z0-9µ]|\.\d|(?<=10)\^[-+]?\d|\s*[×xX]\s*10\^[-+]?\d|_{1,2}[A-Za-z0-9]))"
     r")"
-    r"(?!(?:[A-Za-z0-9µ]|\.\d|\^[-+]?\d|\s*[×xX]\s*10\^[-+]?\d|_{1,2}[A-Za-z0-9]))"
 )
 
 UNIT_SUFFIX_RE = re.compile(
-    rf"((?:%|pp|PFU|CFU|rpm|IU|min|hrs?|k?Da|[kMG]?Hz|[kMG]?Pa|kb|Mb|Gb|bp|nt|aa|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B|[gLmMsVhK]|[xkMB])(?:/{_DENOM_UNIT})?)$"
+    rf"((?:%|pp|PFU|CFU|rpm|IU|min|hrs?|days?|wks?|yrs?|k?Da|[kMG]?Hz|[kMG]?Pa"
+    rf"|kbp|Mbp|Gbp|kb|Mb|Gb|bp|nt|aa|[kMGT]?eV|dB|[mkMG]W|[munµ]A|[kM]J|k?cal|kN"
+    rf"|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B|[gLmMsVhK]|[xkMB])(?:/{_DENOM_UNIT})?)$"
 )
 
 LATEX_CITE_RE = re.compile(r"\\cite[a-z]*\{[^}]*\}")
@@ -81,13 +88,17 @@ BARE_URL_RE = ci.BARE_URL_RE
 _XREF_PLURAL_RE = ci.XREF_PLURAL_RE
 _XREF_SINGULAR_RE = ci.XREF_SINGULAR_RE
 DECADE_AGE_RE = re.compile(
-    r"\b(?:1[5-9]\d0|20[0-3]0)s\b|\b(?:their|his|her|early|mid|late)[-\s]+(?:[2-9]0\s*[–\-]\s*)?(?:[2-9]0)s\b",
+    r"\b(?:1[5-9]\d0|20[0-3]0)s\b|\b(?:their|his|her|early|mid|late)[-\s]+(?:[2-9]0s?\s*[–\-]\s*)?(?:[2-9]0)s\b",
     re.IGNORECASE,
 )
 _ARCHIVE_DATE_META_RE = re.compile(
-    r"(?im)(?:^[ \t]*(?:[-*+][ \t]+)?|\|[ \t]*)"
+    r"(?im)(?:^[ \t]*(?:[-*+>][ \t]*)*|\|[ \t]*)"
+    r"(?:"
     r"(?:\*{1,2}|_{1,2})?(?:Date|Archived(?:\s+on)?|Cut\s+date)(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?\s*"
-    r"`?\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?`?(?![0-9])"
+    r"|Archived\s+on\s+"
+    r"|(?:`?T\d+`?|[A-Za-z0-9_.-]+)\s+restored\s+to\s+`?[A-Za-z0-9_.-]+`?\s+on\s+"
+    r")"
+    r"`?\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?`?(?![0-9])"
 )
 
 # Shared Markdown parsers imported directly from sibling `check_integrity.py` (zero drift)
@@ -142,7 +153,7 @@ _UNSIGNED_NUM = r"(?:(?:[1-9]\d{0,2}(?:,\d{3}){1,6}|\d+)(?:\.\d+)?|\.\d+)"
 _SCI_NUM_UNSIGNED = rf"(?:10\^[-+]?\d+|{_UNSIGNED_NUM}(?:\s*[×xX]\s*10\^[-+]?\d+|[eE][-+]?\d+)?)"
 _SCI_NUM_SIGNED = rf"(?:[-+])?{_SCI_NUM_UNSIGNED}"
 _DIST_FOLD_CHAIN_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)"
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)"
     rf"{_SCI_NUM_SIGNED}-(?:,\s*{_SCI_NUM_SIGNED}-){{0,12}}(?:,\s*|\s+)(?:and|or|to)\s+{_SCI_NUM_SIGNED}-fold"
     r"(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
@@ -150,29 +161,50 @@ _DIST_FOLD_CHAIN_RE = re.compile(
 _DIST_FOLD_ITEM_RE = re.compile(rf"({_SCI_NUM_SIGNED})-(?=(?:,|\s+(?:and|or|to)\b))", re.IGNORECASE)
 # Unspaced ASCII hyphen ranges propagate unambiguous units (avoiding algebraic `1-2x`, `10-3m`).
 _HYPHEN_SAFE_SIMPLE_UNIT = (
-    r"(?:%|pp|PFU|CFU|rpm|IU|min|hrs?|k?Da|[kMG]?Hz|[kMG]?Pa|kb|Mb|Gb|bp|nt|aa|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B|×)"
+    r"(?:%|pp|PFU|CFU|rpm|IU|min|hrs?|days?|wks?|yrs?|k?Da|[kMG]?Hz|[kMG]?Pa"
+    r"|kbp|Mbp|Gbp|kb|Mb|Gb|bp|nt|aa|[kMGT]?eV|dB|[mkMG]W|[munµ]A|[kM]J|k?cal|kN"
+    r"|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B|×)"
 )
 _HYPHEN_SAFE_UNIT_ALT = rf"(?:{_HYPHEN_SAFE_SIMPLE_UNIT}(?:/{_DENOM_UNIT})?|{_SIMPLE_UNIT}/{_DENOM_UNIT})"
 
+_SCI_EXP_TAIL = rf"(?:\s*[×xX]\s*10\^[-+]?\d+{_UNIT_ALT}?|[eE][-+]?\d+{_UNIT_ALT}?)"
+_RANGE_OR_PM_SCI_EXP_RE = re.compile(
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)"
+    rf"((?:[-+])?{_UNSIGNED_NUM})\s*([–\-]|±|\bto\b)\s*({_UNSIGNED_NUM})({_SCI_EXP_TAIL})"
+    r"(?!(?:[A-Za-z0-9µ]|\.\d|\^[-+]?\d|_{1,2}[A-Za-z0-9]))"
+)
+_PM_FOLD_RE = re.compile(
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*±\s*({_SCI_NUM_UNSIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
+    re.IGNORECASE,
+)
+_PM_UNIT_RE = re.compile(
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*±\s*({_SCI_NUM_UNSIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
+)
 _RANGE_FOLD_ENDASH_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _RANGE_FOLD_HYPHEN_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _RANGE_UNIT_ENDASH_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{1,2}[A-Za-z0-9]))"
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{1,2}[A-Za-z0-9]))"
 )
 _RANGE_UNIT_HYPHEN_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})({_HYPHEN_SAFE_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{1,2}[A-Za-z0-9]))"
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})({_HYPHEN_SAFE_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{1,2}[A-Za-z0-9]))"
 )
 _HYPHEN_ID_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
 
 
 def _propagate_range_units(text: str) -> str:
-    """Propagate shared trailing `-fold` or attached units (`%`, `×`, `kb`, `µm`) across range dashes (`3.4–8.6-fold`, `13.6–37.5%`)."""
+    """Propagate shared trailing exponents (`× 10^-5`), `-fold`, or attached units (`%`, `×`, `kb`) across ranges & `±`."""
+    def _sub_sci_exp(m: re.Match) -> str:
+        if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]):
+            return m.group(0)
+        sep = " ± " if m.group(2) == "±" else " "
+        return f"{m.group(1)}{m.group(4)}{sep}{m.group(3)}{m.group(4)}"
+
     def _sub_fold(m: re.Match) -> str:
         if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]):
             return m.group(0)
@@ -190,6 +222,9 @@ def _propagate_range_units(text: str) -> str:
         r"\1–",
         text,
     )
+    t = _RANGE_OR_PM_SCI_EXP_RE.sub(_sub_sci_exp, t)
+    t = _PM_FOLD_RE.sub(_sub_fold, t)
+    t = _PM_UNIT_RE.sub(_sub_unit, t)
     t = _RANGE_FOLD_ENDASH_RE.sub(_sub_fold, t)
     t = _RANGE_FOLD_HYPHEN_RE.sub(_sub_fold, t)
     t = _RANGE_UNIT_ENDASH_RE.sub(_sub_unit, t)
@@ -210,6 +245,11 @@ def preprocess_for_numbers(text: str) -> str:
     t = DECADE_AGE_RE.sub(" ", t)
     t = t.replace(r"\%", "%")
     t = LATEX_TIMES_RE.sub("×", t)
+    t = LATEX_PM_RE.sub("±", t)
+    # Normalize ASCII `+/-` before numbers to `± ` so `+/-0.05` extracts `0.05` rather than `-0.05`
+    t = re.sub(r"(?<![A-Za-z0-9])\+/-\s*(?=\d|\.\d)", "± ", t)
+    # Normalize middle-dot scientific multiplication (`5.4 · 10⁻³`, `5.4 ⋅ 10^-3`) to `×`
+    t = re.sub(r"(?<=\d)[ \t]*[·⋅][ \t]*(?=10(?:\^|\{|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]))", "×", t)
     # Normalize Unicode minus, Greek micro, exponent en-dashes, and HTML sub/sup BEFORE symbol-superscript
     # stripping and range-unit propagation so `s^{−1}`, `R<sub>adj</sub><sup>2</sup>`, `Ca<sup>2+</sup>`, `10<sup>-5</sup>`, and `10^–5–10^–3%` parse cleanly
     t = t.translate(MINUS_TRANS)
@@ -378,8 +418,9 @@ def find_partial_count_drops(
     """
     old_lines = preprocess_for_numbers(old_text).splitlines()
     new_lines = preprocess_for_numbers(new_text).splitlines()
+    new_full_text = "\n".join(new_lines)
 
-    hunk_contexts: dict[str, list[tuple[int, str]]] = {}
+    hunk_contexts: dict[str, list[tuple[int, str, bool]]] = {}  # (line, ctx, absent_from_full_new)
     sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag not in ("replace", "delete"):
@@ -413,7 +454,9 @@ def find_partial_count_drops(
                 locs = old_hunk_locs[rk_h]
                 changed = [loc for loc in locs if loc[2] not in new_hunk_joined]
                 chosen = changed if changed else locs
-                hunk_contexts.setdefault(rk_h, []).extend((ln, ctx) for ln, ctx, _ in chosen)
+                hunk_contexts.setdefault(rk_h, []).extend(
+                    (ln, ctx, win not in new_full_text) for ln, ctx, win in chosen
+                )
 
     old_rk_counts: Counter[str] = Counter()
     old_rk_toks: dict[str, list[str]] = {}
@@ -445,12 +488,37 @@ def find_partial_count_drops(
             (t for t in cands if len(old_nums[t]) > len(new_nums.get(t, []))),
             cands[0],
         )
-        locs = hunk_contexts.get(rk, [])
-        line_no, ctx = locs[0] if locs else (0, old_nums[rep_tok][0])
+        raw_locs = hunk_contexts.get(rk, [])
+        # Prefer genuinely deleted occurrences (absent from full new_text) ahead of moved paragraphs
+        non_moved = [(ln, ctx) for ln, ctx, absent in raw_locs if absent]
+        ordered_locs = non_moved if non_moved else [(ln, ctx) for ln, ctx, _ in raw_locs]
+        dedup_locs: list[tuple[int, str]] = []
+        seen_loc: set[tuple[int, str]] = set()
+        for pair in ordered_locs:
+            if pair not in seen_loc:
+                seen_loc.add(pair)
+                dedup_locs.append(pair)
+        line_no, ctx = dedup_locs[0] if dedup_locs else (0, old_nums[rep_tok][0])
         in_supp_exact = rep_tok in supp_nums or supp_rk_counts[rk] > 0
-        hp_matches = [] if (in_supp_exact or not supp_round_index) else find_higher_precision_supp_matches(rep_tok, supp_round_index)
+        # Check higher-precision matches across all candidate representations (most precise first, e.g. `0.50` before `0.5`)
+        prec_cands = sorted(cands, key=lambda t: (-len(t), t))
+        hp_matches: list[str] = []
+        if not in_supp_exact and supp_round_index:
+            seen_hp: set[str] = set()
+            for ct in prec_cands:
+                for m in find_higher_precision_supp_matches(ct, supp_round_index):
+                    if m not in seen_hp:
+                        seen_hp.add(m)
+                        hp_matches.append(m)
         in_arch_exact = rep_tok in arch_dict or arch_rk_counts[rk] > 0
-        arch_hp = [] if (in_arch_exact or not archive_round_index) else find_higher_precision_supp_matches(rep_tok, archive_round_index)
+        arch_hp: list[str] = []
+        if not in_arch_exact and archive_round_index:
+            seen_ahp: set[str] = set()
+            for ct in prec_cands:
+                for m in find_higher_precision_supp_matches(ct, archive_round_index):
+                    if m not in seen_ahp:
+                        seen_ahp.add(m)
+                        arch_hp.append(m)
         if in_supp_exact:
             supp_ctxs = supp_rk_ctxs.get(rk, [])[:3]
         elif hp_matches:
@@ -474,6 +542,7 @@ def find_partial_count_drops(
             "archive_delta": arch_delta,
             "line": line_no,
             "context": ctx,
+            "locations": [{"line": ln, "context": c} for ln, c in dedup_locs],
             "supp_contexts": supp_ctxs,
         })
     drops.sort(key=lambda d: (d["in_supp"] or d["in_archive"], d["supp_higher_match"] is None, d["token"]))
@@ -579,6 +648,11 @@ def main() -> int:
     ap.add_argument("--archive", action="append", default=[], help="Optional non-submitted archive file(s) holding approved cut/reserved findings (e.g. CUT_FINDINGS.md)")
     ap.add_argument("--old-archive", action="append", default=[], help="Optional baseline archive file(s) if CUT_FINDINGS.md existed before this run (allows restoring cut numbers)")
     ap.add_argument(
+        "--old-is-archive",
+        action="store_true",
+        help="Strip archive date/restore metadata lines from --old and --new (use when auditing a pre-existing modified CUT_FINDINGS.md)",
+    )
+    ap.add_argument(
         "--strict-conservation",
         action="store_true",
         help="Exit 1 if any removed number is unaccounted (neither in --new, --supp, nor --archive)",
@@ -609,14 +683,16 @@ def main() -> int:
     old_body_metrics = prose_metrics(old_text, body_only=True)
     new_body_metrics = prose_metrics(new_text, body_only=True)
 
-    old_nums = extract_numbers_with_context(old_text)
-    new_nums = extract_numbers_with_context(new_text)
+    old_eff_text = _ARCHIVE_DATE_META_RE.sub(" ", old_text) if args.old_is_archive else old_text
+    new_eff_text = _ARCHIVE_DATE_META_RE.sub(" ", new_text) if args.old_is_archive else new_text
+    old_nums = extract_numbers_with_context(old_eff_text)
+    new_nums = extract_numbers_with_context(new_eff_text)
     supp_nums = extract_numbers_from_files(supp_texts)
     old_supp_nums = extract_numbers_from_files(old_supp_texts) if old_supp_texts is not None else None
-    # Strip provenance date metadata lines (e.g. `- **Date:** 2026-12-06`) from archives so dates never mask dropped draft numbers
-    archive_nums = extract_numbers_from_files([_ARCHIVE_DATE_META_RE.sub("", t) for t in archive_texts])
+    # Strip provenance date/restore metadata lines from archives so dates never mask dropped draft numbers
+    archive_nums = extract_numbers_from_files([_ARCHIVE_DATE_META_RE.sub(" ", t) for t in archive_texts])
     old_archive_nums = (
-        extract_numbers_from_files([_ARCHIVE_DATE_META_RE.sub("", t) for t in old_archive_texts])
+        extract_numbers_from_files([_ARCHIVE_DATE_META_RE.sub(" ", t) for t in old_archive_texts])
         if old_archive_texts is not None
         else None
     )
@@ -628,7 +704,9 @@ def main() -> int:
     old_archive_relaxed = {relaxed_key(k) for k in old_archive_nums} if old_archive_nums is not None else set()
     supp_rk_counts, supp_rk_ctxs = _build_rk_index(supp_nums)
     archive_rk_counts, archive_rk_ctxs = _build_rk_index(archive_nums)
-    old_archive_rk_counts = _build_rk_index(old_archive_nums)[0] if old_archive_nums is not None else None
+    old_archive_rk_counts, old_archive_rk_ctxs = (
+        _build_rk_index(old_archive_nums) if old_archive_nums is not None else (None, {})
+    )
     old_supp_rk_counts: Counter[str] | None = None
     old_supp_rk_ctxs: dict[str, list[str]] = {}
     old_supp_round_index: dict[tuple[bool, str], list[tuple[str, Decimal, int]]] = {}
@@ -721,11 +799,16 @@ def main() -> int:
                 hp_matches = [] if (in_supp_exact or not supp_round_index) else find_higher_precision_supp_matches(tok, supp_round_index)
             in_supp = in_supp_exact or bool(hp_matches) or from_old_supp
             from_old_archive = False
+            arch_old_exact = False
+            arch_old_hp: list[str] = []
             if not in_supp and old_archive_nums is not None:
                 if tok in old_archive_nums or rk in old_archive_relaxed:
                     from_old_archive = True
-                elif old_archive_round_index and find_higher_precision_supp_matches(tok, old_archive_round_index):
-                    from_old_archive = True
+                    arch_old_exact = True
+                elif old_archive_round_index:
+                    arch_old_hp = find_higher_precision_supp_matches(tok, old_archive_round_index)
+                    if arch_old_hp:
+                        from_old_archive = True
             draft_hp_matches = (
                 []
                 if (in_supp or from_old_archive or not old_draft_round_index)
@@ -738,6 +821,12 @@ def main() -> int:
             }
             if from_old_archive:
                 item["from_old_archive"] = True
+                if arch_old_exact:
+                    item["archive_contexts"] = old_archive_rk_ctxs.get(rk, [])[:2]
+                elif arch_old_hp and old_archive_nums is not None:
+                    item["archive_higher_match"] = arch_old_hp[0]
+                    item["archive_higher_matches"] = arch_old_hp
+                    item["archive_contexts"] = [old_archive_nums[m][0] for m in arch_old_hp[:2] if m in old_archive_nums]
             if draft_hp_matches:
                 item["from_old_draft_rounded"] = True
                 item["draft_higher_match"] = draft_hp_matches[0]
@@ -759,8 +848,8 @@ def main() -> int:
             added_novel.append(item)
 
     partial_drops = find_partial_count_drops(
-        old_text,
-        new_text,
+        old_eff_text,
+        new_eff_text,
         old_nums,
         new_nums,
         supp_nums,
@@ -874,7 +963,10 @@ def main() -> int:
             elif item.get("in_supp"):
                 tag = f" [{src}]"
             elif item.get("from_old_archive"):
-                tag = " [restored from old archive]"
+                if item.get("archive_higher_match"):
+                    tag = f" [restored from old archive (higher: {item['archive_higher_match']})]"
+                else:
+                    tag = " [restored from old archive]"
             elif item.get("draft_higher_match"):
                 tag = f" [rounded from draft (higher: {item['draft_higher_match']})]"
             else:
@@ -883,6 +975,9 @@ def main() -> int:
             if args.show_all and item.get("supp_contexts"):
                 for sc in item["supp_contexts"][:2]:
                     print(f"      {'':14s}   supp: ...{sc}...")
+            elif args.show_all and item.get("archive_contexts"):
+                for ac in item["archive_contexts"][:2]:
+                    print(f"      {'':14s}   archive: ...{ac}...")
         if c["partial_count_drops_count"]:
             limit = None if args.show_all else 25
             shown = c["partial_count_drops"][:limit]
@@ -915,6 +1010,11 @@ def main() -> int:
                 supp_info = f"{presence}, {', '.join(deltas)}" if deltas else presence
                 loc = f"L{item['line']} " if item["line"] else ""
                 print(f"    ~ {item['token']:14s} ({item['old_count']}->{item['new_count']}, {supp_info}) | {loc}...{item['context']}...")
+                extra_locs = (item.get("locations") or [])[1:]
+                if extra_locs:
+                    shown_extra = extra_locs if args.show_all else extra_locs[:2]
+                    for el in shown_extra:
+                        print(f"      {'':14s}   also L{el['line']}: ...{el['context']}...")
                 show_supp_ctx = item["in_supp"] and (item["supp_delta"] is None or item["supp_delta"] <= 0)
                 show_arch_ctx = (not item["in_supp"]) and item.get("in_archive") and (item.get("archive_delta") is None or item["archive_delta"] <= 0)
                 if (

@@ -5,14 +5,20 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     env:
       PYTHONUTF8: "1"
     strategy:
@@ -52,12 +58,19 @@ jobs:
               tdir = Path(td)
               for name in ("audit_numbers.py", "check_integrity.py"):
                   shutil.copy2(src / name, tdir / name)
-              for name in ("audit_numbers.py", "check_integrity.py"):
-                  r = subprocess.run([sys.executable, str(tdir / name), "--help"], capture_output=True, text=True, check=False)
-                  assert r.returncode == 0, f"Standalone {name} --help failed: {r.stderr}"
+              d_old = tdir / "old.md"
+              d_new = tdir / "new.md"
+              d_old.write_text("# T\n\n## Results\n\nAccuracy was 84.2 ± 1.3% (Fig. 1) [1].\n\n## References\n\n1. Alpha, A. Study. Nature 600, 1-5 (2024).\n", encoding="utf-8")
+              d_new.write_text("# T\n\n## Results\n\nAccuracy reached 84.2% ± 1.3% (Fig. 1) [1].\n\n## References\n\n1. Alpha, A. Study. Nature 600, 1-5 (2024).\n", encoding="utf-8")
+              for cmd in (
+                  [sys.executable, str(tdir / "audit_numbers.py"), "--strict-architect", "--old", str(d_old), "--new", str(d_new)],
+                  [sys.executable, str(tdir / "check_integrity.py"), "--old", str(d_old), "--new", str(d_new)],
+              ):
+                  r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                  assert r.returncode == 0, f"Standalone execution failed ({cmd[1]}): {r.stdout}\n{r.stderr}"
       - name: Run regression test suite
         run: python -m unittest discover -s skills/paper-architect/tests -v
-      - name: Windows Unicode smoke test without PYTHONUTF8=1
+      - name: Windows Unicode smoke test without PYTHONUTF8=1 (all 8 CLIs)
         if: matrix.os == 'windows-latest'
         shell: python
         run: |
@@ -72,6 +85,9 @@ jobs:
               run_dir = tdir / "run"
               for cmd in (
                   [sys.executable, str(sdir / "split_manuscript.py"), "--draft", str(draft), "--out", str(run_dir)],
+                  [sys.executable, str(sdir / "manifest_ops.py"), "add-section", "--run-dir", str(run_dir), "--source", "draft", "--id", "results_02", "--role", "results", "--heading", "Secondary α–β"],
+                  [sys.executable, str(sdir / "transfer_ledger.py"), "propose", "--run-dir", str(run_dir), "--id", "T01", "--kind", "move", "--from", "results_01", "--to", "results_02", "--summary", "Move α–β score", "--excerpt", "Score ρ = 0.91 (−0.84)."],
+                  [sys.executable, str(sdir / "transfer_ledger.py"), "render", "--run-dir", str(run_dir)],
                   [sys.executable, str(sdir / "assemble_manuscript.py"), "--run-dir", str(run_dir)],
                   [sys.executable, str(sdir / "renumber_manuscript.py"), "--draft", str(draft), "--renumber-citations", "--dry-run"],
                   [sys.executable, str(sdir / "passport.py"), "status", "--run-dir", str(run_dir)],
