@@ -367,6 +367,97 @@ def load_text(spec: str) -> str:
     return txt[1:] if txt.startswith("\ufeff") else txt
 
 
+def _find_html_comment_spans_outside_code(text: str) -> list[tuple[int, int]]:
+    """Return `(start, end)` spans of `<!-- ... -->` outside CommonMark inline code (caller masks code fences first).
+
+    Scans strictly left-to-right so neither inline code containing `` `<!--` `` nor unmatched
+    backticks inside an HTML comment (`<!-- note `foo -->`) can corrupt comment boundaries.
+    """
+    if "<!--" not in text:
+        return []
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    nxt = text.find("<!--")
+    i = text.rfind("\n", 0, nxt) + 1
+    line_end = text.find("\n", i)
+    if line_end == -1:
+        line_end = n
+    no_close_lens: set[int] = set()
+
+    while i < n:
+        if i >= line_end:
+            nxt = text.find("<!--", i)
+            if nxt == -1:
+                break
+            i = text.rfind("\n", 0, nxt) + 1
+            line_end = text.find("\n", i)
+            if line_end == -1:
+                line_end = n
+            no_close_lens.clear()
+            continue
+
+        if text.startswith("<!--", i):
+            end = text.find("-->", i + 4)
+            if end == -1:
+                break
+            spans.append((i, end + 3))
+            i = end + 3
+            if i >= line_end:
+                line_end = text.find("\n", i)
+                if line_end == -1:
+                    line_end = n
+                no_close_lens.clear()
+            if text.find("<!--", i, line_end) == -1:
+                nxt = text.find("<!--", line_end)
+                if nxt == -1:
+                    break
+                i = text.rfind("\n", 0, nxt) + 1
+                line_end = text.find("\n", i)
+                if line_end == -1:
+                    line_end = n
+                no_close_lens.clear()
+            continue
+
+        if text[i] == "`":
+            bs = 0
+            b = i - 1
+            while b >= 0 and text[b] == "\\":
+                bs += 1
+                b -= 1
+            escaped = (bs % 2 == 1)
+            j = i
+            while j < line_end and text[j] == "`":
+                j += 1
+            rlen = j - i
+            if escaped and rlen == 1:
+                i = j
+                continue
+            eff_rlen = (rlen - 1) if escaped else rlen
+            if eff_rlen not in no_close_lens:
+                k = j
+                closed = -1
+                while k < line_end:
+                    if text[k] == "`":
+                        k2 = k
+                        while k2 < line_end and text[k2] == "`":
+                            k2 += 1
+                        if (k2 - k) == eff_rlen:
+                            closed = k2
+                            break
+                        k = k2
+                    else:
+                        k += 1
+                if closed != -1:
+                    i = closed
+                    continue
+                no_close_lens.add(eff_rlen)
+            i = j
+            continue
+
+        i += 1
+    return spans
+
+
 def strip_yaml_frontmatter(text: str) -> str:
     """Replace leading YAML frontmatter and HTML comments (outside code fences/inline code) with matching newlines so 1-based line numbers stay exact."""
     t = text[1:] if text.startswith("\ufeff") else text
@@ -374,8 +465,7 @@ def strip_yaml_frontmatter(text: str) -> str:
     if "<!--" not in t:
         return t
     scan = CODE_FENCE_RE.sub(lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)), t)
-    scan = _mask_inline_code(scan, " ", preserve_len=True)
-    spans = [(m.start(), m.end()) for m in HTML_COMMENT_RE.finditer(scan)]
+    spans = _find_html_comment_spans_outside_code(scan)
     if not spans:
         return t
     parts: list[str] = []
@@ -482,7 +572,7 @@ INLINE_NON_BODY_PARA_RE = re.compile(
     r"^(?:"
     r"!\[|"
     r"\{\{\s*(?:compfig|fig|figure|table)\s*:|"
-    r"\*{1,2}(?:Extended\s+Data\s+|Supplementary\s+|Supp\.?\s*)?(?:Figure|Fig\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,2}\s*[.:|—–]|\s*[.:|—–])|"
+    r"\*{1,2}(?:Extended\s+Data\s+|Supplementary\s+|Supporting\s+|Supp\.?\s*)?(?:Figure|Fig\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,2}\s*[.:|—–]|\s*[.:|—–])|"
     r"\*(?:Abbreviations|Note|Notes)\s*[:.]|"
     r"\*Dimensions\b[^\n]*Abbreviations:|"
     r"\*[†‡]|"
@@ -781,10 +871,10 @@ _INLINE_NUM_RE = re.compile(
     r")(?!(?:\d|\.\d|\^\{?[−\-–+]?\d|[eE][−\-–+]?\d|\s*(?:[×xX]|\\times)\s*10(?:\^\{?[−\-–+]?\d|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹])|\}_{1,2}[A-Za-z0-9]|(?i:st|nd|rd|th)\b|(?<![A-Za-z])_{1,2}[A-Za-z0-9]))"
 )
 _INLINE_AUX_XREF_RE = re.compile(
-    r"\b(?:(?:Supplementary|Supp\.?)\s+Data|Sections?|Sec\.|Refs?\.|Eqs?\.)\s+S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?(?![0-9A-Za-z%×]|\.\d)"
+    r"\b(?:(?:Supplementary|Supporting|Supp\.?)\s+Data|Sections?|Sec\.|Refs?\.|Eqs?\.)\s+S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?(?![0-9A-Za-z%×]|\.\d)"
 )
 _DISPLAY_HEADING_RE = re.compile(
-    r"^(?:Extended\s+Data\s+|Supplementary\s+|Supp\.?\s*)?(?:Table|Fig\.?|Figure)\s+S?\d+\b",
+    r"^(?:Extended\s+Data\s+|Supplementary\s+|Supporting\s+|Supp\.?\s*)?(?:Table|Fig\.?|Figure)\s+S?\d+\b",
     re.IGNORECASE,
 )
 
@@ -1018,30 +1108,45 @@ def check_citations(
     def _norm_ref(body: str) -> str:
         return re.sub(r"[^a-z0-9]+", " ", body.lower()).strip()
 
+    def _ref_body_matches(old_body: str, new_body: str) -> bool:
+        if old_body == new_body:
+            return True
+        on, nn = _norm_ref(old_body), _norm_ref(new_body)
+        if on == nn:
+            return True
+        ot = set(re.findall(r"[a-z0-9]{3,}", on))
+        nt = set(re.findall(r"[a-z0-9]{3,}", nn))
+        if len(ot) >= 4 and len(nt) >= 4:
+            inter = len(ot & nt)
+            return inter >= 3 and (inter / len(ot)) >= 0.60 and (inter / len(nt)) >= 0.45
+        if len(ot) >= 2 and ot <= nt and len(nt) <= len(ot) + 3:
+            return True
+        return False
+
     eff_old_refs = old_refs_text if old_refs_text is not None else _extract_embedded_refs_text(old_text)
     eff_new_refs = refs_text if refs_text is not None else _extract_embedded_refs_text(new_text)
     old_ref_map = _extract_ref_entry_map(eff_old_refs) if eff_old_refs else {}
     new_ref_map = _extract_ref_entry_map(eff_new_refs) if eff_new_refs else {}
-    # Verify reference-body bijection across ALL old cited refs (not just `raw_dropped`) so
-    # deleting `[2]` and compacting `[1, 3] -> [1, 2]` cannot silently mask a dropped citation,
-    # while still allowing in-place formatting/typo edits that do not permute slots.
-    if old_ref_map and new_ref_map and all(n in old_ref_map for n in old_seen):
-        old_norm_to_ids: dict[str, set[int]] = {}
-        for oid, obody in old_ref_map.items():
-            old_norm_to_ids.setdefault(_norm_ref(obody), set()).add(oid)
-        new_cited_bodies = {new_ref_map[n] for n in new_seen if n in new_ref_map}
-        new_cited_norm = {_norm_ref(b) for b in new_cited_bodies}
+    # Verify reference-body bijection per-element across ALL old cited refs present in `old_ref_map`
+    # so deleting `[2]` + compacting `[1, 3] -> [1, 2]`, silently replacing `[1]` with an unrelated
+    # paper, or having 1 pre-existing unresolved `[99]` cannot mask a dropped citation, while still
+    # allowing hygiene edits (e.g. `Nat. Biotechnol.` -> `Nature Biotechnology`) alongside renumbering.
+    if old_ref_map and new_ref_map:
+        new_cited_bodies = [(m, new_ref_map[m]) for m in sorted(new_seen) if m in new_ref_map]
+        new_cited_exact = {b for _, b in new_cited_bodies}
+        new_cited_norm = {_norm_ref(b) for _, b in new_cited_bodies}
         dropped_by_body: list[int] = []
         for n in sorted(old_seen):
+            if n not in old_ref_map:
+                if n not in new_seen:
+                    dropped_by_body.append(n)
+                continue
             obody = old_ref_map[n]
             onorm = _norm_ref(obody)
-            if obody in new_cited_bodies or onorm in new_cited_norm:
+            if obody in new_cited_exact or onorm in new_cited_norm:
                 continue
-            # If slot `n` is still cited and NOT occupied by a DIFFERENT old entry, treat as in-place edit
-            if n in new_seen and n in new_ref_map:
-                slot_norm = _norm_ref(new_ref_map[n])
-                if not (old_norm_to_ids.get(slot_norm, set()) - {n}):
-                    continue
+            if any(_ref_body_matches(obody, nbody) for _, nbody in new_cited_bodies):
+                continue
             dropped_by_body.append(n)
         dropped = dropped_by_body
         if raw_dropped or dropped_by_body:
@@ -1051,14 +1156,30 @@ def check_citations(
     if dropped and archive_text:
         arch_cites = set(parse_citations(archive_text))
         arch_norm = _norm_ref(archive_text)
-        arch_new_norms = {_norm_ref(new_ref_map[aid]) for aid in arch_cites if aid in new_ref_map}
+        arch_ref_map = _extract_ref_entry_map(archive_text)
         still_dropped: list[int] = []
         for n in dropped:
-            in_arch = n in arch_cites
-            if not in_arch and n in old_ref_map:
-                ref_norm = _norm_ref(old_ref_map[n])
-                if ref_norm in arch_new_norms or (len(ref_norm) >= 16 and ref_norm in arch_norm):
+            in_arch = False
+            if old_ref_map and new_ref_map and n in old_ref_map:
+                obody = old_ref_map[n]
+                ref_norm = _norm_ref(obody)
+                # Match archived citation IDs strictly through `new_ref_map` bodies so a
+                # renumbered archived citation (`1 -> 3`) can never falsely rescue an accidentally
+                # dropped baseline citation (`3`).
+                if any(_ref_body_matches(obody, new_ref_map[aid]) for aid in arch_cites if aid in new_ref_map):
                     in_arch = True
+                elif any(_ref_body_matches(obody, abody) for abody in arch_ref_map.values()):
+                    in_arch = True
+                elif len(ref_norm) >= 16 and ref_norm in arch_norm:
+                    in_arch = True
+                elif n in arch_cites and n not in new_ref_map:
+                    in_arch = True
+            else:
+                in_arch = n in arch_cites
+                if not in_arch and n in old_ref_map:
+                    ref_norm = _norm_ref(old_ref_map[n])
+                    if len(ref_norm) >= 16 and ref_norm in arch_norm:
+                        in_arch = True
             if in_arch:
                 archived_in_cut.append(n)
             else:
@@ -1295,7 +1416,7 @@ def _extract_leading_xrefs(lead: str, require_delim: bool = False) -> set[str]:
             )
             is_cont = bool(
                 re.match(
-                    r"^(?:\*{1,3}|_{1,3})?\s*(?:,\s*and|\band|,|;)\s+(?:\*{1,3}|_{1,3})?(?:Supplementary|Supp\.?|Table|Fig\.?|Figure|Note)\b",
+                    r"^(?:\*{1,3}|_{1,3})?\s*(?:,\s*and|\band|,|;)\s+(?:\*{1,3}|_{1,3})?(?:Supplementary|Supporting|Supp\.?|Table|Fig\.?|Figure|Note)\b",
                     after,
                 )
             )
@@ -1546,16 +1667,27 @@ def check_xrefs(
     archived_xrefs: list[str] = []
     if dropped_bases and archive_text:
         arch_bases = extract_xref_bases(archive_text)
+        arch_note_map = _extract_supp_note_body_map(archive_text)
         still_dropped: list[str] = []
         for x in dropped_bases:
-            in_arch = x in arch_bases
-            # Also reconcile Supplementary Notes that were synced in CUT_FINDINGS.md after --renumber-supp-notes
-            if not in_arch and x.startswith("Supplementary Note ") and x in old_note_map and new_note_map:
+            if x.startswith("Supplementary Note ") and x in old_note_map and new_note_map:
+                # Reconcile Supplementary Notes strictly by Note fingerprint against `new_note_map`
+                # or pasted Note sections in `archive_text`, so renumbering Note 1 -> Note 3 in
+                # `CUT_FINDINGS.md` can never falsely rescue an accidentally dropped old Note 3.
                 in_arch = any(
                     ax in new_note_map and any(_supp_note_fp_matches(old_note_map[x], new_note_map[ax], lvl) for lvl in (0, 1, 2))
                     for ax in arch_bases
                     if ax.startswith("Supplementary Note ")
                 )
+                if not in_arch and arch_note_map:
+                    in_arch = any(
+                        any(_supp_note_fp_matches(old_note_map[x], afp, lvl) for lvl in (0, 1, 2))
+                        for afp in arch_note_map.values()
+                    )
+                if not in_arch and x in arch_bases and x not in new_note_map:
+                    in_arch = True
+            else:
+                in_arch = x in arch_bases
             if in_arch:
                 archived_xrefs.append(x)
             else:
@@ -1883,19 +2015,21 @@ def check_template_tokens(
 
 
 _UNDEF_ACR_ALLOWLIST = UNIVERSAL_COMPBIO_ACRONYMS | frozenset({
-    "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII",
+    "III", "VII", "VIII", "XII",
     "ATP", "ADP", "AMP", "GTP", "GDP", "GMP", "NAD", "NADH", "NADP", "FAD",
     "PBS", "EDTA", "SDS", "PAGE", "DMSO", "DTT", "BSA", "HEPES", "TRIS",
+    "PFU", "CFU", "MOI", "ANI", "AAI", "CDS", "UTR", "PAM", "PAE", "IPTM", "PLDDT",
+    "BWA", "MMSEQS", "TCGA", "GTEX", "EGFR", "KRAS", "PTEN", "MYC", "TNF", "IFN",
     "NCBI", "EMBL", "EBI", "NIH", "NSF", "ERC", "DOE", "DARPA", "WHO", "FDA", "CDC",
-    "GPL", "MIT", "BSD", "CC", "HTTP", "HTTPS", "SSH", "SQL", "XML", "HTML", "YAML",
-    "ANOVA", "MANOVA", "AIC", "BIC", "MSE", "RMSE", "MAE", "MAP", "MLE", "MAPK",
+    "GPL", "MIT", "BSD", "HTTP", "HTTPS", "SSH", "SQL", "XML", "HTML", "YAML",
+    "ANOVA", "MANOVA", "AIC", "BIC", "MSE", "RMSE", "MAE", "MAP", "MLE", "MAPK", "NLL", "ELBO",
     "SVM", "KNN", "PCA", "ICA", "SVD", "FFT", "ROC", "PRC", "TPR", "FPR", "MCC",
-    "GFP", "RFP", "YFP", "CFP", "DAPI", "FITC", "Cy3", "Cy5", "HRP", "IgG", "IgM",
-    "PFAM", "KEGG", "GO", "COG", "EC", "PDB", "UniProt", "RefSeq", "GenBank", "SRA", "GEO", "ENA",
+    "GFP", "RFP", "YFP", "CFP", "DAPI", "FITC", "HRP",
+    "PFAM", "KEGG", "COG", "PDB", "SRA", "GEO", "ENA",
     "CPU", "GPU", "TPU", "SSD", "HDD", "RAM", "VRAM", "FLOP", "FLOPS", "POSIX",
     "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-    "NS", "NA", "ND", "NR", "SD", "SE", "SEM", "IQR", "CI", "PI", "OR", "RR", "HR",
-    "FIG", "FIGS", "ED", "SI", "SUPP", "REF", "REFS", "TAB", "EQ", "EQS",
+    "SEM", "IQR",
+    "FIG", "FIGS", "SUPP", "REF", "REFS", "TAB", "EQS",
     "ALL", "ANY", "NOT", "AND", "THE", "FOR", "YES", "NEW", "OLD", "MAX", "MIN", "AVG", "STD", "SUM",
     "PASS", "FAIL", "WARN", "NOTE", "TODO", "TBD", "FIXME", "CHECK", "MAIN",
     "AUTHOR", "ADVISORY", "INTERNAL", "CONTRADICTION", "BLOCKER", "MAJOR", "MINOR",
@@ -1913,7 +2047,15 @@ def extract_undefined_acronyms(text: str, defs: dict[str, int]) -> list[dict]:
     body_text = "\n\n".join(p for _, p in body_lines_with_numbers(text))
     if not body_text:
         return []
-    clean = _mask_inline_code(BARE_URL_RE.sub(" ", MD_LINK_TEXT_RE.sub(r"\1", body_text)), " ")
+    clean = BARE_URL_RE.sub(" ", MD_LINK_TEXT_RE.sub(r"\1", body_text))
+    cm_spans = _code_and_math_spans(clean)
+    if cm_spans:
+        buf = list(clean)
+        for cs, ce in cm_spans:
+            for k in range(cs, ce):
+                if buf[k] != "\n":
+                    buf[k] = " "
+        clean = "".join(buf)
     # Exclude tokens inside `[AUTHOR ADVISORY...]` markers and capitalized section-header words
     clean = re.sub(r"\[AUTHOR\s+ADVISORY[^\]]*\]", " ", clean)
     counts: Counter[str] = Counter()
@@ -2563,6 +2705,7 @@ def _iter_prose_lines(
     in_inline_non_body = False
     in_para = False
     in_blockquote = False
+    in_display_math = False
 
     def reset_para() -> None:
         nonlocal in_inline_non_body, in_para, in_blockquote
@@ -2574,6 +2717,21 @@ def _iter_prose_lines(
         s_strip = ln.strip()
         is_fence, fence_char = _fence_toggle(ln, fence_char)
         if is_fence or fence_char is not None:
+            in_display_math = False
+            reset_para()
+            continue
+        if not s_strip:
+            in_display_math = False
+            if body_only:
+                reset_para()
+                continue
+        dd_count = _count_display_math_delims(s_strip)
+        if in_display_math:
+            if dd_count % 2 == 1:
+                in_display_math = False
+            continue
+        if dd_count % 2 == 1 and not s_strip.startswith("|"):
+            in_display_math = True
             reset_para()
             continue
         if skip_tables and ln.lstrip().startswith("|"):
@@ -2811,7 +2969,10 @@ def main() -> int:
         else [(Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1], load_text(p)) for p in args.old_supp]
     )
     supp_source = supp_files if args.supp else None
-    is_brand_new_supp = bool(args.old_supp) and all(p in ("/dev/null", os.devnull) for p in args.old_supp)
+    is_brand_new_supp = bool(old_supp_files) and (
+        all(p in ("/dev/null", os.devnull) for p in args.old_supp)
+        or all(not txt.strip() for _, txt in old_supp_files)
+    )
     old_supp_source = None if (old_supp_files is None or is_brand_new_supp) else old_supp_files
     archive_files = [(Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1], load_text(p)) for p in args.archive]
     old_archive_files = (

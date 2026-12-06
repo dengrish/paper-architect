@@ -79,10 +79,7 @@ def atomic_write_bytes(path: Path, data: bytes, preserve_mode: bool = True) -> N
         if existed and preserve_mode:
             shutil.copymode(path, tmp_p)
         elif os.name != "nt":
-            if existed:
-                shutil.copymode(path, tmp_p)
-            else:
-                os.chmod(tmp_p, 0o644)
+            os.chmod(tmp_p, 0o644)
         os.replace(tmp_p, path)
     except Exception:
         tmp_p.unlink(missing_ok=True)
@@ -157,34 +154,44 @@ def yaml_frontmatter_end_line(lines: list[str]) -> int:
     return 0
 
 
-def update_html_comment_state(
+def _strip_line_html_comments(
     line_no_eol: str,
     in_comment: bool,
     mask_inline_code_fn: Callable[[str], str],
-) -> tuple[bool, bool]:
-    """
-    Update multi-line HTML comment state on one line (masking inline code spans first).
-    Returns (line_starts_or_stays_inside_comment, new_in_comment_state).
-    """
+) -> tuple[str, bool]:
+    """Strip HTML comment segments on one line (respecting inline code spans); returns `(remaining_text, new_in_comment)`."""
+    if in_comment:
+        end_i = line_no_eol.find("-->")
+        if end_i == -1:
+            return "", True
+        rest = line_no_eol[end_i + 3 :]
+        if "<!--" not in rest:
+            return rest.lstrip(" \t"), False
+        rem, cur = _strip_line_html_comments(rest, False, mask_inline_code_fn)
+        return rem.lstrip(" \t"), cur
+
+    if "<!--" not in line_no_eol:
+        return line_no_eol, False
     masked = mask_inline_code_fn(line_no_eol)
+    out: list[str] = []
     pos = 0
-    cur = in_comment
-    started_in_comment = in_comment
-    while pos < len(masked):
-        if cur:
-            end_i = masked.find("-->", pos)
-            if end_i == -1:
-                return True, True
-            cur = False
-            pos = end_i + 3
-        else:
-            st_i = masked.find("<!--", pos)
-            if st_i == -1:
-                break
-            cur = True
-            pos = st_i + 4
-    skip = started_in_comment or masked.lstrip().startswith("<!--")
-    return skip, cur
+    n = len(line_no_eol)
+    while pos < n:
+        st_i = masked.find("<!--", pos)
+        if st_i == -1:
+            out.append(line_no_eol[pos:])
+            break
+        out.append(line_no_eol[pos:st_i])
+        # Scan raw line for `-->` so unmatched backticks inside comments cannot hide `-->`
+        end_i = line_no_eol.find("-->", st_i + 4)
+        if end_i == -1:
+            return "".join(out), True
+        pos = end_i + 3
+    joined = "".join(out)
+    # If a leading comment preceded a heading (`<!-- anchor --> ## Results`), trim leading spaces left by stripping
+    if masked.lstrip(" \t").startswith("<!--"):
+        joined = joined.lstrip(" \t")
+    return joined, False
 
 
 def iter_markdown_lines(
@@ -206,12 +213,14 @@ def iter_markdown_lines(
         if idx == 0:
             s = s.lstrip("\ufeff")
         if in_comment:
-            _, in_comment = update_html_comment_state(s, True, mask_inline_code_fn)
-            continue
+            s, in_comment = _strip_line_html_comments(s, True, mask_inline_code_fn)
+            if not s.strip():
+                continue
         toggled, fence_char = fence_toggle_fn(s, fence_char)
         if toggled or fence_char is not None:
             continue
-        skip_comment, in_comment = update_html_comment_state(s, False, mask_inline_code_fn)
-        if skip_comment:
-            continue
+        if "<!--" in s:
+            s, in_comment = _strip_line_html_comments(s, False, mask_inline_code_fn)
+            if not s.strip():
+                continue
         yield idx, raw, s

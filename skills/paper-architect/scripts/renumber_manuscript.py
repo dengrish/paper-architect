@@ -92,8 +92,8 @@ def _mask_spans_preserving_newlines(text: str, spans: list[tuple[int, int]]) -> 
     return "".join(buf)
 
 
-def _protected_spans(text: str) -> list[tuple[int, int]]:
-    """Return sorted merged char spans matching check_integrity.py guards (masking YAML/fences/inline-code BEFORE HTML comments/math)."""
+def _protected_spans(text: str, mask_link_labels: bool = True) -> list[tuple[int, int]]:
+    """Return sorted merged char spans matching check_integrity.py guards (single-pass fence/inline-code/comment safe)."""
     spans: list[tuple[int, int]] = []
     m_yaml = ci.YAML_FRONTMATTER_RE.match(text)
     if m_yaml:
@@ -101,12 +101,24 @@ def _protected_spans(text: str) -> list[tuple[int, int]]:
     for m in ci.CODE_FENCE_RE.finditer(text):
         spans.append((m.start(), m.end()))
 
-    # Mask YAML + code fences first, then inline backtick spans so `` `<!--` `` never swallows prose to a later `-->`!
     no_fence = _mask_spans_preserving_newlines(text, spans)
-    inline_code_masked = ci._mask_inline_code(no_fence, " ")
-    for pat in (ci.HTML_COMMENT_RE, ci.MD_IMAGE_RE, ci.MD_LINK_RE, ci.BARE_URL_RE):
+    # Single-pass left-to-right comment scanner prevents both `` `<!--` `` AND `<!-- `unclosed -->` corruption
+    for st, en in ci._find_html_comment_spans_outside_code(no_fence):
+        spans.append((st, en))
+
+    no_fence_or_comment = _mask_spans_preserving_newlines(text, spans)
+    inline_code_masked = ci._mask_inline_code(no_fence_or_comment, " ")
+    for pat in (ci.MD_IMAGE_RE, ci.BARE_URL_RE):
         for m in pat.finditer(inline_code_masked):
             spans.append((m.start(), m.end()))
+    for m in ci.MD_LINK_RE.finditer(inline_code_masked):
+        if mask_link_labels:
+            spans.append((m.start(), m.end()))
+        else:
+            # Keep link label `[Supplementary Note 2]` editable; mask only the `(#target)` URL suffix
+            paren_idx = inline_code_masked.find("](", m.start(), m.end())
+            if paren_idx != -1:
+                spans.append((paren_idx + 1, m.end()))
 
     masked = _mask_spans_preserving_newlines(text, spans)
     for m in ci.MD_REF_DEF_RE.finditer(masked):
@@ -207,7 +219,7 @@ def _iter_valid_citation_matches(
     text: str,
     exclude_span: tuple[int, int] | None = None,
 ) -> list[tuple[int, int, list[int]]]:
-    protected = _protected_spans(text)
+    protected = _protected_spans(text, mask_link_labels=False)
     if exclude_span is not None:
         protected = _merge_spans(protected + [exclude_span])
     out: list[tuple[int, int, list[int]]] = []
@@ -227,7 +239,7 @@ def _rewrite_citations_in_text(
     perm: dict[int, int],
     exclude_span: tuple[int, int] | None = None,
 ) -> tuple[str, list[tuple[list[int], list[int]]]]:
-    protected = _protected_spans(text)
+    protected = _protected_spans(text, mask_link_labels=False)
     if exclude_span is not None:
         protected = _merge_spans(protected + [exclude_span])
     range_dash, comma_sep = _detect_cite_style(text, protected)
@@ -534,7 +546,17 @@ def renumber_citations(
                 f"(preventing Main-Text bibliography cross-contamination)."
             )
             continue
-        c_new, _ = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=c_emb if is_arch else None)
+        if is_arch:
+            arch_matches = _iter_valid_citation_matches(c_txt, exclude_span=None)
+            arch_ids = {n for _, _, ns in arch_matches for n in ns}
+            unmapped = sorted(n for n in arch_ids if n not in full_perm)
+            if unmapped:
+                msgs.append(
+                    f"  WARNING: SKIPPED citation sync for archive {cp.name}: archived citation ID(s) {unmapped} "
+                    f"were removed from live references (skipping rewrite prevents ID collision; original IDs & archived citations preserved)."
+                )
+                continue
+        c_new, _ = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=None)
         if c_new != c_txt:
             pending_map[cp.resolve()] = c_new
             msgs.append(f"  {'Archive' if is_arch else 'Companion'} synced: {cp.name}")
@@ -561,7 +583,7 @@ def _iter_supp_note_xref_matches(
     XREF_PLURAL_RE and XREF_SINGULAR_RE (never matching unrelated trailing numbers like `12,400 phages`).
     Returns list of (start, end, prefix_str, nums_spec_str, [(s_flag, num), ...]).
     """
-    protected = _protected_spans(text)
+    protected = _protected_spans(text, mask_link_labels=False)
     if exclude_span is not None:
         protected = _merge_spans(protected + [exclude_span])
 
@@ -937,6 +959,15 @@ def renumber_supp_notes(
     # Sync inline Supplementary Note xrefs inside --archive files (never treating archive headings as live Note definitions)
     for apath in (archive_paths or []):
         a_old = _get(apath)
+        arch_hits = _iter_supp_note_xref_matches(a_old)
+        arch_keys = {p for _, _, _, _, pairs in arch_hits for p in pairs}
+        unmapped_notes = sorted((f"{sf}{num}" for sf, num in arch_keys if (sf, num) not in perm))
+        if unmapped_notes:
+            msgs.append(
+                f"  WARNING: SKIPPED Note sync for archive {apath.name}: archived Note(s) {unmapped_notes} "
+                f"were removed from live Supplement (skipping rewrite prevents Note ID collision)."
+            )
+            continue
         a_new = _rewrite_supp_notes_in_text(a_old, perm)
         if a_new != a_old:
             pending_map[apath.resolve()] = a_new

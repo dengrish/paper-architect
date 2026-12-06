@@ -2465,6 +2465,363 @@ class TestPaperArchitectHardened(unittest.TestCase):
         self.assertNotEqual(r_rev_arch.returncode, 0)
         self.assertIn("cannot target archive section", r_rev_arch.stdout)
 
+    # 15. Fourth-audit fixes: archive renumber bypasses, ref bijection, settle-unchanged hardening, HTML comments, tables, titles, apply FAIL guard
+    def test_fourth_audit_critical_archive_bypasses_and_edge_cases(self) -> None:
+        sys.path.insert(0, str(PA_SCRIPTS))
+        import _pa_shared as sh
+        import assemble_manuscript as am
+        import audit_numbers as an
+        import check_integrity as ci
+
+        # 15a. Critical Bug #1: cutting [1] (Alpha) + renumbering 1->3 in CUT_FINDINGS.md MUST NOT mask accidentally dropped [3] (Gamma)!
+        d_c_old = self.tmp / "c_old.md"
+        d_c_new = self.tmp / "c_new.md"
+        r_c_old = self.tmp / "r_old.md"
+        r_c_new = self.tmp / "r_new.md"
+        a_c = self.tmp / "a_cut.md"
+        r_c_old.write_text(
+            "# References\n\n"
+            "1. Alpha, A. Ecosystem roles of bacteriophages. Nature 600, 1–10 (2024).\n"
+            "2. Beta, B. Protein language models for viral genomics. Nat. Methods 21, 11–20 (2024).\n"
+            "3. Gamma, G. Sequence homology limits in viromics. PLOS Comput. Biol. 20, e101 (2024).\n",
+            encoding="utf-8",
+        )
+        r_c_new.write_text(
+            "# References\n\n"
+            "1. Beta, B. Protein language models for viral genomics. Nat. Methods 21, 11–20 (2024).\n"
+            "2. Delta, D. Statistical calibration of genomic classifiers. Bioinformatics 40, 100 (2024).\n"
+            "3. Alpha, A. Ecosystem roles of bacteriophages. Nature 600, 1–10 (2024).\n",
+            encoding="utf-8",
+        )
+        d_c_old.write_text("# T\n\n## Results\n\nClaims [1], [2], [3].\n", encoding="utf-8")
+        d_c_new.write_text("# T\n\n## Results\n\nClaims [1].\n", encoding="utf-8")
+        a_c.write_text("# Cut\n\nCut finding citing renumbered Alpha [3].\n", encoding="utf-8")
+        res_c_blk = run_py(
+            PA_SCRIPTS / "check_integrity.py", "--json",
+            "--old", str(d_c_old), "--new", str(d_c_new),
+            "--old-refs", str(r_c_old), "--refs", str(r_c_new),
+            "--archive", str(a_c),
+        )
+        self.assertNotEqual(res_c_blk.returncode, 0, msg="Renumbered archived [1->3] must NOT rescue dropped [3] Gamma!")
+        rep_c = json.loads(res_c_blk.stdout)
+        self.assertEqual(rep_c["citations"]["dropped_from_old"], [3])
+        self.assertEqual(rep_c["citations"]["archived_in_cut"], [1])
+
+        # 15b. Critical Bug #2: cutting Note 1 (Alpha) + renumbering Note 1->3 in CUT_FINDINGS.md MUST NOT rescue accidentally dropped Note 3 (Gamma)!
+        s_n_old = self.tmp / "sn_old.md"
+        s_n_new = self.tmp / "sn_new.md"
+        d_n_old = self.tmp / "dn_old.md"
+        d_n_new = self.tmp / "dn_new.md"
+        a_n = self.tmp / "an_cut.md"
+        s_n_old.write_text(
+            "# SI\n\n"
+            "## Supplementary Note 1 | Alpha ecology sensitivity analysis\n\nAlpha detailed results across 14 cohorts.\n\n"
+            "## Supplementary Note 2 | Beta language model calibration\n\nBeta cross-validation calibration curves.\n\n"
+            "## Supplementary Note 3 | Gamma sequence homology ablation\n\nGamma baseline sequence clustering evaluation.\n",
+            encoding="utf-8",
+        )
+        s_n_new.write_text(
+            "# SI\n\n"
+            "## Supplementary Note 1 | Beta language model calibration\n\nBeta cross-validation calibration curves.\n\n"
+            "## Supplementary Note 2 | Delta newly added control\n\nDelta independent replication protocol.\n\n"
+            "## Supplementary Note 3 | Alpha ecology sensitivity analysis\n\nAlpha detailed results across 14 cohorts.\n",
+            encoding="utf-8",
+        )
+        d_n_old.write_text("# T\n\n## Results\n\nSee Supplementary Note 1, Supplementary Note 2, and Supplementary Note 3.\n", encoding="utf-8")
+        d_n_new.write_text("# T\n\n## Results\n\nSee Supplementary Note 1.\n", encoding="utf-8")
+        a_n.write_text("# Cut\n\nCut finding referencing renumbered Supplementary Note 3.\n", encoding="utf-8")
+        res_n_blk = run_py(
+            PA_SCRIPTS / "check_integrity.py", "--json",
+            "--old", str(d_n_old), "--new", str(d_n_new),
+            "--old-supp", str(s_n_old), "--supp", str(s_n_new),
+            "--archive", str(a_n),
+        )
+        self.assertNotEqual(res_n_blk.returncode, 0, msg="Renumbered archived Note 1->3 must NOT rescue dropped Note 3 Gamma!")
+        rep_n = json.loads(res_n_blk.stdout)
+        self.assertEqual(rep_n["cross_references"]["dropped_figure_or_supp_refs"], ["Supplementary Note 3"])
+        self.assertEqual(rep_n["cross_references"]["archived_in_cut"], ["Supplementary Note 1"])
+
+        # 15c. Bug #5: (a) renumbered + hygiene-edited refs PASS; (b) 1 pre-existing unresolved [99] keeps bijection active; (c) silent same-slot replacement BLOCKS!
+        r_hyg_new = self.tmp / "r_hyg_new.md"
+        r_hyg_new.write_text(
+            "# References\n\n"
+            "1. Beta, B. Protein language models for viral genomics. Nature Methods 21, 11–20 (2024). doi:10.1038/nmeth\n"
+            "2. Gamma, G. Sequence homology limits in viromics. PLOS Computational Biology 20, e101 (2024).\n"
+            "3. Alpha, A. Ecosystem roles of bacteriophages. Nature 600, 1–10 (2024). doi:10.1038/nat\n",
+            encoding="utf-8",
+        )
+        d_hyg_new = self.tmp / "d_hyg_new.md"
+        d_hyg_new.write_text("# T\n\n## Results\n\nClaims [1], [2], [3].\n", encoding="utf-8")
+        res_hyg = run_py(
+            PA_SCRIPTS / "check_integrity.py", "--json",
+            "--old", str(d_c_old), "--new", str(d_hyg_new),
+            "--old-refs", str(r_c_old), "--refs", str(r_hyg_new),
+        )
+        self.assertEqual(res_hyg.returncode, 0, msg=res_hyg.stdout + res_hyg.stderr)
+
+        # (b) Pre-existing unresolved [99] must NOT disable bijection when [1] is dropped and [2]->[1]
+        d_u_old = self.tmp / "du_old.md"
+        d_u_new = self.tmp / "du_new.md"
+        d_u_old.write_text("# T\n\n## Results\n\nClaims [1], [2], [99].\n", encoding="utf-8")
+        d_u_new.write_text("# T\n\n## Results\n\nClaims [1], [99].\n", encoding="utf-8")
+        res_u_blk = run_py(
+            PA_SCRIPTS / "check_integrity.py", "--json",
+            "--old", str(d_u_old), "--new", str(d_u_new),
+            "--old-refs", str(r_c_old), "--refs", str(r_c_new),
+        )
+        self.assertNotEqual(res_u_blk.returncode, 0, msg="Unresolved [99] must not disable bijection on dropped [1]!")
+        self.assertIn(1, json.loads(res_u_blk.stdout)["citations"]["dropped_from_old"])
+
+        # (c) Silent same-slot replacement of [1] Alpha with unrelated Zeta BLOCKS!
+        r_rep_new = self.tmp / "r_rep_new.md"
+        r_rep_new.write_text(
+            "# References\n\n"
+            "1. Zeta, Z. Quantum superconducting qubits for error correction. Science 390, 55–61 (2025).\n"
+            "2. Beta, B. Protein language models for viral genomics. Nat. Methods 21, 11–20 (2024).\n"
+            "3. Gamma, G. Sequence homology limits in viromics. PLOS Comput. Biol. 20, e101 (2024).\n",
+            encoding="utf-8",
+        )
+        res_rep_blk = run_py(
+            PA_SCRIPTS / "check_integrity.py", "--json",
+            "--old", str(d_c_old), "--new", str(d_c_old),
+            "--old-refs", str(r_c_old), "--refs", str(r_rep_new),
+        )
+        self.assertNotEqual(res_rep_blk.returncode, 0, msg="Silent same-slot ref replacement must BLOCK!")
+        self.assertEqual(json.loads(res_rep_blk.stdout)["citations"]["dropped_from_old"], [1])
+
+        # 15d. Bug #4 & #20: renumber_manuscript --archive collision guard + Markdown link label [Supplementary Note 2](#note-2)
+        rn_d = self.tmp / "rn4_draft.md"
+        rn_r = self.tmp / "rn4_refs.md"
+        rn_s = self.tmp / "rn4_supp.md"
+        rn_a = self.tmp / "rn4_cut.md"
+        rn_d.write_text(
+            "# T\n\n## Results\n\nFirst [3] then [1]. See [Supplementary Note 2](#note-2) and Supplementary Note 1.\n",
+            encoding="utf-8",
+        )
+        rn_r.write_text(
+            "# References\n\n"
+            "1. Alpha A. Paper one. Nature (2021).\n"
+            "3. Gamma G. Paper three. Cell (2023).\n",
+            encoding="utf-8",
+        )
+        rn_s.write_text(
+            "# SI\n\n"
+            "## Supplementary Note 1 | First\n\nBody one.\n\n"
+            "## Supplementary Note 2 | Second\n\nBody two.\n",
+            encoding="utf-8",
+        )
+        rn_a.write_text("# Cut\n\nDeleted sole-cited ref [2] and deleted Supplementary Note 3.\n", encoding="utf-8")
+        res_rn4 = run_py(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(rn_d), "--refs", str(rn_r), "--supp", str(rn_s), "--archive", str(rn_a),
+            "--renumber-citations", "--renumber-supp-notes",
+        )
+        self.assertEqual(res_rn4.returncode, 0, msg=res_rn4.stdout + res_rn4.stderr)
+        self.assertIn("WARNING: SKIPPED citation sync for archive", res_rn4.stdout)
+        self.assertIn("WARNING: SKIPPED Note sync for archive", res_rn4.stdout)
+        # Archive untouched (no silent collision!) and Markdown link label rewritten cleanly!
+        self.assertIn("[2]", rn_a.read_text(encoding="utf-8"))
+        self.assertIn("Supplementary Note 3", rn_a.read_text(encoding="utf-8"))
+        self.assertIn("[Supplementary Note 1](#note-2)", rn_d.read_text(encoding="utf-8"))
+
+        # 15e. Bug #3 & #14: settle-unchanged hardening (generic tokens, cumulative multiplicity, Wave-2 restore source) + mark on verified
+        st_dir = self.tmp / "st_proj"
+        st_dir.mkdir()
+        st_d = st_dir / "draft.md"
+        st_s = st_dir / "SUPPLEMENTARY.md"
+        st_a = st_dir / "CUT_FINDINGS.md"
+        st_d.write_text(
+            "# T\n\n## Results\n\n### First\n\nCohort 2 showed P < 0.05. Metric A hit 41.3%. Metric B also hit 41.3%.\n\n"
+            "## Tables\n\n| Metric | Value |\n|---|---:|\n| Accuracy | 84.2% |\n",
+            encoding="utf-8",
+        )
+        st_s.write_text(
+            "# SI\n\n## Supplementary Note 1 | Unrelated controls\n\n"
+            "Unrelated yeast assay used 2 replicates with P < 0.05. Metric A hit 41.3%.\n",
+            encoding="utf-8",
+        )
+        st_a.write_text("# Cut Findings\n\n## Cut 1 | Saved analysis\n\nSaved correlation 0.771 across 19 strains.\n", encoding="utf-8")
+        st_run = self.tmp / "st_run"
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(st_d), "--supp", str(st_s), "--archive", str(st_a), "--out", str(st_run)).returncode,
+            0,
+        )
+        m_st = json.loads((st_run / "manifest.json").read_text(encoding="utf-8"))
+        # Bug #11: GFM table section reports real non-zero words!
+        tbl_sec = next(s for s in m_st["sections"] if s["role"] == "tables")
+        self.assertGreater(tbl_sec["metrics"]["words"], 0)
+        # Bug #12: manifest carries undefined_acronyms list
+        self.assertIn("undefined_acronyms", m_st)
+
+        # Generic token transfer (2, 0.05 on unrelated text) must NOT auto-settle;
+        # Two 41.3% transfers sharing 1 pre-existing 41.3% settle AT MOST ONE (even on repeat call);
+        # Restore from archive_01 -> results_01 must list archive_01 as pending Wave-2 source!
+        for tid, kind, src, dst, summ, exc in [
+            ("T01", "demote_to_supp", "results_01", "supp_01_01", "Generic P<0.05", "Cohort 2 showed P < 0.05."),
+            ("T02", "demote_to_supp", "results_01", "supp_01_01", "Metric A 41.3%", "Metric A hit 41.3%."),
+            ("T03", "demote_to_supp", "results_01", "supp_01_01", "Metric B 41.3%", "Metric A replicate hit 41.3%."),
+            ("T04", "promote_to_main", "archive_01", "results_01", "Restore 0.771", "Saved correlation 0.771 across 19 strains."),
+        ]:
+            self.assertEqual(
+                run_py(PA_SCRIPTS / "transfer_ledger.py", "propose", "--run-dir", str(st_run), "--id", tid, "--kind", kind, "--from", src, "--to", dst, "--summary", summ, "--excerpt", exc).returncode,
+                0,
+            )
+            self.assertEqual(run_py(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(st_run), "--id", tid, "--status", "approved").returncode, 0)
+        r_st_settle = run_py(PA_SCRIPTS / "transfer_ledger.py", "settle-unchanged", "--run-dir", str(st_run))
+        self.assertEqual(r_st_settle.returncode, 0, msg=r_st_settle.stdout + r_st_settle.stderr)
+        settled_part = r_st_settle.stdout.split("WAVE-2")[0]
+        self.assertNotIn("T01", settled_part)
+        self.assertIn("T02", settled_part)
+        self.assertNotIn("T03", settled_part)
+        self.assertIn("archive_01", r_st_settle.stdout)
+        self.assertIn("supp_01_01", r_st_settle.stdout)
+        # Repeat settle-unchanged must stay idempotent (T03 still must not hijack T02's 41.3%!)
+        r_st_settle2 = run_py(PA_SCRIPTS / "transfer_ledger.py", "settle-unchanged", "--run-dir", str(st_run))
+        self.assertNotIn("T03", r_st_settle2.stdout.split("WAVE-2")[0])
+
+        # Bug #14: mark accepts status == "verified" (e.g. Round-2 repair re-mark)
+        led_p = st_run / "transfer_ledger.json"
+        led_d = json.loads(led_p.read_text(encoding="utf-8"))
+        led_d["transfers"][0]["status"] = "verified"
+        led_p.write_text(json.dumps(led_d, indent=2), encoding="utf-8")
+        r_remark = run_py(PA_SCRIPTS / "transfer_ledger.py", "mark", "--run-dir", str(st_run), "--id", "T01", "--event", "sent", "--agent", "results-1")
+        self.assertEqual(r_remark.returncode, 0, msg=r_remark.stdout + r_remark.stderr)
+        self.assertEqual(json.loads(led_p.read_text(encoding="utf-8"))["transfers"][0]["status"], "approved")
+
+        # 15f. Bug #6, #8, #10, #15: apply_staged aborts on FAIL; section reorder diff block; _window_long_diff_line wording; _extract_draft_fig_titles formats
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "passport.py", "set-phase", "--run-dir", str(st_run), "--phase", "phase_3_staged_locked", "--audit-verdict", "FAIL").returncode,
+            0,
+        )
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(st_run)).returncode, 0)
+        r_fail_apply = run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(st_run), "--apply-staged")
+        self.assertNotEqual(r_fail_apply.returncode, 0, msg="apply_staged must abort when audit_verdict == FAIL!")
+
+        # Reorder two unchanged Results sections -> REVISION_DIFF.md emits explicit section-order diff block!
+        ro_d = self.tmp / "ro_draft.md"
+        ro_d.write_text("# T\n\n## Results\n\n### Alpha\n\nAlpha body.\n\n### Beta\n\nBeta body.\n", encoding="utf-8")
+        ro_run = self.tmp / "ro_run"
+        self.assertEqual(run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(ro_d), "--out", str(ro_run)).returncode, 0)
+        self.assertEqual(
+            run_py(PA_SCRIPTS / "manifest_ops.py", "reorder", "--run-dir", str(ro_run), "--source", "draft", "--ids", "results_02,results_01").returncode,
+            0,
+        )
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(ro_run)).returncode, 0)
+        self.assertEqual(run_py(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(ro_run), "--write-revision-diff").returncode, 0)
+        ro_diff = (ro_run / "REVISION_DIFF.md").read_text(encoding="utf-8")
+        self.assertIn("reordered", ro_diff)
+        self.assertIn("section order", ro_diff)
+
+        # _window_long_diff_line never labels `+` line length as "unchanged"
+        win_added = am._window_long_diff_line("+" + "x" * 1200)
+        self.assertIn("total", win_added)
+        self.assertNotIn("unchanged", win_added)
+
+        # _extract_draft_fig_titles handles *E. coli*, vs., bold title, pipe, and heading formats
+        fig_titles_text = (
+            "**Fig. 1.** *E. coli* host range. **a**, Panel a.\n\n"
+            "**Fig. 2:** Phage vs. bacterial diversity. **a**, Panel a.\n\n"
+            "**Fig. 3.** **Global atlas.** **a**, Panel a.\n\n"
+            "**Fig. 4** | Receptor architecture. **a**, Panel a.\n\n"
+            "### Fig. 5. Phylogeny of tail fibers\n"
+        )
+        ft = am._extract_draft_fig_titles(fig_titles_text)
+        self.assertEqual(ft.get("Fig. 1"), "*E. coli* host range")
+        self.assertEqual(ft.get("Fig. 2"), "Phage vs. bacterial diversity")
+        self.assertEqual(ft.get("Fig. 3"), "Global atlas")
+        self.assertEqual(ft.get("Fig. 4"), "Receptor architecture")
+        self.assertEqual(ft.get("Fig. 5"), "Phylogeny of tail fibers")
+
+        # 15g. Bug #7: 0-byte baseline sentinel treated as is_brand_new_supp
+        s_zero = self.tmp / "zero_supp.md"
+        s_new_b = self.tmp / "new_supp_b.md"
+        d_b = self.tmp / "d_brand.md"
+        s_zero.write_text("", encoding="utf-8")
+        s_new_b.write_text("# SI\n\n## Supplementary Note 1 | Added\n\nDetails.\n", encoding="utf-8")
+        d_b.write_text("# T\n\n## Results\n\nSee Supplementary Note 1.\n", encoding="utf-8")
+        res_b = run_py(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(d_b), "--new", str(d_b),
+            "--old-supp", str(s_zero), "--supp", str(s_new_b),
+        )
+        self.assertEqual(res_b.returncode, 0, msg=res_b.stdout + res_b.stderr)
+
+        # 15h. Bug #9: inline archive Date strip preserves same-line stats AND partial drop without --old-archive not suppressed
+        ad_old = self.tmp / "ad_old.md"
+        ad_new = self.tmp / "ad_new.md"
+        ad_arch = self.tmp / "ad_arch.md"
+        ad_old.write_text("# T\n\n## Results\n\nCohort 2026 had n = 1,420 isolates and 55.5% twice: 55.5%.\n", encoding="utf-8")
+        ad_new.write_text("# T\n\n## Results\n\nCohort had 55.5%.\n", encoding="utf-8")
+        ad_arch.write_text(
+            "# Cut\n\n- **T-ID:** T01 | **Date:** 2026-12-06\n- Date: 2021-03-15 cohort (n = 1,420 isolates) and 55.5%.\n",
+            encoding="utf-8",
+        )
+        r_ad = run_py(
+            PA_SCRIPTS / "audit_numbers.py", "--json", "--strict-architect",
+            "--old", str(ad_old), "--new", str(ad_new), "--archive", str(ad_arch),
+        )
+        self.assertNotEqual(r_ad.returncode, 0, msg="Inline **Date:** 2026-12-06 must NOT mask dropped 2026!")
+        rep_ad = json.loads(r_ad.stdout)
+        self.assertEqual([x["token"] for x in rep_ad["conservation"]["unaccounted"]], ["2026"])
+        self.assertIn("1420", [x["token"] for x in rep_ad["conservation"]["archived_in_cut_details"]])
+        # Without --old-archive, partial count drop of 55.5% (2->1) must still be reported (archive_delta is None)!
+        p55 = [x for x in rep_ad["conservation"]["partial_count_drops"] if x["token"] == "55.5%"]
+        self.assertEqual(len(p55), 1)
+        self.assertIsNone(p55[0]["archive_delta"])
+
+        # 15i. Bugs #12, #13, #16, #17, #18: HTML comment with unmatched backtick, math/compbio acronyms, Supporting Table, $$ # heading, inline comment + H2, preserve_mode=False, unheaded intro legend ownership
+        tricky_c = "<!-- note `foo --> Real prose with `bar` [1] 99.9% <!-- end -->\n"
+        self.assertEqual(ci.parse_citations(tricky_c), [1])
+        self.assertIn("99.9%", an.extract_numbers_with_context(tricky_c))
+
+        acr_t = "# T\n\n## Results\n\nWe measured PFU, MOI, ANI, and $\\text{NLL}$ alongside undefined PABAK.\n"
+        undef_a = [x["acronym"] for x in ci.extract_undefined_acronyms(acr_t, {})]
+        self.assertEqual(undef_a, ["PABAK"])
+
+        self.assertEqual(
+            ci._extract_defined_supp_targets("**Supporting Table 1 and Supporting Table 2.** Summary tables.\n"),
+            {"Supplementary Table 1", "Supplementary Table 2"},
+        )
+
+        em_math = "# T\n\n## Results\n\n$$\n## Methods\n$$\n\nBody prose—dash.\n"
+        self.assertEqual(ci.count_em_dashes_prose(em_math, body_only=True)[0], 1)
+
+        il_lines = [
+            s
+            for _, _, s in sh.iter_markdown_lines(
+                "<!-- a --> ## Results\n\n<!-- multi\nend --> ## Methods\n".splitlines(keepends=True),
+                ci._mask_inline_code,
+                ci._fence_toggle,
+            )
+        ]
+        self.assertTrue(any("## Results" in x for x in il_lines))
+        self.assertTrue(any("## Methods" in x for x in il_lines))
+
+        if os.name != "nt":
+            pm_f = self.tmp / "pm_test.txt"
+            pm_f.write_text("old", encoding="utf-8")
+            os.chmod(pm_f, 0o600)
+            sh.atomic_write_bytes(pm_f, b"new", preserve_mode=False)
+            self.assertEqual(stat.S_IMODE(pm_f.stat().st_mode), 0o644)
+
+        uh_d = self.tmp / "uh_nature.md"
+        uh_d.write_text(
+            "# Nature Study\n\n"
+            "## Abstract\n\n"
+            "Summary paragraph.\n\n"
+            "Unheaded introduction paragraph citing Extended Data Fig. 1a.\n\n"
+            "## Results\n\n### Finding\n\nResult citing Fig. 1a.\n\n"
+            "## Main Figure Legends\n\n**Fig. 1 | Main.** Panel a.\n\n"
+            "## Extended Data Figure Legends\n\n**Extended Data Fig. 1 | Intro.** Panel a.\n",
+            encoding="utf-8",
+        )
+        uh_run = self.tmp / "uh_run"
+        self.assertEqual(run_py(PA_SCRIPTS / "split_manuscript.py", "--draft", str(uh_d), "--out", str(uh_run)).returncode, 0)
+        m_uh = json.loads((uh_run / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(m_uh["layout_flags"]["has_unheaded_intro"])
+        self.assertEqual(m_uh["unassigned_legends"], [])
+        self.assertEqual(m_uh["figure_pairing"]["abstract"]["owned_legend_sections"], ["legend_ed_01"])
+
 
 if __name__ == "__main__":
     unittest.main()

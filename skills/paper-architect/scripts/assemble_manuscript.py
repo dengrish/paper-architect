@@ -36,7 +36,7 @@ import _pa_shared as ps
 
 AUDIT_HASH_FILENAME = "assembled_audit.sha256.json"
 BLOCK_START_RE = re.compile(
-    rb"^(?:#{1,6}\s+|(?:\*{1,3}|_{1,3})?(?:Extended\s+Data\s+|ED\s+|Supplementary\s+)?(?:Fig(?:ure)?\.?|Table|Note)\s+S?\d+|!\[|[-*+]\s+|\d+\.\s+|---|\||>|\{\{)",
+    rb"^(?:#{1,6}\s+|(?:\*{1,3}|_{1,3})?(?:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supporting\s+)?(?:Fig(?:ure)?\.?|Table|Note)\s+S?\d+|!\[|[-*+]\s+|\d+\.\s+|---|\||>|\{\{)",
     re.IGNORECASE,
 )
 
@@ -195,7 +195,8 @@ def _window_long_diff_line(line: str, max_len: int = 1000, pad: int = 120) -> st
         return line
     spans = [(max(0, m.start() - pad), min(len(line), m.end() + pad)) for m in _WORD_EDIT_RE.finditer(line)]
     if not spans:
-        return line[:300] + f" ... ({len(line):,} chars unchanged)"
+        tag = "total" if line.startswith(("+", "-")) else "unchanged"
+        return line[:400] + f" ... ({len(line):,} chars {tag})"
     merged: list[tuple[int, int]] = [spans[0]]
     for st, en in spans[1:]:
         if st <= merged[-1][1] + 20:
@@ -211,17 +212,21 @@ def _window_long_diff_line(line: str, max_len: int = 1000, pad: int = 120) -> st
 
 
 def _clean_word_diff(raw_diff: str, old_label: str, new_label: str) -> str:
-    """Scrub absolute paths from git diff headers and window >1,000-char single-line dumps."""
+    """Scrub absolute paths from diff headers (before first `@@` hunk) and window >1,000-char single-line dumps."""
     out_lines: list[str] = []
+    in_hunk = False
     for ln in raw_diff.splitlines():
-        if ln.startswith("diff --git ") or ln.startswith("index "):
-            continue
-        if ln.startswith("--- "):
-            out_lines.append(f"--- {old_label}")
-            continue
-        if ln.startswith("+++ "):
-            out_lines.append(f"+++ {new_label}")
-            continue
+        if not in_hunk:
+            if ln.startswith("diff --git ") or ln.startswith("index "):
+                continue
+            if ln.startswith("--- "):
+                out_lines.append(f"--- {old_label}")
+                continue
+            if ln.startswith("+++ "):
+                out_lines.append(f"+++ {new_label}")
+                continue
+            if ln.startswith("@@ "):
+                in_hunk = True
         out_lines.append(_window_long_diff_line(ln))
     return "\n".join(out_lines)
 
@@ -326,6 +331,17 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
 
         if can_section_diff:
             sec_diff_blocks: list[str] = []
+            # Detect section reorders explicitly so unchanged reordered sections are never hidden
+            orig_existing = [s for s in src_secs if not s.get("is_new") and s.get("start_line", 0) > 0]
+            base_order = [s["id"] for s in sorted(orig_existing, key=lambda x: x["start_line"])]
+            cur_order = [s["id"] for s in orig_existing]
+            if base_order != cur_order:
+                sec_diff_blocks.append(
+                    f"--- baseline/{src['basename']} (section order)\n"
+                    f"+++ final/{src['basename']} (section order)\n"
+                    f"-order: {', '.join(base_order)}\n"
+                    f"+order: {', '.join(cur_order)}"
+                )
             for s in src_secs:
                 sp = run_dir / s["file"]
                 b_rel = s.get("baseline_section_file")
@@ -337,7 +353,9 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
                     if d_sec.strip():
                         sec_diff_blocks.append(d_sec.rstrip())
             if sec_diff_blocks:
-                file_diffs.append((f"{src['basename']} (`{src['id']}` — {len(sec_diff_blocks)} modified section(s))", "\n\n".join(sec_diff_blocks)))
+                reord_tag = ", reordered" if base_order != cur_order else ""
+                n_mod = len(sec_diff_blocks) - (1 if base_order != cur_order else 0)
+                file_diffs.append((f"{src['basename']} (`{src['id']}` — {n_mod} modified section(s){reord_tag})", "\n\n".join(sec_diff_blocks)))
             else:
                 file_diffs.append((f"{src['basename']} (`{src['id']}`)", _word_or_unified_diff(base_p, asm_p, f"baseline/{src['basename']}", f"final/{src['basename']}")))
         else:
@@ -439,7 +457,7 @@ def _canon_fig_key(prefix: str | None, num: str) -> str:
 
 
 _FIG_HEAD_RE = re.compile(
-    r"^[ \t]{0,3}#{2,4}[ \t]+(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:)\s*(.+?)(?:[ \t]+#+)?[ \t]*$",
+    r"^[ \t]{0,3}#{2,4}[ \t]+(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:|\.)\s*(.+?)(?:[ \t]+#+)?[ \t]*$",
     re.IGNORECASE,
 )
 
@@ -449,20 +467,35 @@ def _extract_draft_fig_titles(text: str) -> dict[str, str]:
     import check_integrity as ci
 
     titles: dict[str, str] = {}
+    # 1. Whole bold title: `**Fig. 1 | Title.**` or `**Fig. 1. Title.**`
     bold_wrap_re = re.compile(
         r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.])\s*((?:(?!\*\*|__).)+?)(?:\*\*|__)",
         re.IGNORECASE,
     )
+    # 2. Bold label + separate bold title: `**Fig. 1.** **Title.** ...` or `**Fig. 1** | **Title.**`
+    bold_split_re = re.compile(
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.])?(?:\*\*|__)\s*(?:\||[:.])?\s*(?:\*\*|__)((?:(?!\*\*|__).)+?)(?:\*\*|__)",
+        re.IGNORECASE,
+    )
+    # 3. Bold label + plain/italic title sentence: `**Fig. 1.** *E. coli* host range. **a**, ...` or `**Fig. 4** | Title.`
     bold_label_re = re.compile(
-        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.])(?:\*\*|__)\s+(.+?)(?:\.(?=\s|$)|$)",
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:(?:\||[:.])(?:\*\*|__)|(?:\*\*|__)\s*(?:\||[:.]))\s+(.+)$",
         re.IGNORECASE,
     )
     for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._mask_inline_code, ci._fence_toggle):
-        m = bold_wrap_re.match(clean) or bold_label_re.match(clean) or _FIG_HEAD_RE.match(clean)
-        if not m:
-            continue
-        key = _canon_fig_key(m.group(1), m.group(2))
-        title = m.group(3).strip()
+        m = bold_wrap_re.match(clean) or bold_split_re.match(clean) or _FIG_HEAD_RE.match(clean)
+        if m:
+            key = _canon_fig_key(m.group(1), m.group(2))
+            title = m.group(3).strip()
+        else:
+            ml = bold_label_re.match(clean)
+            if not ml:
+                continue
+            key = _canon_fig_key(ml.group(1), ml.group(2))
+            rest = ml.group(3).strip()
+            sents = ci.split_sentences(rest)
+            title = sents[0].strip() if sents else rest
+        title = re.sub(r"\.\s*$", "", title).strip()
         if key not in titles and title:
             titles[key] = title
     return titles
@@ -736,6 +769,16 @@ def apply_staged(run_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
     if not h_ok:
         return False, [h_err or "ERROR: audit hash check failed"]
 
+    # Refuse to apply live if passport.json explicitly recorded a Phase 4 FAIL verdict (unless --force)
+    if not force and (run_dir / "passport.json").is_file():
+        try:
+            if ps.load_json(run_dir / "passport.json").get("audit_verdict") == "FAIL":
+                return False, [
+                    "ABORT: passport.json records audit_verdict='FAIL'. Fix issues and re-audit (or pass --force)."
+                ]
+        except Exception:
+            pass
+
     # Pre-flight verification across ALL target files BEFORE writing ANY file
     writes: list[tuple[Path, bytes]] = []
     for src in manifest["sources"]:
@@ -789,6 +832,16 @@ def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple
     h_ok, h_err = _verify_audit_hashes_if_present(run_dir, manifest, force=force)
     if not h_ok:
         return False, [h_err or "ERROR: audit hash check failed"]
+
+    # Refuse to apply live if passport.json explicitly recorded a Phase 4 FAIL verdict (unless --force)
+    if not force and (run_dir / "passport.json").is_file():
+        try:
+            if ps.load_json(run_dir / "passport.json").get("audit_verdict") == "FAIL":
+                return False, [
+                    "ABORT: passport.json records audit_verdict='FAIL'. Fix issues and re-audit (or pass --force)."
+                ]
+        except Exception:
+            pass
 
     export_dir.mkdir(parents=True, exist_ok=True)
     msgs: list[str] = []

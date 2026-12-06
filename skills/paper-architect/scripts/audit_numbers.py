@@ -85,7 +85,8 @@ DECADE_AGE_RE = re.compile(
     re.IGNORECASE,
 )
 _ARCHIVE_DATE_META_RE = re.compile(
-    r"(?im)^[ \t]*(?:[-*+][ \t]+)?(?:\*{1,2}|_{1,2})?(?:Date|Archived(?:\s+on)?|Cut\s+date)(?:\*{1,2}|_{1,2})?\s*:[^\n]*$"
+    r"(?i)(?:(?:\*{1,2}|_{1,2})?\b(?:Date|Archived(?:\s+on)?|Cut\s+date)(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?\s*)"
+    r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)?"
 )
 
 # Shared Markdown parsers imported directly from sibling `check_integrity.py` (zero drift)
@@ -433,7 +434,7 @@ def find_partial_count_drops(
             continue
         drop_n = c_old - c_new
         supp_delta: int | None = (supp_rk_counts[rk] - old_supp_rk_counts[rk]) if old_supp_rk_counts is not None else None
-        arch_delta: int | None = (arch_rk_counts[rk] - old_arch_rk_counts[rk]) if old_arch_rk_counts is not None else (arch_rk_counts[rk] if arch_dict else None)
+        arch_delta: int | None = (arch_rk_counts[rk] - old_arch_rk_counts[rk]) if old_arch_rk_counts is not None else None
         absorbed = max(0, supp_delta or 0) + max(0, arch_delta or 0)
         if (supp_delta is not None or arch_delta is not None) and drop_n <= absorbed:
             continue
@@ -897,34 +898,42 @@ def main() -> int:
             print(f"Partial occurrence drops (verify, {c['partial_count_drops_count']} total{suffix}):")
             for item in shown:
                 hp_list = item.get("supp_higher_matches") or ([item["supp_higher_match"]] if item.get("supp_higher_match") else [])
+                arch_hp_list = item.get("archive_higher_matches") or []
                 if hp_list:
                     shown_hp = ", ".join(hp_list if args.show_all else hp_list[:3])
                     if not args.show_all and len(hp_list) > 3:
                         shown_hp += f", +{len(hp_list) - 3} more"
                     presence = f"in supp (higher: {shown_hp})"
+                elif item["in_supp"]:
+                    presence = "in supp"
+                elif arch_hp_list:
+                    shown_ahp = ", ".join(arch_hp_list if args.show_all else arch_hp_list[:3])
+                    if not args.show_all and len(arch_hp_list) > 3:
+                        shown_ahp += f", +{len(arch_hp_list) - 3} more"
+                    presence = f"in archive (higher: {shown_ahp})"
+                elif item.get("in_archive"):
+                    presence = "in archive"
                 else:
-                    if item["in_supp"]:
-                        presence = "in supp"
-                    elif item.get("in_archive"):
-                        presence = "in archive"
-                    else:
-                        presence = "NOT in supp"
-                supp_info = (
-                    f"{presence}, supp {item['supp_delta']:+d}"
-                    if (item["supp_delta"] is not None and (item["in_supp"] or not item.get("in_archive")))
-                    else presence
-                )
+                    presence = "NOT in supp"
+                deltas: list[str] = []
+                if item["supp_delta"] is not None and (item["in_supp"] or not item.get("in_archive")):
+                    deltas.append(f"supp {item['supp_delta']:+d}")
+                if item.get("archive_delta") is not None and item.get("in_archive"):
+                    deltas.append(f"archive {item['archive_delta']:+d}")
+                supp_info = f"{presence}, {', '.join(deltas)}" if deltas else presence
                 loc = f"L{item['line']} " if item["line"] else ""
                 print(f"    ~ {item['token']:14s} ({item['old_count']}->{item['new_count']}, {supp_info}) | {loc}...{item['context']}...")
+                show_supp_ctx = item["in_supp"] and (item["supp_delta"] is None or item["supp_delta"] <= 0)
+                show_arch_ctx = (not item["in_supp"]) and item.get("in_archive") and (item.get("archive_delta") is None or item["archive_delta"] <= 0)
                 if (
                     args.show_all
-                    and item["in_supp"]
-                    and (item["supp_delta"] is None or item["supp_delta"] <= 0)
+                    and (show_supp_ctx or show_arch_ctx)
                     and _is_nontrivial_stat_token(item["token"])
                     and item.get("supp_contexts")
                 ):
+                    ctx_lbl = "supp" if show_supp_ctx else "cut"
                     for sc in item["supp_contexts"][:2]:
-                        print(f"      {'':14s}   supp: ...{sc}...")
+                        print(f"      {'':14s}   {ctx_lbl}: ...{sc}...")
 
     if args.strict_conservation and unaccounted:
         return 1

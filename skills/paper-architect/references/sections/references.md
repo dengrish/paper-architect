@@ -12,6 +12,7 @@
 
 ## 2. Independent SI Bibliography, Deduplication & Budgets
 - **Independent SI bibliography:** Confirm per `MASTER_BLUEPRINT.md` §1 whether Supplementary references live separately inside `SUPPLEMENTARY.md` (*Nature* Portfolio) vs. shared `REFERENCES.md`; never merge/split without Gate-2 approval.
+- **Restores from `CUT_FINDINGS.md`:** When a finding is restored from `10_archive_*.md`, verify every citation in its `Citations referenced in this cut` block against live `REFERENCES.md` (re-inserting any missing restored ref at a fresh non-colliding ID and flagging any slot collision before Phase 3 renumbering).
 - **Duplicates & uniformity:** Flag duplicate entries (same first author + year + title/DOI) with exact IDs for author consolidation; normalize only safe punctuation/italicization without fabricating metadata.
 - **Venue cap:** Compare unique Main-Text citations against `MASTER_BLUEPRINT.md` §1 and flag overruns or routine citation stacks (`[12–18]`).
 

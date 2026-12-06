@@ -69,7 +69,7 @@ FIGSPEC_ED_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 INLINE_CAPTION_RE = re.compile(
-    r"^(?:\*{1,2}|_{1,2})(?:(?:Extended\s+Data|ED|Supplementary|Supp\.?)\s+)?(?:Fig(?:ure)?\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,2}|_{1,2})?\s*[.:|—–]",
+    r"^(?:\*{1,2}|_{1,2})(?:(?:Extended\s+Data|ED|Supplementary|Supporting|Supp\.?)\s+)?(?:Fig(?:ure)?\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,2}|_{1,2})?\s*[.:|—–]",
     re.IGNORECASE,
 )
 TEMPLATE_FIG_LINE_RE = re.compile(
@@ -211,6 +211,7 @@ def raw_prose_stats(text: str, role: str = "") -> dict:
     """Compute YAML/fence/comment-safe word, sentence, >60w, parenthetical, and number stats for non-body sections."""
     raw_lines = text.splitlines()
     paras: list[str] = []
+    table_cell_texts: list[str] = []
     buf: list[str] = []
 
     def flush() -> None:
@@ -224,8 +225,13 @@ def raw_prose_stats(text: str, role: str = "") -> dict:
             flush()
         prev_idx = idx
         s = s_clean.strip()
-        if not s or s.startswith("#") or ci._HR_RE.match(s) or (s.startswith("|") and s.endswith("|")):
+        if not s or s.startswith("#") or ci._HR_RE.match(s):
             flush()
+            continue
+        if s.startswith("|") and s.endswith("|"):
+            flush()
+            if not ci._GFM_SEP_RE.match(s):
+                table_cell_texts.append(s.replace("|", " "))
             continue
         if ci.LIST_ITEM_RE.match(s_clean):
             flush()
@@ -236,7 +242,7 @@ def raw_prose_stats(text: str, role: str = "") -> dict:
     flush()
 
     joined = " ".join(paras)
-    words = ci.count_words(joined)
+    words = ci.count_words(joined) + ci.count_words(" ".join(table_cell_texts))
     track_prose_metrics = role in ("methods", "figure_legends_main", "figure_legends_ed", "")
     sents = 0
     nums = 0
@@ -832,7 +838,11 @@ def build_figure_pairing(sections: list[dict], figspec_map: dict[str, str]) -> t
             table_by_key.setdefault(s["table_key"], s["id"])
 
     results_secs = [s for s in sections if s["role"] == "results"]
-    fallback_secs = [s for s in sections if s["role"] == "intro"] + [s for s in sections if s["role"] == "methods"]
+    fallback_secs = (
+        [s for s in sections if s["role"] == "abstract" and s.get("has_unheaded_intro")]
+        + [s for s in sections if s["role"] == "intro"]
+        + [s for s in sections if s["role"] == "methods"]
+    )
 
     # Determine exclusive legend owner by highest mention count in Results (fallback: Intro -> Methods for
     # legends not cited in Results, e.g. Intro/Methods-only Extended Data overview figures).
@@ -967,6 +977,12 @@ def render_manuscript_map(manifest: dict) -> str:
         if len(one_offs) > 12:
             oo_s += f" (+{len(one_offs) - 12} more)"
         lines.append(f"**One-off/rare defined acronyms (<3 uses):** {oo_s}")
+    undef_acrs = manifest.get("undefined_acronyms", [])
+    if undef_acrs:
+        ud_s = ", ".join(f"{x['acronym']} ({x['uses']}x)" for x in undef_acrs[:12])
+        if len(undef_acrs) > 12:
+            ud_s += f" (+{len(undef_acrs) - 12} more)"
+        lines.append(f"**Undefined bare uppercase acronyms (advisory):** {ud_s}")
     lines.extend([
         "",
         "## Section Inventory & Density Telemetry",
@@ -1388,7 +1404,9 @@ def main() -> int:
     has_template_tokens = any(s["metrics"].get("template_tokens", 0) > 0 for s in all_sections)
     detected_template_src = _detect_sibling_template(draft_path)
     detected_archive_src = _detect_sibling_archive(draft_path, archive_paths)
-    one_off_acronyms = ci.extract_one_off_acronyms(draft_full_text)
+    draft_defs = ci.extract_defined_acronyms(draft_full_text)
+    one_off_acronyms = ci.extract_one_off_acronyms(draft_full_text, draft_defs)
+    undefined_acronyms = ci.extract_undefined_acronyms(draft_full_text, draft_defs)
 
     layout_flags = {
         "has_unheaded_intro": any(s.get("has_unheaded_intro") for s in all_sections),
@@ -1410,6 +1428,7 @@ def main() -> int:
         "figure_pairing": pairing,
         "unassigned_legends": unassigned_legends,
         "one_off_acronyms": one_off_acronyms,
+        "undefined_acronyms": undefined_acronyms,
         "sections": all_sections,
     }
     ps.save_json_atomic(out_dir / "manifest.json", manifest)

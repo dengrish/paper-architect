@@ -12,7 +12,7 @@
 
 ## How It Works (5 Phases, 2 Human Gates)
 
-1. **Phase 0 — Discovery, Deterministic Split & Gate 1:** Discovers the manuscript bundle (`draft.md`, `SUPPLEMENTARY*.md`, `REFERENCES*.md`, pre-existing `CUT_FINDINGS.md`, `FIGURE_SPEC.md`, `COVER_LETTER.md`, local `verify_*.py`, and sibling `*.template.md`), splits into individually owned section files with **byte-exact SHA-256 round-trip verification** and immutable per-section baselines (`baseline_sections/`), extracts a **Paragraph-Level Reverse Outline** (`MONOLITH >200w`, `1-SENT WALL`, one-off acronym diagnostics), assigns disjoint Figure Legend ownership, and initializes a resumable **Material Passport** (`passport.json`).
+1. **Phase 0 — Discovery, Deterministic Split & Gate 1:** Discovers the manuscript bundle (`draft.md`, `SUPPLEMENTARY*.md`, `REFERENCES*.md`, pre-existing `CUT_FINDINGS.md`, `FIGURE_SPEC.md`, `COVER_LETTER.md`, local `verify_*.py`, and sibling `*.template.md`), splits into individually owned section files with **byte-exact SHA-256 round-trip verification** and immutable per-section baselines (`baseline_sections/`), extracts a **Paragraph-Level Reverse Outline** (`MONOLITH >200w`, `1-SENT WALL`) plus one-off/undefined acronym diagnostics, assigns disjoint Figure Legend ownership, and initializes a resumable **Material Passport** (`passport.json`).
 2. **Phase 1 — Read-Only Diagnosis, Peer Negotiation & Gate 2:** Specialist section agents (`abstract`, `intro`, `results-1..K`, `discussion`, read-only `supp-curator`) diagnose their sections against computational biology rubrics and propose cross-section moves/promotions/demotions/cuts. `chief-editor` synthesizes a lean 4-section `MASTER_BLUEPRINT.md` (active venue row & altitude, word budgets & subheading spine, Canonical Glossary & claim ceilings, and Transfer Ledger).
 3. **Phase 2 — Phased Restructuring & Integrated `scidedense`:** Executes approved edits in strict narrative dependency waves (`Wave 1A: Results` → `Wave 1B: Abstract / Intro / Discussion` → `Wave 2: Methods / Supplement / Archive / References`, auto-settling unchanged targets via `transfer_ledger.py settle-unchanged`), pulling cross-section transfers strictly from immutable verbatim excerpts.
 4. **Phase 3 — Staged Assembly, Overseer Coherence & Approved Renumbering:** Reassembles into staged `assembled/` files (never touching live files yet), refreshes `reverse_outline_diff.md`, runs `chief-editor` coherence, runs optional bijection-verified citation & Supplementary Note renumbering (`renumber_manuscript.py`, syncing `--supp` & `--archive` while auto-skipping independent SI bibliographies), and locks staged audit hashes + `verify_shadow/`.
@@ -63,7 +63,7 @@ paper-architect/
 └── skills/paper-architect/
     ├── SKILL.md                               # 5-phase Coordinator runbook
     ├── references/
-    │   ├── editorial_protocol.md              # Swarm Turn-1 checklist, barrier table, briefs & fallback
+    │   ├── editorial_protocol.md              # Swarm Turn-1 checklist, Role→Rubric ownership map, briefs & fallback
     │   ├── scidedense_rules.md                # Lossless density governance & Hard Invariants
     │   ├── venue_profiles.md                  # Nature/Science/Cell/PLOS caps, 3 archetypes & Altitude check
     │   └── sections/                          # Gold-standard comp-bio rubrics (Mensh & Kording,
@@ -80,13 +80,13 @@ paper-architect/
     │   ├── split_manuscript.py                # Fence/YAML/blockquote-safe splitter + Reverse Outline
     │   ├── assemble_manuscript.py             # Staged apply, verify_shadow staging & REVISION_DIFF.md
     │   ├── manifest_ops.py                    # Atomic reorder / add-section / add-source / revert-section
-    │   ├── transfer_ledger.py                 # Flock-safe cross-section transfer tracker & verifier
+    │   ├── transfer_ledger.py                 # Lock-safe cross-section transfer tracker & verifier
     │   ├── passport.py                        # Resumable checkpoint state & external-tamper guard
     │   ├── renumber_manuscript.py             # Bijection-verified citation & Supplementary Note renumberer
     │   ├── audit_numbers.py                   # Numeric conservation & --strict-architect mutation blocker
     │   └── check_integrity.py                 # Citations, xrefs, markup, tables, {{placeholders}} & hygiene
     └── tests/
-        └── test_paper_architect_scripts.py    # 14-scenario automated regression test suite
+        └── test_paper_architect_scripts.py    # 15-scenario automated regression test suite
 ```
 
 ---

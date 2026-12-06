@@ -20,6 +20,7 @@ Tracks every cross-section result transfer (`move`, `demote_to_supp`,
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -128,13 +129,35 @@ def _missing_from_pool(
     return missing
 
 
+_SETTLE_STOPWORDS = frozenset({
+    "that", "this", "with", "from", "were", "have", "been", "into", "over", "than",
+    "then", "when", "where", "which", "while", "also", "more", "most", "each", "both",
+    "across", "after", "before", "between", "under", "within", "without", "using",
+    "used", "show", "shown", "shows", "results", "result", "table", "note", "supplementary",
+})
+
+
+def _excerpt_lexical_overlap(excerpt: str, target_text: str) -> float:
+    ex_words = {
+        w for w in re.findall(r"[a-z]{4,}", excerpt.lower())
+        if w not in _SETTLE_STOPWORDS
+    }
+    if not ex_words:
+        return 1.0
+    tgt_words = set(re.findall(r"[a-z]{4,}", target_text.lower()))
+    return len(ex_words & tgt_words) / len(ex_words)
+
+
 def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
     """
     Deterministically settle Wave-2 bookkeeping that needs zero file edits:
       - `copy_promote` source (`sent`): auto-marked if source section still holds all copied tokens.
-      - `demote_to_supp` target (`received`): auto-marked if baseline target section ALREADY holds
-        100% of required numeric & template tokens verbatim (or at higher precision).
-    Returns `(settled_messages, pending_wave2_target_sections)`.
+      - `demote_to_supp` target (`received`): auto-marked ONLY if the target section ALREADY holds
+        all cumulative required numeric & template tokens, includes at least one non-trivial stat or
+        template token, AND has >=50% lexical content-word overlap with `verbatim_excerpt` (preventing
+        false auto-settlement on coincidental generic numbers like `2`, `3`, `0.05`).
+    Returns `(settled_messages, pending_wave2_sections)` including BOTH unreceived targets AND unsent
+    Wave-2 sources (`promote_to_main` / `move` / `cut_to_archive`).
     """
     with _ledger_lock(run_dir, exclusive=True):
         manifest_p = run_dir / "manifest.json"
@@ -144,6 +167,7 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
         sec_by_id = {s["id"]: s for s in manifest["sections"]}
         ledger = load_ledger(run_dir)
         pool_cache: dict[str, tuple[Counter, Counter, dict, Counter]] = {}
+        text_cache: dict[str, str] = {}
 
         def get_pool(file_path: Path) -> tuple[Counter, Counter, dict, Counter]:
             key = str(file_path)
@@ -151,10 +175,29 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
                 pool_cache[key] = _build_file_pool(file_path)
             return pool_cache[key]
 
+        def get_text(file_path: Path) -> str:
+            key = str(file_path)
+            if key not in text_cache:
+                text_cache[key] = file_path.read_bytes().decode("utf-8")
+            return text_cache[key]
+
         settled: list[str] = []
-        pending_targets: list[str] = []
+        pending_w2: list[str] = []
         changed = False
         ts = now_iso()
+        w2_roles = ("supplement", "supplement_preamble", "methods", "methods_header", "archive", "archive_preamble")
+
+        # Track cumulative required tokens per target section (pre-seeded with already-received transfers
+        # so repeat settle-unchanged calls remain idempotent and two demotions cannot share 1 pre-existing number)
+        cum_req_nums: dict[str, Counter] = {}
+        cum_req_tpl: dict[str, Counter] = {}
+        for t in ledger.get("transfers", []):
+            if t.get("status") in ("approved", "verified") and t.get("received_by"):
+                dst_s = t["target_section"]
+                rc = t.get("extracted_number_counts") or {tok: 1 for tok in t.get("extracted_numbers", [])}
+                rt = t.get("extracted_template_tokens") or {}
+                cum_req_nums.setdefault(dst_s, Counter()).update(rc)
+                cum_req_tpl.setdefault(dst_s, Counter()).update(rt)
 
         for t in ledger.get("transfers", []):
             if t.get("status") not in ("approved", "verified"):
@@ -178,20 +221,34 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
 
             if kind == "demote_to_supp" and not t.get("received_by") and (req_counts or req_tpl) and dst_sec in sec_by_id:
                 dst_p = run_dir / sec_by_id[dst_sec]["file"]
-                if dst_p.is_file() and not _missing_from_pool(get_pool(dst_p), req_counts, req_tpl):
-                    t["received_by"] = "auto-verified-target"
-                    t["received_at"] = ts
-                    changed = True
-                    settled.append(f"SETTLED [{tid}]: demote_to_supp target '{dst_sec}' already holds 100% of tokens -> marked RECEIVED (auto-verified-target)")
+                has_nontrivial = bool(req_tpl) or any(an._is_nontrivial_stat_token(tok) for tok in req_counts)
+                if dst_p.is_file() and has_nontrivial:
+                    trial_nums = Counter(cum_req_nums.get(dst_sec, Counter()))
+                    trial_nums.update(req_counts)
+                    trial_tpl = Counter(cum_req_tpl.get(dst_sec, Counter()))
+                    trial_tpl.update(req_tpl)
+                    overlap = _excerpt_lexical_overlap(t.get("verbatim_excerpt", ""), get_text(dst_p))
+                    if not _missing_from_pool(get_pool(dst_p), dict(trial_nums), dict(trial_tpl)) and (bool(req_tpl) or overlap >= 0.50):
+                        cum_req_nums[dst_sec] = trial_nums
+                        cum_req_tpl[dst_sec] = trial_tpl
+                        t["received_by"] = "auto-verified-target"
+                        t["received_at"] = ts
+                        changed = True
+                        settled.append(
+                            f"SETTLED [{tid}]: demote_to_supp target '{dst_sec}' already holds 100% of tokens "
+                            f"(overlap={overlap:.0%}) -> marked RECEIVED (auto-verified-target)"
+                        )
 
-            if not t.get("received_by") and dst_sec in sec_by_id:
-                if sec_by_id[dst_sec].get("role") in ("supplement", "supplement_preamble", "methods", "archive", "archive_preamble"):
-                    if dst_sec not in pending_targets:
-                        pending_targets.append(dst_sec)
+            if not t.get("received_by") and dst_sec in sec_by_id and sec_by_id[dst_sec].get("role") in w2_roles:
+                if dst_sec not in pending_w2:
+                    pending_w2.append(dst_sec)
+            if kind != "copy_promote" and not t.get("sent_by") and src_sec in sec_by_id and sec_by_id[src_sec].get("role") in w2_roles:
+                if src_sec not in pending_w2:
+                    pending_w2.append(src_sec)
 
         if changed:
             save_ledger(run_dir, ledger)
-        return settled, pending_targets
+        return settled, pending_w2
 
 
 def verify_ledger(
@@ -521,9 +578,11 @@ def main() -> int:
             ledger = load_ledger(run_dir)
             for t in ledger["transfers"]:
                 if t["id"] == args.id:
-                    if t["status"] != "approved":
-                        print(f"ERROR: transfer '{args.id}' has status '{t['status']}', expected 'approved'.", file=sys.stderr)
+                    if t["status"] not in ("approved", "verified"):
+                        print(f"ERROR: transfer '{args.id}' has status '{t['status']}', expected 'approved' or 'verified'.", file=sys.stderr)
                         return 1
+                    if t["status"] == "verified":
+                        t["status"] = "approved"
                     if args.event == "sent":
                         t["sent_by"] = args.agent
                         t["sent_at"] = now_iso()
@@ -549,9 +608,9 @@ def main() -> int:
         if not settled:
             print("SETTLE: 0 transfers auto-settled.")
         if pending_w2:
-            print(f"WAVE-2 TARGETS STILL REQUIRING EDITS: {', '.join(pending_w2)}")
+            print(f"WAVE-2 SECTIONS WITH PENDING TRANSFERS: {', '.join(pending_w2)}")
         else:
-            print("WAVE-2 TARGETS STILL REQUIRING EDITS: none")
+            print("WAVE-2 SECTIONS WITH PENDING TRANSFERS: none")
         return 0
 
     if args.cmd == "render":

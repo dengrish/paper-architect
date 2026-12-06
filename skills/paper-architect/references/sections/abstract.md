@@ -2,7 +2,7 @@
 
 The Title and Abstract must deliver a **complete, self-contained miniature story** accessible outside the narrow subspecialty, honoring the active venue cap and altitude pasted into `MASTER_BLUEPRINT.md` §1.
 
-> **Frontmatter Lock:** On `00_frontmatter.md`, edit **ONLY** the Title (`# Title` and matching YAML `title:` if approved in `MASTER_BLUEPRINT.md`)—never author names, affiliations, footnotes, or other YAML fields.
+> **Frontmatter Lock:** On `00_frontmatter.md`, edit **ONLY** the Title (`# Title` and matching YAML `title:`) and any Gate-2-approved Companion Frontmatter blocks (`Running Title`, `Highlights`, `eTOC blurb`, `One-sentence summary`, `Author Summary`) in `MASTER_BLUEPRINT.md`—never author names, affiliations, footnotes, or other YAML fields.
 
 ---
 
