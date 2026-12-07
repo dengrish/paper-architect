@@ -52,17 +52,12 @@ advisory recommendations without editing.
    statistics or results between sections or into the Supplement—that belongs to
    `/paper-architect`.
    - **Hard-ban `humanizer` Pass 2 on archival `SUPPLEMENTARY*.md`:** Supplementary
-     Notes and Supplementary Tables are archival scientific references; running
-     `humanizer` §25 smoothing on them risks estimand/provenance corruption
-     (e.g. misbinding a Fisher exact `*P*`-value like `pT = 0.339` onto a
-     clade-clustered estimator). **Never** run Pass 2 (`humanizer`) on
-     `SUPPLEMENTARY*.md`.
-   - **Optional Supplement Tables footnote/heading hygiene (Pass 1 ONLY):** If
-     explicitly requested at Step 0, permit Pass 1 ONLY to apply mechanical
-     hygiene to Supplement Table titles and footnotes (stripping prose em dashes
-     and editorialisms like `"honest"`/`"transparent"`, and splitting `>60w`
-     footnote walls), while **never** touching numeric/data cells, table column
-     structure, or statistical provenance clauses.
+     Notes and Tables are archival references; **never** run Pass 2 (`humanizer`)
+     on `SUPPLEMENTARY*.md` (smoothing risks re-binding `*P*`-values or
+     provenance across distinct estimators). If explicitly requested at Step 0,
+     Pass 1 ONLY may clean Supplement Table titles/footnotes (prose em dashes,
+     editorialisms, `>60w` footnote walls) while leaving numeric/data cells,
+     columns, and provenance clauses untouched.
 3. **Strict zero-number-mutation & template-token lock.** Every numeric token,
    sign, CI, unit, sample size, and *P*-value—plus every `{{placeholder}}` token
    on templated `*.template.md` drafts—must remain unchanged in the final draft
@@ -70,16 +65,17 @@ advisory recommendations without editing.
    and `../paper-architect/scripts/check_integrity.py`). Never cut numbers from
    `Abstract`, `Results`, or `Discussion`, and never re-round significant
    figures. If Pass 1 (`sciwrite` Pass 5) spots a genuine numeric contradiction
-   between sections and **no raw source JSON/data exists on disk** to verify
-   which value is right, **never guess**: leave both untouched and report
-   `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`.
+   between sections, **never silently auto-patch it**: leave both untouched and
+   report `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` unless the user explicitly
+   approves reconciling it against raw source JSON/data (whitelisting approved
+   fixes via `--ic-resolutions` + `--numbers-registry`).
 4. **Large-file hygiene (`>60 KB`).** Read body sections in chunks; inspect
    Legends, Tables, Methods, References, and Supplements read-only for
    terminology/cross-ref consistency.
 5. **Companion discovery & local verifier locks.** Before asking questions, scan
    `<draft_dir>`, any `supplement*`/`si` subfolder, and sibling or parent-level
    `scripts/`/`src/` folders (e.g. `../src/`, `../../src/<study>/`) for:
-   - **Supplement(s) (read-only):** `SUPPLEMENTARY*.md`, `SI*.md`, `supplement*.md`, `extended_data*.md` (repeat `--supp`; prose rules apply to `.tex`, scripts target Markdown).
+   - **Supplement(s) (read-only):** `SUPPLEMENTARY*.md`, `SI*.md`, `supplement*.md`, `extended_data*.md` (repeat `--supp`; prose rules apply to `.tex`, scripts target Markdown). **Always exclude non-submitted `CUT_FINDINGS.md` archives from editing and polish checks.**
    - **References, templates & helpers (read-only):** `REFERENCES*.md`, `refs*.md`, `bibliography*.md`, `numbers.json`, `FIGURE_SPEC.md`, `COVER_LETTER.md`, `verify_*.py`, and any sibling/parent `src/**/<stem>.template.md` (if editing a rendered `.md` built from a `.template.md` via `build.py`, warn at Step 0 and ask whether to target the template source instead).
    Read any `verify_*.py` upfront: its hard word/char caps, forbidden-token
    lists, and sequential citation/display-item order locks override Passes 1–2
@@ -90,108 +86,118 @@ advisory recommendations without editing.
 
 ### Step 0 — Pre-Flight Hygiene Check, Scope Confirmation & Baseline Snapshot
 Run [check_integrity.py](../paper-architect/scripts/check_integrity.py) before
-reading or editing prose (triage `.tex` manually):
+reading or editing prose (triage `.tex` manually; pass `--max-legend-words <N>`
+if a venue profile or `/paper-architect` Handoff Block overrides the `300w`
+default):
 ```bash
 python3 "<paper_polish_dir>/../paper-architect/scripts/check_integrity.py" --preflight --show-all \
-  --new "<draft_path>" [--supp "<supp_path>" ...] [--refs "<refs_path>"]
+  --new "<draft_path>" [--supp "<supp_path>" ...] [--refs "<refs_path>"] [--max-legend-words <N>]
 ```
 Present a compact summary of the hygiene metrics (sentence lengths, `>60w`
-sentences, post-compression cadence stats: `% ≤20w`, `≤14w` count, choppy
-`≤18w` triplets, uniform-length runs, `≥3`-paren sentences, em/spaced-en dashes,
-mixed UK/US spelling, regex AI tells, citation / cross-ref / acronym health,
-and `>275w`/`>300w` Main legend flags), recommended Pass 1 (`sciwrite`) & Pass 2
-(`humanizer`) scopes—including **`POST_ARCHITECT_RESTORE`** when triggered—and
-any `verify_*.py` locks.
+sentences, cadence stats: `% ≤20w`, `≤14w` count, choppy `≤18w` triplets,
+uniform runs, `≥3`-paren sentences, em/spaced-en dashes, mixed UK/US spelling,
+regex AI tells, citation / cross-ref / acronym health, and Main legend cap
+flags), recommended Pass 1 (`sciwrite`) & Pass 2 (`humanizer`) scopes—including
+**`POST_ARCHITECT_RESTORE`** when triggered—and any `verify_*.py` locks.
 - **Prior `/paper-architect` Handoff & `POST_ARCHITECT_RESTORE` Mode:** Activate
-  **`POST_ARCHITECT_RESTORE`** whenever `check_integrity.py --preflight` flags
-  post-compression cadence scars (`mean < 25w` with `pct_short_le20 >= 40%`, OR
-  `choppy_le18_triplets >= 2`, OR `uniform_runs >= 2`) **OR** when handed a
-  `/paper-architect` Handoff Block. In this mode:
-  - **Suppress** the `Structure / density` `/paper-architect` re-run advisory,
-    honor the locked spelling variety and `[AUTHOR ADVISORY]` / `[AUTHOR ADVISORY:
-    INTERNAL CONTRADICTION]` notes (never auto-patching them unless the user
-    explicitly asks to resolve a contradiction from raw JSON).
-  - **Override timid `SURGICAL` passivity on Main Body (`Abstract`,
-    `Introduction`, `Results`, `Discussion` ONLY):** low post-architect mean
-    sentence length (`<25w`, `0 >60w`) must NOT lull Pass 1–2 into a near-no-op.
-    Actively restore smooth cadence and repair compression scars across Main
-    Body while keeping archival `SUPPLEMENTARY*.md` off-limits to `humanizer`
-    Pass 2 (optional non-cell Supplement Tables footnote/heading Pass-1 hygiene
-    only if explicitly requested).
+  **`POST_ARCHITECT_RESTORE`** whenever Pre-Flight flags post-compression
+  cadence scars (`mean < 25w` + `pct_short_le20 >= 40%`, `choppy_le18_triplets
+  >= 2`, or `uniform_runs >= 2`) **OR** when handed a `/paper-architect` Handoff
+  Block. In this mode: suppress the `Structure / density` `/paper-architect`
+  re-run advisory; honor the Handoff Block's locked source path (`*.template.md`
+  vs. rendered `.md`), `CUT_FINDINGS.md` exclusion, spelling lock, legend cap,
+  and `[AUTHOR ADVISORY]` notes; and actively run the Pass 1–2 Main-Body cadence
+  restoration checklist rather than treating low `<25w` mean sentence length as
+  a timid `SURGICAL` no-op.
 - Otherwise, if Pre-Flight triggers `Structure / density`, include a 1-line
-  advisory recommending `/paper-architect` first if the user wants structural or
-  density rebalancing.
+  advisory recommending `/paper-architect` first for structural/density
+  rebalancing.
 
 Prompt the user to confirm (skip only if they already stated scope and mode
 upfront):
-- **Direct edit** (default sections: `Abstract`, `Introduction`, `Results`, `Discussion`; note `POST_ARCHITECT_RESTORE`, first polish, or repeat run for Pass 1–2 scoping)
+- **Direct edit** (default sections: `Abstract`, `Introduction`, `Results`, `Discussion`; note `POST_ARCHITECT_RESTORE`, first polish, or repeat run)
 - **Custom section scope** (e.g., `Abstract` + `Discussion`, Body + rewritten `Methods`, or Body + optional Pass-1-only Supplement Table footnote/heading hygiene)
 - **Dry-run / report-only** (no file edits)
 
-**Only after edits are approved**, save baseline backup(s) into a **persistent** `0700` backup directory (`0600` files; survives session end and `/tmp` cleanup) plus a scratch `<run_tmp>` directory for diffs/hashes—preferring a gitignored workspace `scratch/` directory over `/tmp` so sandboxed Layer B subagents never hit `/tmp` visibility friction (print and substitute both literal absolute paths across all commands; preserve the original suffix—or omit it on extensionless files; back up every Supplement added to scope, AND copy any untouched Supplement/`REFERENCES.md` into `<backup_dir>` under a unique name *before* applying any mid-run Pass-5 typo fix):
+**Only after edits are approved**, save baseline backup(s) into a **persistent**
+private backup directory (`0700`/`0600` on POSIX; survives `/tmp` cleanup and
+works identically on Linux, macOS, and Windows) plus a workspace `scratch/`
+`<run_tmp>` directory for diffs/hashes (back up every Supplement added to scope,
+and back up any companion file before a user-approved Pass-5 fix):
 ```bash
-DRAFT_ABS=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "<draft_path>")
-DRAFT_BASE=$(basename "$DRAFT_ABS")
-DRAFT_SUF=$([[ "$DRAFT_BASE" == *.* && "$DRAFT_BASE" != .* ]] && printf '.%s' "${DRAFT_BASE##*.}" || true)
-PP_BK_ROOT="${PAPER_POLISH_BACKUP_DIR:-$HOME/.local/share/paper-polish/backups}"
-mkdir -p "$PP_BK_ROOT" && chmod 700 "$PP_BK_ROOT"
-PP_BACKUP=$(mktemp -d "$PP_BK_ROOT/$(date -u +%Y%m%dT%H%M%SZ)_${DRAFT_BASE%"$DRAFT_SUF"}.XXXXXX")
-cp "$DRAFT_ABS" "$PP_BACKUP/baseline_draft$DRAFT_SUF" && chmod 600 "$PP_BACKUP/baseline_draft$DRAFT_SUF"
-# For each edited Supplement/References (upfront or before a mid-run Pass-5 fix; preserve suffix & unique name):
-# cp "<supp_abs>" "$PP_BACKUP/baseline_supp_01<suf>" && chmod 600 "$PP_BACKUP/baseline_supp_01<suf>"
-# cp "<refs_abs>" "$PP_BACKUP/baseline_refs<suf>" && chmod 600 "$PP_BACKUP/baseline_refs<suf>"
-# Prefer a gitignored workspace scratch/ directory for sandboxed Layer B subagents; fall back to /tmp only if unavailable:
-PP_TMP_ROOT="${PAPER_POLISH_TMP_DIR:-$([ -d "$PWD/scratch" ] && echo "$PWD/scratch" || echo /tmp)}"
-mkdir -p "$PP_TMP_ROOT"
-PP_TMP=$(mktemp -d "$PP_TMP_ROOT/paper_polish.XXXXXX")
-echo "BACKUP_DIR=$PP_BACKUP" && echo "RUN_TMP=$PP_TMP"
+python3 - "<draft_path>" <<'PY'
+import datetime, os, shutil, sys, tempfile
+from pathlib import Path
+
+draft = Path(sys.argv[1]).resolve()
+bk_root = Path(os.environ.get("PAPER_POLISH_BACKUP_DIR") or (Path.home() / ".local/share/paper-polish/backups"))
+bk_root.mkdir(parents=True, exist_ok=True)
+if os.name != "nt":
+    os.chmod(bk_root, 0o700)
+ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+bk_dir = Path(tempfile.mkdtemp(prefix=f"{ts}_{draft.stem}.", dir=bk_root))
+if os.name != "nt":
+    os.chmod(bk_dir, 0o700)
+dst = bk_dir / f"baseline_draft{draft.suffix}"
+shutil.copy2(draft, dst)
+if os.name != "nt":
+    os.chmod(dst, 0o600)
+tmp_root = Path(os.environ.get("PAPER_POLISH_TMP_DIR") or (Path.cwd() / "scratch" if (Path.cwd() / "scratch").is_dir() else Path(tempfile.gettempdir())))
+tmp_root.mkdir(parents=True, exist_ok=True)
+run_tmp = Path(tempfile.mkdtemp(prefix="paper_polish.", dir=tmp_root))
+print(f"BACKUP_DIR={bk_dir}")
+print(f"RUN_TMP={run_tmp}")
+PY
 ```
+*(For each edited Supplement/References file, copy `<path>` to `<backup_dir>/baseline_supp_01<suf>` or `baseline_refs<suf>` before editing, preserving its suffix.)*
 
 ### Scientific-Register Overrides for Passes 1–2
 Apply whenever companion defaults conflict:
-- **Scope & headings:** Follow Core Scope #2–#5 (not report-only, not full-file overwrite); never rewrite `#`–`###` headings unless asked (`humanizer` §20; still log distorted/misleading `###` subheadings as `[AUTHOR ADVISORY]`). Never insert `sciwrite` `[citation]`/`[main result]` placeholders into a draft—log gaps as `[AUTHOR ADVISORY]`.
-- **Dashes, punctuation & math/code lock:** Zero prose em dashes (`—`); keep en dashes (`–`) for ranges, intervals, and equal compounds (`1–150 m`, `dose–response`), preserve Unicode minus (`−`), forbid spaced parenthetical en dashes (` – `), and never replace dashes with parentheses (`sciwrite` Pass 3 em-dash advice, `humanizer` §8). Keep `$...$`, `$$...$$`, `\(...\)`, `\[...\]`, `\begin{equation}` math spans, LaTeX commands/citations (`\cite`, `\ref`, `\eqref`, `\label`, macros), statistical symbols, and backticked identifiers immutable (GFM table `—` N/A cells exempt).
-- **Register, voice & structural preservation:** Keep non-causal phrasing (`associated with`, `linked to`, `tied to`, `correlated with`; `humanizer` §14), substantive mechanistic/falsification contrasts (`not X, but Y` / `X rather than Y`; `humanizer` §1), domain-accurate verbs (`functions as`, `represents`, `maintains`, `refers to`; `humanizer` §18), scientific predicate compounds (`humanizer` §10), database cutoff dates & data-availability caveats (`"as of [date]"`, `"not publicly available"`, `"based on available information"`; `humanizer` §23), and technical/statistical uses of words like `robust`, `gated`, `key`, or ordinary scientific transitions (`humanizer` §12—strip only stacked or inflated filler uses); formal register (no contractions/asides); never invent details.
-  - **Statistical & Retraction Provenance Lock (`humanizer` §25):** NEVER compress, smooth, or rewrite clauses naming a statistical test, clustering/variance estimator, control group, denominator, or retraction/sensitivity provenance in a way that re-binds a `*P*`-value or estimate to a different test—unless explicitly verified against `numbers.json` or the source table. Never run `humanizer` Pass 2 on archival `SUPPLEMENTARY*.md`. Still rewrite uncited draft-archaeology tells (`"earlier 10-axis PCoA gains"`, `"our honest estimate"`) into self-contained methodological comparisons.
-  - **Visual-Legend `highlighting` Carve-Out (`humanizer` §15):** NEVER replace `"highlighting"` (or similar visual-encoding participles) when it refers to an actual visual element plotted in a figure (e.g., a shaded band, colored callout, or arrow).
-  - **Stress-Position Guard (`humanizer` §13):** When pruning puffery or hype from a closing clause, NEVER flatten a deliberate end-of-sentence payoff (Stress Position) into bland, alliterative filler (e.g., `"provides practical predictive principles"`). Keep the verb concrete and the closing payoff sharp.
-  - **Narrowed Closer Shield (`humanizer` §2, §5, §13 & §24):** Do **not** cut a substantive Results/Discussion paragraph takeaway sentence (`humanizer` §2), a real scope caveat or negative-control falsification (`humanizer` §5), a grounded Discussion closing paragraph (`humanizer` §13), or a declarative Results topic sentence merely because it echoes an assertion-based subheading (`humanizer` §24)—keep substance and strip only hype/filler. **However, DO rewrite generic brochure closers** (such as `"-ing ... while guiding ..."` or `"reconciling X with Y for future engineering"` reaching past the evidence) cleanly into sharp, evidence-bounded closing sentences.
-  - **Editorial Inflation Lock:** Never tighten hedged/subgroup claims into exclusive claims (`"strongest in X"` → `"in X"`), association/variance into causal verbs (`"shapes"`), inconclusive contrasts/wide CIs into equivalence (`"parity"`, `"matched"`, `"identical"`), shared-reference contrasts into `"independent replications"`, or strip threshold polarity/units (`"1% ANI divergence"` vs `"1% ANI"`).
-  - **Override `sciwrite/references/section-guidance.md:57`:** Allow tight 1–2 sentence local mechanistic/SOTA synthesis in *Nature*/*Science* Results and full synthesis inside combined `## Results and Discussion` manuscripts.
-- **Formatting, acronyms & UK/US spelling:** Keep functional bold (`**Figure 1.**`, lead-ins, vectors; `humanizer` §19), existing Abstract acronyms and dual `Abstract` + Main-Text first-use acronym definitions (`sciwrite/SKILL.md` L328–329, overriding `summary-paragraph.md` L164–169 stripping), and existing heading casing, Markdown `---` section horizontal rules, and quotation style (`humanizer` §20–21). Never remove a Body `(ACR)` definition if untouched `Methods`, `Legends`, `Tables`, or `Supplement` use `ACR` bare. When fixing **mixed UK/US spelling** in Body prose, **always standardize Body spelling to match untouched `Methods`, `Figure Legends`, and `Supplement` (and any `verify_*.py` spelling lock)** so Body never diverges from untouched sections!
-- **Number, claim & structure lock:** Enforce Core Scope #3 (`section-guidance.md` L60/L72, `summary-paragraph.md` Step 5); treat `summary-paragraph.md` move/budget findings and `section-guidance.md` macro-structure gaps as **advisory notes** (recommending `/paper-architect`); override `humanizer` **Steps 2 & 4** (do not reorder/merge paragraphs or cut sentences if that drops claims or breaks citation/acronym/display-item order).
+- **Scope & headings:** Follow Core Scope #2–#5 (not report-only, not full-file overwrite); never rewrite `#`–`###` headings unless asked (`humanizer` §20; log distorted `###` subheadings as `[AUTHOR ADVISORY]`—never write literal `[AUTHOR ADVISORY...]` strings into manuscript prose). Never insert `sciwrite` `[citation]`/`[main result]` placeholders into a draft.
+- **Dashes, punctuation & math/code lock:** Zero prose em dashes (`—`); keep en dashes (`–`) for ranges/intervals/equal compounds, preserve Unicode minus (`−`), forbid spaced parenthetical en dashes (` – `), and never swap dashes for parentheses (`sciwrite` Pass 3, `humanizer` §8). Keep `$...$`, `$$...$$`, `\(...\)`, `\[...\]`, `\begin{equation}` math spans, LaTeX commands/citations (`\cite`, `\ref`, `\eqref`, `\label`, macros), statistical symbols, and backticked identifiers immutable (GFM table `—` N/A cells exempt).
+- **Register, voice & structural preservation:** Keep non-causal phrasing (`associated with`, `linked to`, `correlated with`; `humanizer` §14), substantive mechanistic/falsification contrasts (`not X, but Y` / `X rather than Y`; `humanizer` §1), domain-accurate verbs (`functions as`, `represents`, `maintains`; `humanizer` §18), scientific predicate compounds (`humanizer` §10), database cutoff dates & data-availability caveats (`humanizer` §23), and technical/statistical uses of `robust`/`key` or ordinary scientific transitions (`humanizer` §12—strip only stacked filler); formal register (no contractions/asides); never invent details.
+  - **Statistical & Retraction Provenance Lock (`humanizer` §25):** Never compress or rewrite clauses naming a statistical test, clustering/variance estimator, control group, denominator, or sensitivity provenance in a way that re-binds a `*P*`-value or estimate to a different test. Still rewrite uncited draft-archaeology tells (`"earlier model gains"`, `"our honest estimate"`) into self-contained methodological comparisons.
+  - **Visual-Legend `highlighting` Carve-Out (`humanizer` §15):** Never replace `"highlighting"` (or similar visual-encoding participles) when it refers to an actual plotted visual element (shaded band, colored callout, arrow).
+  - **Stress-Position Guard (`humanizer` §13):** When pruning puffery from a closing clause, never flatten a deliberate end-of-sentence payoff into bland filler; keep the verb concrete and the payoff sharp.
+  - **Narrowed Closer Shield (`humanizer` §2, §5, §13 & §24):** Keep substantive Results/Discussion paragraph takeaways, scope caveats, negative-control falsifications, grounded Discussion closers, and declarative Results topic sentences echoing subheadings (strip hype/filler only), while rewriting generic brochure closers (`"-ing ... while guiding ..."`) into sharp, evidence-bounded closing sentences.
+  - **Editorial Inflation Lock:** Never tighten hedged/subgroup claims into exclusive claims (`"strongest in X"` → `"in X"`), association/variance into causal verbs, inconclusive contrasts/wide CIs into equivalence (`"parity"`, `"matched"`, `"identical"`), shared-reference contrasts into `"independent replications"`, or strip threshold polarity/units.
+  - **Override `sciwrite/references/section-guidance.md:57`:** Allow tight 1–2 sentence local mechanistic/SOTA synthesis in *Nature*/*Science* Results and full synthesis inside combined `## Results and Discussion`.
+- **Formatting, acronyms & UK/US spelling:** Keep functional bold (`**Figure 1.**`, lead-ins, vectors; `humanizer` §19), existing Abstract acronyms and dual `Abstract` + Main-Text first-use definitions (`sciwrite` overriding `summary-paragraph.md`), and existing heading casing, Markdown `---` section rules, and quotation style (`humanizer` §20–21). Never remove a Body `(ACR)` definition if untouched sections use `ACR` bare. Spelling-lock precedence when fixing mixed UK/US spelling: **`verify_*.py` lock > `/paper-architect` Handoff Block lock > untouched `Methods`, `Figure Legends`, and `Supplement`** so Body never diverges from untouched sections.
+- **Number, claim & structure lock:** Enforce Core Scope #3; treat `summary-paragraph.md` move/budget findings and `section-guidance.md` macro-structure gaps as advisory notes (recommending `/paper-architect`); override `humanizer` **Steps 2 & 4** (do not reorder/merge paragraphs or cut sentences if that drops claims or breaks citation/acronym/display-item order).
 
 ### Pass 1 — Scientific Clarity & Consistency (`sciwrite`)
-1. If `sciwrite` is installed, read `sciwrite/SKILL.md` (if absent, apply the same six clarity checks directly: clutter, active voice/verb vitality, sentence/paragraph architecture & `>60w` splits, terminology/acronym consistency, numeric/citation consistency, and Abstract move clarity). On a **repeat run** (NOT `POST_ARCHITECT_RESTORE`), cap Pass 1 at `SURGICAL` even if Pre-Flight mean sentence length stays `> 36w`. In `SURGICAL` mode, skip `references/section-guidance.md` and `references/summary-paragraph.md` unless `Abstract` or section clarity was specifically flagged—while still honoring `summary-paragraph.md`'s Abstract exemptions (keep passive voice in background moves 1–2; skip Pass-3 sentence-length variation and paragraph-structure checks on Abstracts).
-2. Apply `sciwrite` Passes 1–5 (plus Pass 6 if `summary-paragraph.md` loaded) under Core Scope #3 (`SURGICAL`: fix concrete defects—clutter, buried predicates, passive actors, `>60w` sentences, mixed UK/US spelling aligned to untouched sections, and cross-doc terminology mismatches—without lateral rewrites).
-3. **`POST_ARCHITECT_RESTORE` Checklist (Main Body ONLY — `Abstract`, `Introduction`, `Results`, `Discussion`):** When active, explicitly execute all six restoration sweeps without mutating any number, sign, test, or claim ceiling:
-   - **Re-rhythm staccato sequences:** Merge choppy `≤14w` stubs, `≥3`-sentence `≤18w` triplets, and uniform-length 4-sentence runs into natural `20–35w` cadence without re-creating `>45w`/`>60w` walls.
-   - **Repair compression scars:** Fix dropped comparators/baselines, dangling participles (`Excluding...`, `replicating...`, `shrinking...`), broken parallelism, orphaned definite articles/antecedents, and pronoun-patch word echoes (`"virion excess. This excess"`).
-   - **Audit framing repeats & parallel triads:** Deduplicate repeated framing words/phrases and break mechanical `For...` / parallel-opener triads across `Abstract`, `Introduction`, and `Discussion`.
-   - **Upgrade colloquial compression verbs:** Replace flat/informal verbs introduced during tightening (`beat`, `hit`, `held`) with precise scientific verbs (`exceeded`, `reached`, `remained`, `retained`) matching the exact evidence tier.
-   - **Rewrite generic brochure closers:** Under the narrowed closer shield, replace generic `"-ing ... while guiding ..."` brochure closers with sharp, evidence-bounded closing sentences while preserving substantive grounded takeaways.
-   - **Cross-section Pass-5 & subheading audit:** Verify Main-Body subset labels, denominators, and estimator names against `Methods`/`Legends`/`Supplement` (catching mismatches like `96 WTA HMMs` vs `44 + 52`), and flag distorted `###` subheadings as `[AUTHOR ADVISORY]`.
-4. **Optional Supplement Tables Footnote/Heading Hygiene (Pass 1 ONLY, if requested):** Clean only table titles and footnotes (`—`, `"honest"`/`"transparent"`, `>60w` footnote splits); NEVER edit numeric/data cells, column counts, or statistical provenance clauses.
-5. Fix Pass-5 factual/numeric bugs **only** when verified against raw source data/JSONs (back up any newly touched companion file into `<backup_dir>` first and log each fix explicitly); otherwise apply Core Scope #3 (`[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`).
+1. If the `sciwrite` skill is installed in your skills directory, read its `SKILL.md` (if absent, apply the same six clarity checks directly: clutter, active voice/verb vitality, sentence/paragraph architecture & `>60w` splits, terminology/acronym consistency, numeric/citation consistency, and Abstract move clarity). On a **repeat run** (NOT `POST_ARCHITECT_RESTORE`), cap Pass 1 at `SURGICAL` even if mean sentence length stays `> 36w`. In `SURGICAL` mode, skip `section-guidance.md` and `summary-paragraph.md` unless `Abstract` or section clarity was flagged—still honoring Abstract exemptions (passive voice allowed in background moves 1–2; skip Pass-3 sentence-length/paragraph-structure checks on Abstracts).
+2. Apply `sciwrite` Passes 1–5 (plus Pass 6 if loaded) under Core Scope #3 (`SURGICAL`: concrete defects—clutter, buried predicates, passive actors, `>60w` splits, mixed UK/US spelling per precedence above, and cross-doc terminology mismatches—without lateral rewrites).
+3. **`POST_ARCHITECT_RESTORE` Checklist (Main Body ONLY — `Abstract`, `Introduction`, `Results`, `Discussion`):** When active, run all six restoration sweeps without mutating any number, sign, test, or claim ceiling:
+   - **Re-rhythm staccato sequences:** Merge choppy `≤14w` stubs, `≥3`-sentence `≤18w` triplets, and uniform 4-sentence runs into natural `20–35w` cadence without creating `>45w`/`>60w` walls.
+   - **Repair compression scars:** Fix dropped comparators/baselines, dangling participles, broken parallelism, orphaned antecedents, and pronoun-patch word echoes (`"excess. This excess"`).
+   - **Audit framing repeats & parallel triads:** Deduplicate repeated framing words/phrases and break mechanical parallel-opener triads across `Abstract`, `Introduction`, and `Discussion`.
+   - **Upgrade colloquial compression verbs:** Replace informal tightening verbs (`beat`, `hit`, `held`) with precise scientific verbs (`exceeded`, `reached`, `remained`, `retained`) matching the evidence tier.
+   - **Rewrite generic brochure closers:** Replace generic `"-ing ... while guiding ..."` closers with sharp, evidence-bounded closing sentences while keeping grounded takeaways.
+   - **Cross-section Pass-5 & subheading audit:** Verify Main-Body subset labels, denominators, and estimator names against `Methods`/`Legends`/`Supplement`, and log distorted `###` subheadings as `[AUTHOR ADVISORY]`.
+4. **Optional Supplement Tables Footnote/Heading Hygiene (Pass 1 ONLY, if requested):** Clean titles/footnotes only per Core Scope #2.
+5. **Pass-5 factual/numeric discrepancies:** Follow Core Scope #3—log `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` and **ask the user before modifying any number**, even when raw source JSON exists on disk. If the user explicitly approves reconciling a value from raw JSON, back up any newly touched companion file into `<backup_dir>` first, record the audited `{id, old, new, registry_key}` entry in `<run_tmp>/ic_resolutions.json`, and log each fix explicitly.
 
 ### Pass 2 — Natural Voice (`humanizer`)
-1. **Scope lock:** Run on **in-scope Main Body sections** (plus any explicitly requested non-archival `Methods` prose). **HARD-BAN on archival `SUPPLEMENTARY*.md`:** NEVER run `humanizer` Pass 2 on Supplementary Notes or Supplementary Tables.
-2. Skip on a **repeat run** (NOT `POST_ARCHITECT_RESTORE`) ONLY when `0` sections were newly revised by the author since the prior polish, Pre-Flight shows `0` body em/spaced-en dashes and `0` actionable regex AI tells (excluding legitimately preserved mechanistic contrasts under the overrides), AND Pass 1 made `0` edits.
-3. If `humanizer` is installed, read `humanizer/SKILL.md` (if absent, run the same anti-AI-tell sweep directly: remove prose em/spaced-en dashes, empty staging, forced triads, shallow `-ing` phrases, stock hype/filler, uncited draft-archaeology tells, and generic brochure closers) and surgically fix genuine AI tells across **in-scope non-archival sections** under all Scientific-Register Overrides above (specifically honoring the §25 Statistical & Retraction Provenance Lock, §15 Visual-Legend `highlighting` carve-out, §13 Stress-Position Guard, and narrowed closer shield): on a **first polish** or **`POST_ARCHITECT_RESTORE`**, scan all in-scope Main Body prose for non-regex structural tells even if Pre-Flight has low regex hit counts; on a **repeat run**, review newly revised sections plus flagged lines and Pass-1-touched paragraphs.
+1. **Scope lock:** Run on **in-scope Main Body sections** (plus any explicitly requested non-archival `Methods` prose). Archival `SUPPLEMENTARY*.md` remains hard-banned (Core Scope #2).
+2. Skip on a **repeat run** (NOT `POST_ARCHITECT_RESTORE`) ONLY when `0` sections were newly revised by the author since the prior polish, Pre-Flight shows `0` body em/spaced-en dashes and `0` actionable regex AI tells (excluding legitimately preserved mechanistic contrasts), AND Pass 1 made `0` edits.
+3. If the `humanizer` skill is installed in your skills directory, read its `SKILL.md` (if absent, run the same anti-AI-tell sweep directly: remove prose em/spaced-en dashes, empty staging, forced triads, shallow `-ing` phrases, stock hype/filler, uncited draft-archaeology tells, and generic brochure closers) and surgically fix genuine AI tells across in-scope non-archival sections under all Scientific-Register Overrides above: on a **first polish** or **`POST_ARCHITECT_RESTORE`**, scan all in-scope Main Body prose for non-regex structural tells even if regex hits are low; on a **repeat run**, review newly revised sections plus flagged lines and Pass-1-touched paragraphs.
 
 ### Pass 3 — Adversarial Integrity, Numeric-Invariance & Anti-Churn Review (Mandatory)
 
-If Passes 1–2 produced **zero file edits** (all files byte-identical to `<backup_dir>/baseline_*`), skip redundant Layer A/B checks, remove the unused `<backup_dir>` and `<run_tmp>`, and report clean convergence.
+If Passes 1–2 produced **zero file edits** (all files byte-identical to `<backup_dir>/baseline_*`), skip Layer A/B, remove unused `<backup_dir>` and `<run_tmp>`, and report clean convergence.
 
 #### Layer A — Deterministic Script Checks
-Snapshot SHA-256 hashes of every edited file (draft, any edited Supplements, and any Pass-5-edited `REFERENCES.md`, using absolute paths) with a bash/zsh-portable helper, then run Checks 1–2 plus any local `verify_*.py` (for `.tex` drafts, skip Markdown-only `check_integrity.py` and run `audit_numbers.py --strict-no-add` for numeric invariance—ignoring its `body_words` count on `.tex`—plus manual `\cite{}`/`\ref{}`/delimiter checks):
+Snapshot SHA-256 hashes of every edited file (draft, any edited Supplements, and any Pass-5-edited `REFERENCES.md`, using absolute paths) portably via Python, then run Checks 1–2 plus any local `verify_*.py` (for `.tex` drafts, skip Markdown-only `check_integrity.py` and run `audit_numbers.py --strict-no-add`—ignoring its `body_words` on `.tex`—plus manual `\cite{}`/`\ref{}`/delimiter checks):
 ```bash
-_sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
-_sha256 "<draft_abs>" [edited "<supp_abs>" ...] [edited "<refs_abs>"] > "<run_tmp>/layer_a.sha256"
+python3 -c 'import hashlib,pathlib,sys; print("\n".join(f"{hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()}  {p}" for p in sys.argv[1:]))' \
+  "<draft_abs>" [edited "<supp_abs>" ...] [edited "<refs_abs>"] > "<run_tmp>/layer_a.sha256"
 
-# 1. Strict zero-number-mutation lock (NEVER pass --supp here! Repeat for each modified Supplement!)
+# 1. Strict zero-number-mutation lock (NEVER pass --supp here! Repeat for each modified Supplement!
+#    Pass --ic-resolutions + --numbers-registry ONLY for user-approved raw-JSON Pass-5 fixes.)
 python3 "<paper_polish_dir>/../paper-architect/scripts/audit_numbers.py" --show-all --strict-no-add \
-  --old "<backup_dir>/baseline_draft<suf>" --new "<draft_abs>"
+  --old "<backup_dir>/baseline_draft<suf>" --new "<draft_abs>" \
+  [--ic-resolutions "<run_tmp>/ic_resolutions.json" --numbers-registry "<numbers_json>"]
 # 2. Structural, citation, cross-ref & hygiene audit (Markdown only).
 #    Whenever --old-supp is passed, mirror the FULL --supp list (backed-up baseline for modified
 #    Supplements, live path verbatim for untouched Supplements). Pass --old-refs if REFERENCES.md was
@@ -202,51 +208,34 @@ python3 "<paper_polish_dir>/../paper-architect/scripts/check_integrity.py" --sho
   --old "<backup_dir>/baseline_draft<suf>" --new "<draft_abs>" \
   [--old-supp "<backup_dir>/baseline_supp_01<suf>" --old-supp "<untouched_supp_abs>" ...] \
   [--supp "<supp_01_abs>" --supp "<untouched_supp_abs>" ...] \
-  [--old-refs "<backup_dir>/baseline_refs<suf>"] [--refs "<refs_abs>"]
+  [--old-refs "<backup_dir>/baseline_refs<suf>"] [--refs "<refs_abs>"] \
+  [--max-legend-words <N>]
 ```
-- **Check 1 gate:** Must exit `0` (`0` `unaccounted`, `0` novel `added_or_mutated`, `0` `sigfig_changes`, `0` unverified `partial_count_drops`); a non-zero exit is allowed **only** when every differing token is Layer-B-verified as either an explicitly logged raw-data-verified Pass-5 typo fix or a benign unit-spacing (`10kb` → `10 kb`) / redundant same-paragraph repeat merge with zero lost claim or context.
-- **Check 2 boundary:** Must exit `0` (`0` `BLOCKER`s—including draft `partial_dropped_tokens` when `--old-supp` is omitted—except an explicitly logged, raw-data-verified, Layer-B-confirmed Pass-5 citation/cross-ref typo fix); adjudicate all `WARNING`s (emphasis, acronyms, order, spelling, AI tells, dashes, `>60w`, and any `--old-supp` `partial_dropped_tokens`—treating `draft_zeroed=True` as a `BLOCKER` unless logged as a Pass-5 fix) in Layer B while leaving `PRE-EXISTING BASELINE ISSUES` undisturbed.
+- **Check 1 gate:** Must exit `0` (`0` `unaccounted`, `0` unwhitelisted `added_or_mutated`, `0` unwhitelisted `sigfig_changes`, `0` unverified `partial_count_drops`); a non-zero exit is allowed **only** when every differing token is Layer-B-verified as a benign unit-spacing (`10kb` → `10 kb`) or redundant same-paragraph repeat merge with zero lost claim or context.
+- **Check 2 boundary:** Must exit `0` (`0` `BLOCKER`s—including draft `partial_dropped_tokens` when `--old-supp` is omitted—except an explicitly user-approved, raw-data-verified, Layer-B-confirmed Pass-5 citation/cross-ref typo fix); adjudicate all `WARNING`s (including any `[AUTHOR ADVISORY]` prose leaks, emphasis, acronyms, order, spelling, AI tells, dashes, `>60w`, and `--old-supp` `partial_dropped_tokens`—treating `draft_zeroed=True` as a `BLOCKER`) in Layer B while leaving `PRE-EXISTING BASELINE ISSUES` undisturbed.
 - **Local `verify_*.py` on templated drafts:** If editing a `*.template.md` source while `verify_*.py` expects rendered `.md`, confirm `build.py` supports an isolated output path inside `"<run_tmp>"` before running it (never overwrite the live rendered `.md` mid-audit; if `build.py` writes in-place, log rendered-only checks as post-polish verification and remind the user to rebuild after polishing).
 
 #### Layer B — Fresh-Context Adversarial Diff Review
 Invoke a **fresh read-only subagent** (e.g. `research`; fallback: inline diff audit):
-- Generate a **concise sentence-cropped word-diff** (`~4 KB`, always inlineable—never raw `git diff -U2 --word-diff=plain`, which inflates single-line Markdown paragraphs to `>84 KB`!) for `<draft_abs>` (and each edited Supplement/References file, e.g. `supp_01.diff`, `refs.diff`):
+- Generate a **compact word-level diff** for `<draft_abs>` (and each edited Supplement/References file, e.g. `supp_01.diff`, `refs.diff`) using the shared `check_integrity.py --word-diff` helper (no raw `git diff -U2 --word-diff=plain` bloat):
 ```bash
-python3 - "<backup_dir>/baseline_draft<suf>" "<draft_abs>" > "<run_tmp>/draft.diff" <<'PY'
-import difflib, re, sys
-from pathlib import Path
-def sents(t): return [s for p in t.splitlines(True) for s in (re.split(r'(?<=[.!?])\s+(?=[A-Z0-9*"(\[])', p) if len(p) > 220 else [p])]
-def wdiff(a, b):
-    aw, bw, out = a.split(), b.split(), []
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, aw, bw).get_opcodes():
-        if tag == "equal": out.append(" ".join(aw[i1:i2]))
-        elif tag == "delete": out.append("[-" + " ".join(aw[i1:i2]) + "-]")
-        elif tag == "insert": out.append("{+" + " ".join(bw[j1:j2]) + "+}")
-        else: out.append("[-" + " ".join(aw[i1:i2]) + "-]{+" + " ".join(bw[j1:j2]) + "+}")
-    return " ".join(out)
-o, n = sents(Path(sys.argv[1]).read_text("utf-8")), sents(Path(sys.argv[2]).read_text("utf-8"))
-for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, o, n).get_opcodes():
-    if tag == "equal": continue
-    print(f"@@ sent {i1+1}..{i2} -> {j1+1}..{j2} @@")
-    if i1 > 0: print("  [prev] " + o[i1 - 1].strip())
-    print("  " + wdiff(" ".join(o[i1:i2]), " ".join(n[j1:j2])))
-    if i2 < len(o): print("  [next] " + o[i2].strip())
-PY
+python3 "<paper_polish_dir>/../paper-architect/scripts/check_integrity.py" --word-diff \
+  --old "<backup_dir>/baseline_draft<suf>" --new "<draft_abs>" > "<run_tmp>/draft.diff"
 ```
-- Always supply the workspace paths to draft, Supplement(s), refs, and provenance files alongside the sentence-cropped diff(s), verbatim Layer A outputs, and `verify_*.py` output (inline directly whenever `<= 40 KB`, else point to `<run_tmp>/{draft.diff,supp_*.diff,refs.diff,layer_a.txt,verifier.txt}` inside workspace `scratch/` so sandboxed read-only subagents can open them cleanly).
+- Always supply the workspace paths to draft, Supplement(s), refs, and provenance files alongside the word-diff(s), verbatim Layer A outputs, and `verify_*.py` output (inline directly whenever `<= 40 KB`, else point to `<run_tmp>/{draft.diff,supp_*.diff,refs.diff,layer_a.txt,verifier.txt}` inside workspace `scratch/` so sandboxed read-only subagents can open them cleanly).
 
 Audit every changed sentence/paragraph on 6 points:
 1. **Claim strength & anti-inflation:** No silent strengthening, weakening, dropped scope/caveats, hedged→exclusive or association→causal upgrades, inconclusive→equivalence (`parity`/`matched`/`identical`) edits, or dropped threshold polarity/units.
 2. **Number, sign, provenance & math/code binding:** Values, CIs, complements, thresholds, signs, units, bare *P*-values, statistical test/estimator/retraction provenance clauses (`humanizer` §25 lock), `$...$`/`$$...$$` math spans, and backticked identifiers stay identical and bound to exact cohorts/estimands/comparators.
 3. **Controls & qualifiers:** Core negative controls, `NS` flags, exclusions, limitations, and protocol tags stay intact.
-4. **Citation, cross-ref, visual-cue & panel anchors:** Every baseline citation, Supplement pointer, inline figure link/caption, literal visual-legend cue (`"highlighting"` for actual plotted bands/callouts), and baseline-cited panel letter (`a`, `b`, `c`...) defined in untouched Main/Extended Data Legends retains its coherent Main-Text anchor and order.
-5. **Terminology & Layer A warnings:** Adjudicate flagged emphasis `*`/`**`, acronyms, order, mixed spelling (matching untouched sections), and AI tells; zero domain distortion.
-6. **Cross-pass regressions, cadence & anti-churn:** No prose em dashes, spaced en dashes (` – `), AI staging, paren inflation, awkward seams, `>60w` sentences, gratuitous lateral rewrites, Stress-Position flattening into bland alliterative filler, deleted grounded Discussion closers, archival `SUPPLEMENTARY*.md` Pass-2 touches, or localized style drift.
+4. **Citation, cross-ref, visual-cue & panel anchors:** Every baseline citation, Supplement pointer, inline figure link/caption, literal visual-legend cue (`"highlighting"` for actual plotted bands/callouts), and baseline-cited panel letter defined in untouched Legends retains its coherent Main-Text anchor and order.
+5. **Terminology & Layer A warnings:** Adjudicate flagged emphasis `*`/`**`, acronyms, order, mixed spelling (per precedence lock), literal `[AUTHOR ADVISORY]` prose leaks, and AI tells; zero domain distortion.
+6. **Cross-pass regressions, cadence & anti-churn:** No prose em dashes, spaced en dashes (` – `), AI staging, paren inflation, awkward seams, `>60w` sentences, gratuitous lateral rewrites, Stress-Position flattening, deleted grounded Discussion closers, archival `SUPPLEMENTARY*.md` Pass-2 touches, or localized style drift.
 
 Require a `PASS`/`FAIL` verdict (`PASS` = `0 BLOCKER` and `0 MAJOR`; `FAIL` = `≥1 BLOCKER` or `MAJOR`) tagging **`BLOCKER`** (factual, numeric, sign, entity, claim-strength, statistical-provenance, citation/ref, math/code, archival-Supplement Pass-2, or dropped-control error), **`MAJOR`** (lost acronym, broken `*`/`**`, mixed spelling, term distortion, churn, or skill regression), or **`MINOR`**.
 
 #### Fix, Revert & Re-Verify (Max 2 Iterations)
-Before patching, verify hashes across all edited files (`if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "<run_tmp>/layer_a.sha256"; else shasum -a 256 -c "<run_tmp>/layer_a.sha256"; fi`; stop if any file changed externally). Fix every `BLOCKER`/`MAJOR` (using sentence-level reverts for churn), re-run Layer A (refreshing `layer_a.sha256`, diffs, `layer_a.txt`, and `verifier.txt`), and invoke a fresh read-only Layer B subagent (max **2 iterations**). If Iteration 2 still returns `FAIL`, revert the remaining failing hunks (or halt and escalate to the user with exact diagnostics while keeping `<run_tmp>` and `<backup_dir>` intact). Draft the Final Report **before** scratch cleanup; run `rm -rf "<run_tmp>"` **only** when Layer A, Layer B, and local verifiers are green, and **never delete `<backup_dir>`** when files were edited.
+Before patching, verify hashes across all edited files portably (`python3 -c 'import hashlib,pathlib,sys; ok=all(hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()==h for h,p in (ln.split("  ",1) for ln in pathlib.Path(sys.argv[1]).read_text().splitlines() if ln.strip())); sys.exit(0 if ok else 1)' "<run_tmp>/layer_a.sha256"`; stop if any file changed externally). Fix every `BLOCKER`/`MAJOR` (using sentence-level reverts for churn), re-run Layer A (refreshing `layer_a.sha256`, diffs, `layer_a.txt`, and `verifier.txt`), and invoke a fresh read-only Layer B subagent (max **2 iterations**). If Iteration 2 still returns `FAIL`, revert the remaining failing hunks (or halt and escalate to the user with exact diagnostics while keeping `<run_tmp>` and `<backup_dir>` intact). Draft the Final Report **before** scratch cleanup; remove `<run_tmp>` **only** when Layer A, Layer B, and local verifiers are green, and **never delete `<backup_dir>`** when files were edited.
 
 ## Final Report Format
 
@@ -254,10 +243,9 @@ One table comparing **Baseline -> Final**: chosen section scope and Pre-Flight
 pass scopes (`sciwrite` / `humanizer` / `POST_ARCHITECT_RESTORE`), body/full
 words, mean & max sentence length (`>60w` count, `% ≤20w`, choppy `≤18w`
 triplets, uniform runs), em/spaced-en dashes, AI tells, unique numeric tokens
-(must remain invariant unless logged Pass-5 fix), Layer A/B verdicts (fixes,
-reverts, Pass-5 fixes), persistent `<backup_dir>` path + exact restore command(s)
-for every modified file (`cp "<backup_dir>/baseline_draft<suf>" "<draft_abs>"`,
-plus any modified Supplement/References), any `[AUTHOR ADVISORY: INTERNAL
-CONTRADICTION]` or post-polish `build.py` rebuild reminders, and (unless already
+(invariant unless user-approved Pass-5 fix), Layer A/B verdicts (fixes, reverts,
+Pass-5 fixes), persistent `<backup_dir>` path + exact restore command(s) for
+every modified file, all `[AUTHOR ADVISORY]` and `[AUTHOR ADVISORY: INTERNAL
+CONTRADICTION]` items, any post-polish `build.py` rebuild reminders, and (unless
 locked by `/paper-architect`) any advisory recommending `/paper-architect` for
 macro-structure or density rebalancing.

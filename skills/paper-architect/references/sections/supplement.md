@@ -13,7 +13,7 @@ Never mix naming conventions within one manuscript:
 - **Supplementary Tables:** Exhaustive cohort/database ledgers, sensitivity grids, parameter catalogs.
 - **Source Data / Datasets:** Machine-readable CSV/XLSX workbooks backing figures/tables.
 
-*(Renumbering scope: `renumber_manuscript.py --renumber-supp-notes` renumbers `Supplementary Note 1..N` / `S1..SN` across H2 & H3 headings; Supplementary Tables and Figures are NOT auto-renumbered—archive into matching existing sections to preserve existing Table/Figure order.)*
+*(Renumbering scope: `renumber_manuscript.py --renumber-supp-notes` renumbers `Supplementary Note 1..N` / `S1..SN` and `Note S1..SN` across H2 & H3 headings; Supplementary Tables and Figures are NOT auto-renumbered—archive into matching existing sections to preserve existing Table/Figure order.)*
 
 ## 2. Anatomy, Transfer Landing, Full-Supplement Audits & Hygiene
 - **Informative scientific headings** (flat `## Supplementary Note K` or grouped `## Supplementary Notes` → `### Supplementary Note SK`):
@@ -25,7 +25,7 @@ Never mix naming conventions within one manuscript:
   - **Never append onto `>300w` prose walls:** If a target paragraph or bullet already exceeds `300w` (or would exceed `300w` after landing), **split it at natural topic breaks** or land the transferred statistics in a structured table row or `≤120w` indexed bullet instead.
 - **Full-Supplement Stale-Panel Scan, Panel-Letter Alignment & Guide Verification:**
   - **Scan ALL Supplement Tables and Notes (not only newly edited sections)** for stale Main/Extended Data panel references, outdated Results section titles, or conflicting values (logging unresolved conflicts as `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`).
-  - **Exact Note-to-Main-Figure panel-letter match:** Explicitly verify that Supplementary Note subsection labels and panel letters match finalized Main Figure panel letters 1-to-1 (preventing reversed mappings such as a Note calling mosaic switching `3c` and envelope comparisons `3d` when Fig. 3c–d are opposite).
+  - **Exact Note-to-Main-Figure panel-letter match:** Explicitly verify that Supplementary Note subsection labels and panel letters match finalized Main Figure panel letters 1-to-1 (preventing reversed mappings such as a Note calling analysis X panel `3c` and analysis Y panel `3d` when Fig. 3c–d are opposite).
   - **Supplement Guide / TOC finalized last (`08_supp_*_00_preamble.md`):** Update the Supplement Guide and TOC **last** in Wave 2 so every finalized Results section (with its final heading) is explicitly linked to all supporting Supplementary Tables and Notes.
 - **Table hygiene:** Keep every numeric table cell verbatim, preserve exact GFM column counts, keep units in headers, and define abbreviations in footnotes. *(Note: archival `SUPPLEMENTARY*.md` is hard-banned from `/paper-polish` `humanizer` Pass 2 so statistical provenance clauses remain pristine.)*
 - **Promotions, Cuts & Restores (`supp-curator`, Phase 1):** Default to **`copy_promote`** for Supplement → Main promotions (retaining full Supplement provenance); flag weak/redundant SI analyses eligible for Gate-2 **`cut_to_archive`**; if pre-existing `10_archive_*.md` (`CUT_FINDINGS.md`) is loaded, scan it for saved findings ready to restore (`promote_to_main` / `move`).

@@ -60,11 +60,17 @@ jobs:
                   shutil.copy2(src / name, tdir / name)
               d_old = tdir / "old.md"
               d_new = tdir / "new.md"
-              d_old.write_text("# T\n\n## Results\n\nAccuracy was 84.2 ± 1.3% (Fig. 1) [1].\n\n## References\n\n1. Alpha, A. Study. Nature 600, 1-5 (2024).\n", encoding="utf-8")
-              d_new.write_text("# T\n\n## Results\n\nAccuracy reached 84.2% ± 1.3% (Fig. 1) [1].\n\n## References\n\n1. Alpha, A. Study. Nature 600, 1-5 (2024).\n", encoding="utf-8")
+              d_sec = tdir / "sec.md"
+              d_old.write_text("# T\n\n## Results\n\nAccuracy was 84.2 ± 1.3% (Fig. 1) [1].\n\n## Figure Legends\n\n**Fig. 1 | Overview.** " + ("word " * 280) + "Done.\n\n## References\n\n1. Alpha, A. Study. Nature 600, 1-5 (2024).\n", encoding="utf-8")
+              d_new.write_text("# T\n\n## Results\n\nAccuracy reached 84.2% ± 1.3% (Fig. 1) [1].\n\n## Figure Legends\n\n**Fig. 1 | Overview.** " + ("word " * 280) + "Done.\n\n## References\n\n1. Alpha, A. Study. Nature 600, 1-5 (2024).\n", encoding="utf-8")
+              d_sec.write_text("**Fig. 1 | Overview.** " + ("word " * 310) + "Done.\n", encoding="utf-8")
               for cmd in (
-                  [sys.executable, str(tdir / "audit_numbers.py"), "--strict-architect", "--old", str(d_old), "--new", str(d_new)],
-                  [sys.executable, str(tdir / "check_integrity.py"), "--old", str(d_old), "--new", str(d_new)],
+                  [sys.executable, str(tdir / "audit_numbers.py"), "--show-all", "--strict-architect", "--old", str(d_old), "--new", str(d_new)],
+                  [sys.executable, str(tdir / "audit_numbers.py"), "--show-all", "--strict-no-add", "--old", str(d_old), "--new", str(d_new)],
+                  [sys.executable, str(tdir / "check_integrity.py"), "--preflight", "--show-all", "--new", str(d_old)],
+                  [sys.executable, str(tdir / "check_integrity.py"), "--section-check", "--max-legend-words", "350", "--new", str(d_sec)],
+                  [sys.executable, str(tdir / "check_integrity.py"), "--word-diff", "--old", str(d_old), "--new", str(d_new)],
+                  [sys.executable, str(tdir / "check_integrity.py"), "--old", str(d_old), "--new", str(d_new), "--max-legend-words", "350"],
               ):
                   r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                   assert r.returncode == 0, f"Standalone execution failed ({cmd[1]}): {r.stdout}\n{r.stderr}"
@@ -74,25 +80,56 @@ jobs:
         if: matrix.os == 'windows-latest'
         shell: python
         run: |
-          import os, subprocess, sys, tempfile
+          import json, os, subprocess, sys, tempfile
           from pathlib import Path
           env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
           sdir = Path("skills/paper-architect/scripts")
           with tempfile.TemporaryDirectory() as td:
               tdir = Path(td)
               draft = tdir / "draft.md"
-              draft.write_text("# Phage α–β study\n\n## Results\n\n### Core\n\nScore ρ = 0.91 (−0.84, P = 10⁻¹²) [2] and [1].\n\n## References\n\n1. A.\n2. B.\n", encoding="utf-8")
+              draft_new = tdir / "draft_new.md"
+              figspec = tdir / "FIGURE_SPEC.md"
+              reg = tdir / "numbers.json"
+              ic = tdir / "ic.json"
+              leg280 = "**Fig. 1 | α–β overview.** " + ("panel " * 280) + "End.\n"
+              draft.write_text(
+                  "# Study α–β\n\n## Results\n\n### Core\n\n"
+                  "First paragraph score ρ = 0.91 (−0.84, P = 10⁻¹²) [2] and [1].\n\n"
+                  "Second core paragraph confirms robustness across cohorts (n = 48) [1].\n\n"
+                  "Third tangent paragraph with sensitivity 0.77 (n = 12) [1].\n\n"
+                  "## Figure Legends\n\n" + leg280 +
+                  "\n## References\n\n1. A.\n2. B.\n",
+                  encoding="utf-8",
+              )
+              draft_new.write_text(
+                  "# Study α–β\n\n## Results\n\n### Core\n\n"
+                  "First paragraph score ρ = 0.92 (−0.84, P = 10⁻¹²) [2] and [1].\n\n"
+                  "Second core paragraph confirms robustness across cohorts (n = 48) [1].\n\n"
+                  "Third tangent paragraph with sensitivity 0.77 (n = 12) [1].\n\n"
+                  "## Figure Legends\n\n" + leg280 +
+                  "\n## References\n\n1. A.\n2. B.\n",
+                  encoding="utf-8",
+              )
+              figspec.write_text("### Fig. 1 | α–β overview\n- **1a**: Score 0.91.\n", encoding="utf-8")
+              reg.write_text(json.dumps({"core": {"old": 0.91, "new": 0.92}}), encoding="utf-8")
+              ic.write_text(json.dumps([{"id": "IC-1", "registry_key": "core.new", "old": "0.91", "new": "0.92"}]), encoding="utf-8")
               run_dir = tdir / "run"
               for cmd in (
-                  [sys.executable, str(sdir / "split_manuscript.py"), "--draft", str(draft), "--out", str(run_dir)],
+                  [sys.executable, str(sdir / "split_manuscript.py"), "--draft", str(draft), "--figure-spec", str(figspec), "--out", str(run_dir)],
                   [sys.executable, str(sdir / "manifest_ops.py"), "add-section", "--run-dir", str(run_dir), "--source", "draft", "--id", "results_02", "--role", "results", "--heading", "Secondary α–β"],
-                  [sys.executable, str(sdir / "transfer_ledger.py"), "propose", "--run-dir", str(run_dir), "--id", "T01", "--kind", "move", "--from", "results_01", "--to", "results_02", "--summary", "Move α–β score", "--excerpt", "Score ρ = 0.91 (−0.84)."],
+                  [sys.executable, str(sdir / "transfer_ledger.py"), "demote-paragraph", "--run-dir", str(run_dir), "--id", "T01", "--from", "results_01", "--to", "results_02", "--paragraph", "3", "--kind", "move", "--summary", "Move α–β tangent"],
+                  [sys.executable, str(sdir / "transfer_ledger.py"), "decide", "--run-dir", str(run_dir), "--id", "T01", "--status", "approved"],
+                  [sys.executable, str(sdir / "transfer_ledger.py"), "execute-demotion", "--run-dir", str(run_dir), "--id", "T01", "--agent", "results-1"],
                   [sys.executable, str(sdir / "transfer_ledger.py"), "render", "--run-dir", str(run_dir)],
+                  [sys.executable, str(sdir / "manifest_ops.py"), "split-section", "--run-dir", str(run_dir), "--id", "results_01", "--new-id", "results_01b", "--heading", "Split α–β", "--after-paragraph", "1"],
+                  [sys.executable, str(sdir / "manifest_ops.py"), "merge-sections", "--run-dir", str(run_dir), "--into", "results_01", "--from", "results_01b", "--keep-subheadings"],
                   [sys.executable, str(sdir / "assemble_manuscript.py"), "--run-dir", str(run_dir)],
-                  [sys.executable, str(sdir / "renumber_manuscript.py"), "--draft", str(draft), "--renumber-citations", "--dry-run"],
+                  [sys.executable, str(sdir / "renumber_manuscript.py"), "--draft", str(draft), "--allow-no-supp-file", "--renumber-citations", "--dry-run"],
                   [sys.executable, str(sdir / "passport.py"), "status", "--run-dir", str(run_dir)],
-                  [sys.executable, str(sdir / "audit_numbers.py"), "--old", str(draft), "--new", str(draft)],
-                  [sys.executable, str(sdir / "check_integrity.py"), "--old", str(draft), "--new", str(draft)],
+                  [sys.executable, str(sdir / "audit_numbers.py"), "--show-all", "--old", str(draft), "--new", str(draft_new), "--figure-spec", str(figspec), "--ic-resolutions", str(ic), "--numbers-registry", str(reg)],
+                  [sys.executable, str(sdir / "check_integrity.py"), "--preflight", "--show-all", "--new", str(draft)],
+                  [sys.executable, str(sdir / "check_integrity.py"), "--word-diff", "--old", str(draft), "--new", str(draft_new)],
+                  [sys.executable, str(sdir / "check_integrity.py"), "--show-all", "--old", str(draft), "--new", str(draft)],
               ):
                   r = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                   assert r.returncode == 0, f"Windows no-PYTHONUTF8 smoke failed ({cmd[1]}): {r.stdout}\n{r.stderr}"

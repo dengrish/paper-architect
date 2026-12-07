@@ -56,6 +56,26 @@ def strip_closing_atx(text: str) -> str:
     return re.sub(r"(?:[ \t]+#+)?[ \t]*$", "", text.strip())
 
 
+def detect_eol(text: str) -> str:
+    """Return CRLF if present in `text`, else LF."""
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+ED_XREF_NORM_RE = re.compile(r"\bED\s+(Figs?\.?|Figures?|Tables?)\b")
+
+# Inline figure/table caption opening lines (bold/italic `**Fig. 1 | ...**`, `**Extended Data Fig. 2.**`, `**Fig. 1 - ...**`)
+INLINE_CAPTION_LINE_RE = re.compile(
+    r"^(?:\*{1,3}|_{1,3})\s*(?:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supporting\s+|Supp\.?\s*)?"
+    r"(?:Figure|Fig\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,3}|_{1,3})?(?:\s*[.:|—–]|\s+-\s+)",
+    re.IGNORECASE,
+)
+
+
+def normalize_ed_xrefs(text: str) -> str:
+    """Normalize shorthand `ED Fig.` / `ED Table` to canonical `Extended Data ...`."""
+    return ED_XREF_NORM_RE.sub(r"Extended Data \1", text)
+
+
 def write_utf8_exact(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(text.encode("utf-8"))
@@ -200,44 +220,42 @@ def yaml_frontmatter_end_line(lines: list[str]) -> int:
     return 0
 
 
-def _strip_line_html_comments(
+def find_line_html_comment_spans(
     line_no_eol: str,
     in_comment: bool,
-) -> tuple[str, bool]:
+) -> tuple[list[tuple[int, int]], bool]:
     """
-    Strip HTML comment segments on one line in a single left-to-right pass over raw indices
+    Find `(start, end)` character spans of HTML comments on one line in a single left-to-right pass
     (respecting CommonMark inline code spans without letting unmatched backticks inside comments
-    corrupt comment boundaries or offset slices). Returns `(remaining_text, new_in_comment)`.
+    corrupt comment boundaries). Returns `(spans, new_in_comment)`.
     """
     if in_comment:
         end_i = line_no_eol.find("-->")
         if end_i == -1:
-            return "", True
-        rest = line_no_eol[end_i + 3 :]
+            return ([(0, len(line_no_eol))] if line_no_eol else []), True
+        close_end = end_i + 3
+        rest = line_no_eol[close_end:]
         if "<!--" not in rest:
-            return rest.lstrip(" \t"), False
-        rem, cur = _strip_line_html_comments(rest, False)
-        return rem.lstrip(" \t"), cur
+            return [(0, close_end)], False
+        rest_spans, cur = find_line_html_comment_spans(rest, False)
+        return [(0, close_end)] + [(a + close_end, b + close_end) for a, b in rest_spans], cur
 
     if "<!--" not in line_no_eol:
-        return line_no_eol, False
+        return [], False
 
-    started_with_comment = line_no_eol.lstrip(" \t").startswith("<!--")
-    out: list[str] = []
-    seg_start = 0
+    spans: list[tuple[int, int]] = []
     i = 0
     n = len(line_no_eol)
     no_close_lens: set[int] = set()
 
     while i < n:
         if line_no_eol.startswith("<!--", i):
-            out.append(line_no_eol[seg_start:i])
             end_i = line_no_eol.find("-->", i + 4)
             if end_i == -1:
-                joined = "".join(out)
-                return (joined.lstrip(" \t") if started_with_comment else joined), True
+                spans.append((i, n))
+                return spans, True
+            spans.append((i, end_i + 3))
             i = end_i + 3
-            seg_start = i
             continue
 
         if line_no_eol[i] == "`":
@@ -278,11 +296,29 @@ def _strip_line_html_comments(
 
         i += 1
 
-    out.append(line_no_eol[seg_start:])
+    return spans, False
+
+
+def _strip_line_html_comments(
+    line_no_eol: str,
+    in_comment: bool,
+) -> tuple[str, bool]:
+    """Strip HTML comment segments on one line using `find_line_html_comment_spans`."""
+    spans, new_in_comment = find_line_html_comment_spans(line_no_eol, in_comment)
+    if not spans:
+        return line_no_eol, new_in_comment
+    out: list[str] = []
+    pos = 0
+    for a, b in spans:
+        if a > pos:
+            out.append(line_no_eol[pos:a])
+        pos = b
+    if pos < len(line_no_eol):
+        out.append(line_no_eol[pos:])
     joined = "".join(out)
-    if started_with_comment:
+    if in_comment or line_no_eol.lstrip(" \t").startswith("<!--"):
         joined = joined.lstrip(" \t")
-    return joined, False
+    return joined, new_in_comment
 
 
 def iter_markdown_lines(

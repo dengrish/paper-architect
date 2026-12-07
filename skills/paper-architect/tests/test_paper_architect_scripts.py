@@ -350,14 +350,25 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
             shutil.copy2(PA_SCRIPTS / name, iso_dir / name)
         iso_old = iso_dir / "old.md"
         iso_new = iso_dir / "new.md"
+        iso_sec = iso_dir / "sec.md"
         iso_sample = "# T\n\n## Results\n\nAccuracy reached 84.2% (n = 120) [1].\n\n## References\n\n1. Alpha (2024).\n"
         iso_old.write_text(iso_sample, encoding="utf-8")
-        iso_new.write_text(iso_sample, encoding="utf-8")
+        iso_new.write_text(iso_sample.replace("reached", "was"), encoding="utf-8")
+        iso_sec.write_text("**Fig. 1 | Overview.** " + ("word " * 310) + "Done.\n", encoding="utf-8")
         for name in ("audit_numbers.py", "check_integrity.py"):
             r_iso = run_subproc(iso_dir / name, "--help")
             self.assertEqual(r_iso.returncode, 0, msg=f"Standalone {name} --help failed: {r_iso.stderr}")
             r_iso_run = run_subproc(iso_dir / name, "--old", str(iso_old), "--new", str(iso_new))
             self.assertEqual(r_iso_run.returncode, 0, msg=f"Standalone {name} run failed:\n{r_iso_run.stdout}\n{r_iso_run.stderr}")
+        # Also test /paper-polish & v1.6.0 standalone CLI modes without _pa_shared.py
+        for iso_cmd in (
+            (iso_dir / "audit_numbers.py", "--show-all", "--strict-no-add", "--old", str(iso_old), "--new", str(iso_new)),
+            (iso_dir / "check_integrity.py", "--preflight", "--show-all", "--new", str(iso_old)),
+            (iso_dir / "check_integrity.py", "--section-check", "--max-legend-words", "350", "--new", str(iso_sec)),
+            (iso_dir / "check_integrity.py", "--word-diff", "--old", str(iso_old), "--new", str(iso_new)),
+        ):
+            r_iso2 = run_subproc(iso_cmd[0], *iso_cmd[1:])
+            self.assertEqual(r_iso2.returncode, 0, msg=f"Standalone mode failed ({iso_cmd}):\n{r_iso2.stdout}\n{r_iso2.stderr}")
         # Smoke-test all 8 CLI entrypoints via real subprocess --help
         for cli_name in (
             "split_manuscript.py", "assemble_manuscript.py", "manifest_ops.py",
@@ -399,8 +410,15 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
         self.assertIn("--old-supp", pp_skill_txt)
         self.assertIn("--strict-no-add", pp_skill_txt)
         self.assertIn("BACKUP_DIR=", pp_skill_txt)
+        self.assertIn("PAPER_POLISH_BACKUP_DIR", pp_skill_txt)
+        self.assertIn("CUT_FINDINGS.md", pp_skill_txt)
+        self.assertIn("--ic-resolutions", pp_skill_txt)
+        self.assertIn("--max-legend-words", pp_skill_txt)
+        self.assertIn("--word-diff", pp_skill_txt)
         self.assertIn("../paper-architect/scripts/check_integrity.py", pp_skill_txt)
         self.assertIn("../paper-architect/scripts/audit_numbers.py", pp_skill_txt)
+        self.assertTrue((PP_SKILL_DIR / "../paper-architect/scripts/audit_numbers.py").resolve().is_file())
+        self.assertTrue((PP_SKILL_DIR / "../paper-architect/scripts/check_integrity.py").resolve().is_file())
         self.assertNotIn("<paper_polish_dir>/scripts/", pp_skill_txt)
         for md_p in all_md_files:
             self.assertNotIn("~/.gemini/config/skills/paper-polish", md_p.read_text(encoding="utf-8"), msg=f"Stale paper-polish path in {md_p}")
@@ -449,6 +467,18 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
         ):
             r_sub = run_py(PA_SCRIPTS / cli_name, subcmd, "--help")
             self.assertEqual(r_sub.returncode, 0, msg=f"{cli_name} {subcmd} --help failed: {r_sub.stderr}")
+
+        # v1.6.0 metadata, flag, and handoff doc sync checks
+        self.assertEqual(plugin_meta["version"], "1.6.0")
+        self.assertLessEqual(len(plugin_meta["description"]), 260)
+        fig_leg_txt = (PA_REFS / "sections/figure_legends.md").read_text(encoding="utf-8")
+        for tok in ("--max-legend-words", "--word-diff", "KEEP"):
+            self.assertIn(tok, skill_txt, msg=f"Missing v1.6.0 token {tok!r} in SKILL.md")
+            self.assertIn(tok, ep_txt, msg=f"Missing v1.6.0 token {tok!r} in editorial_protocol.md")
+        self.assertIn("--max-legend-words", fig_leg_txt)
+        self.assertIn("--allow-no-supp-file", skill_txt)
+        self.assertNotIn("or review `phase3_word_diff.md` composite baseline", ep_txt)
+        self.assertNotIn("references/editorial_protocol.md` §4", readme_txt)
 
 
 class TestSplitter(_BasePaperArchitectTest):
@@ -829,6 +859,91 @@ class TestSplitter(_BasePaperArchitectTest):
             self.assertEqual(s.get("lock_mode"), "locked")
         map_locked = (run_locked / "context" / "manuscript_map.md").read_text(encoding="utf-8")
         self.assertNotIn("Backmatter lock (`backmatter_lock`)", map_locked)
+
+    def test_v16_splitter_ed_pairing_lists_headings_and_map(self) -> None:
+        import split_manuscript as sm
+
+        # 1. ED Fig. normalization + HTML-comment exclusion in figure pairing, combined Results & Discussion,
+        #    Materials & Methods, Main Figures, and unheaded Intro words in manuscript_map.md
+        d = self.tmp / "v16_split.md"
+        fs = self.tmp / "v16_figspec.md"
+        d.write_text(
+            "# Study Title\n\n"
+            "## Abstract\n\n"
+            "Short summary sentence here.\n\n"
+            "Unheaded introduction paragraph has ten words across this line here.\n\n"
+            "## Results & Discussion\n\n"
+            "### First finding\n\n"
+            "Core result cites ED Fig. 1a and Fig. 1a.\n"
+            "<!-- Fig. 2a Fig. 2b Fig. 2c commented out must not count -->\n\n"
+            "### Second finding\n\n"
+            "Secondary finding cites Fig. 2a.\n\n"
+            "## Materials & Methods\n\n"
+            "Pipeline details.\n\n"
+            "## Main Figures\n\n"
+            "**Fig. 1 | First figure.** Panel a.\n\n"
+            "**Fig. 2 | Second figure.** Panel a.\n\n"
+            "**Extended Data Fig. 1 | Extra plot.** Panel a.\n\n"
+            "## Data availability\n\n"
+            "Code is archived.\n",
+            encoding="utf-8",
+        )
+        fs.write_text(
+            "### **Fig. 1** | First figure\n- Panel a.\n\n"
+            "#### **Extended Data Fig. 1** | Extra plot\n- Panel a.\n",
+            encoding="utf-8",
+        )
+        run_d = self.tmp / "v16_split_run"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(d), "--figure-spec", str(fs), "--out", str(run_d))
+        m = self.load_manifest(run_d)
+        self.assertTrue(m["layout_flags"]["combined_results_discussion"])
+        self.assertTrue(m["layout_flags"]["has_unheaded_intro"])
+        roles_by_heading = {s["heading"]: s["role"] for s in m["sections"]}
+        self.assertEqual(roles_by_heading.get("Materials & Methods"), "methods")
+        self.assertEqual(roles_by_heading.get("First finding"), "results")
+        # Fig. 1 and ED Fig. 1 owned by results_01; Fig. 2 owned by results_02 (HTML comment did NOT steal Fig. 2!)
+        r1 = next(s for s in m["sections"] if s["heading"] == "First finding")
+        r2 = next(s for s in m["sections"] if s["heading"] == "Second finding")
+        leg_roles = ("figure_legends_main", "figure_legends_ed")
+        leg1 = next(s["id"] for s in m["sections"] if s["role"] in leg_roles and "Fig. 1" in s["heading"] and "Extended" not in s["heading"])
+        leg2 = next(s["id"] for s in m["sections"] if s["role"] in leg_roles and "Fig. 2" in s["heading"])
+        ed1 = next(s["id"] for s in m["sections"] if s["role"] in leg_roles and "Extended Data Fig. 1" in s["heading"])
+        self.assertIn(leg1, m["figure_pairing"][r1["id"]]["owned_legend_sections"])
+        self.assertIn(ed1, m["figure_pairing"][r1["id"]]["owned_legend_sections"])
+        self.assertIn(leg2, m["figure_pairing"][r2["id"]]["owned_legend_sections"])
+        self.assertEqual(m["unassigned_legends"], [])
+        # FIGURE_SPEC bold-heading slicing
+        self.assertTrue((run_d / "context/figure_spec_fig_1.md").is_file())
+        self.assertTrue((run_d / "context/figure_spec_extended_data_fig_1.md").is_file())
+        # manuscript_map includes unheaded intro words in Main body total
+        map_txt = (run_d / "context/manuscript_map.md").read_text(encoding="utf-8")
+        abs_sec = next(s for s in m["sections"] if s["role"] == "abstract")
+        unheaded_w = abs_sec["metrics"]["unheaded_intro_words"]
+        self.assertGreater(unheaded_w, 0)
+        res_w = sum(s["metrics"]["words"] for s in m["sections"] if s["role"] == "results")
+        self.assertIn(f"{res_w + unheaded_w:,}", map_txt)
+
+        # 2. Discussion fallback legend pairing when Results does not cite a figure
+        d2 = self.tmp / "v16_disc_pair.md"
+        d2.write_text(
+            "# T\n\n## Results\n\n### Core\n\nOnly Fig. 1 is here.\n\n"
+            "## Discussion\n\nSynthesis model is summarized in Fig. 2.\n\n"
+            "## Figure Legends\n\n**Fig. 1 | Core.** Panel a.\n\n**Fig. 2 | Model.** Schematic.\n",
+            encoding="utf-8",
+        )
+        run_d2 = self.tmp / "v16_disc_pair_run"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(d2), "--out", str(run_d2))
+        m2 = self.load_manifest(run_d2)
+        disc_sec = next(s for s in m2["sections"] if s["role"] == "discussion")
+        leg2_id = next(s["id"] for s in m2["sections"] if s["role"] in leg_roles and "Fig. 2" in s["heading"])
+        self.assertIn(leg2_id, m2["figure_pairing"][disc_sec["id"]]["owned_legend_sections"])
+        self.assertEqual(m2["unassigned_legends"], [])
+
+        # 3. raw_prose_stats: wrapped list item stays joined as 1 sentence (no premature flush!)
+        list_md = "Intro paragraph.\n\n- Bullet one wrapped\n  onto second line.\n- Bullet two.\n"
+        stats_list = sm.raw_prose_stats(list_md)
+        self.assertEqual(stats_list["sentences"], 3)
+        self.assertEqual(stats_list["max_sentence_words"], 6)
 
 
 class TestTransferLedger(_BasePaperArchitectTest):
@@ -1414,6 +1529,75 @@ class TestTransferLedger(_BasePaperArchitectTest):
         self.assertNotIn(b"71.2%", raw_after)
         self.assertIn(b"70.1%", raw_after)
         self.assertIn(b"72.3%", raw_after)
+
+    def test_v16_transfer_ledger_guards_acronyms_captions_and_backmatter(self) -> None:
+        # 1. Destructive transfer from editable=False source (locked table) rejected; copy_promote allowed
+        d = self.tmp / "v16_tl.md"
+        s = self.tmp / "v16_tl_supp.md"
+        d.write_text(
+            "# T\n\n## Results\n\n### Main finding\n\n"
+            "![Fig. 1](fig1.png)\n\n"
+            "**Fig. 1 | Wrapped inline caption\ncontinuing across two lines with Fig. 1 reference.**\n\n"
+            "First real body paragraph reports CI and OR for DNA/RNA accuracy (84.2%, SD = 1.1) in Fig. 1a [1].\n\n"
+            "Second body paragraph reports stable recall (91.0%) [1].\n\n"
+            "## Main Tables\n\n"
+            "| Metric | Value |\n|---|---|\n| AUROC | 0.91 |\n\n"
+            "## Data availability\n\n"
+            "Data are available at repository X.\n\n"
+            "## References\n\n1. Alpha (2024).\n",
+            encoding="utf-8",
+        )
+        s.write_text("# SI\n\n## Supplementary Note 1 | Archive\n\nExisting note.\n", encoding="utf-8")
+        run_d = self.tmp / "v16_tl_run"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(d), "--supp", str(s), "--out", str(run_d))
+        m = self.load_manifest(run_d)
+        tbl_id = next(x["id"] for x in m["sections"] if x["role"] == "tables")
+        res_id = next(x["id"] for x in m["sections"] if x["role"] == "results")
+        supp_id = next(x["id"] for x in m["sections"] if x["role"] == "supplement")
+        bm_id = next(x["id"] for x in m["sections"] if x["role"] == "backmatter")
+
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_d), "--id", "T_LOCK_FAIL", "--kind", "move",
+            "--from", tbl_id, "--to", supp_id, "--summary", "Illegal move from locked table",
+            "--excerpt", "| AUROC | 0.91 |",
+            expect_in=("editable", "copy_promote", "read-only"),
+        )
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_d), "--id", "T_COPY_OK", "--kind", "copy_promote",
+            "--from", tbl_id, "--to", res_id, "--summary", "Allowed copy_promote from table",
+            "--excerpt", "| AUROC | 0.91 |",
+        )
+
+        # 2. demote-paragraph skips ![Fig. 1] and wrapped inline caption so --paragraph 1 hits real body ¶1,
+        #    detects Fig. 1 as sole_display_anchor (not masked by inline caption/image!), AND skips CI/OR/SD/DNA/RNA
+        r_dp = self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph", "--json",
+            "--run-dir", str(run_d), "--id", "T_DP1", "--from", res_id, "--to", supp_id,
+            "--paragraph", "1", "--summary", "Demote first prose paragraph",
+        )
+        dp = json.loads(r_dp.stdout)
+        led_dp = json.loads((run_d / "transfer_ledger.json").read_text(encoding="utf-8"))
+        t_dp = next(t for t in led_dp["transfers"] if t["id"] == "T_DP1")
+        self.assertIn("First real body paragraph", t_dp["verbatim_excerpt"])
+        rip = dp["ripples"]
+        self.assertIn("Fig. 1", rip["sole_display_anchors"], msg=f"Inline caption/image masked sole display anchor: {rip}")
+        for short_skip in ("CI", "OR", "SD", "DNA", "RNA"):
+            self.assertNotIn(short_skip, rip.get("orphaned_acronyms", []))
+
+        # 3. settle-unchanged covers backmatter role (Wave 2 pending transfer reported!)
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_d), "--id", "T_COPY_OK", "--status", "rejected")
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_d), "--id", "T_DP1", "--status", "rejected")
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_d), "--id", "T_BM", "--kind", "move",
+            "--from", res_id, "--to", bm_id, "--summary", "Move repo accession note to backmatter",
+            "--excerpt", "Second body paragraph reports stable recall (91.0%) [1].",
+        )
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_d), "--id", "T_BM", "--status", "approved")
+        r_su = self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "settle-unchanged", "--run-dir", str(run_d))
+        self.assertIn(bm_id, r_su.stdout)
 
 
 class TestAssemblerAndBackup(_BasePaperArchitectTest):
@@ -2023,6 +2207,120 @@ class TestAssemblerAndBackup(_BasePaperArchitectTest):
         self.assertIn("(merged from: results_02)", v_p3)
         self.assertIn("# Merged verbatim (no textual delta)", v_p3)
 
+    def test_v16_assembler_porcelain_diff_companion_sync_and_rollback(self) -> None:
+        import assemble_manuscript as am
+        import _pa_shared as ps
+
+        # 1. Porcelain word-diff handles negative CIs `[-0.12, 0.02]` cleanly without mangling brackets
+        old_ci_f = self.tmp / "ci_old.md"
+        new_ci_f = self.tmp / "ci_new.md"
+        old_ci_f.write_text("Effect was -0.05 (95% CI [-0.12, 0.02]) across cohorts.\n", encoding="utf-8")
+        new_ci_f.write_text("Effect was -0.04 (95% CI [-0.11, 0.03]) across cohorts.\n", encoding="utf-8")
+        wd = am._compact_word_diff(old_ci_f, new_ci_f, "old", "new")
+        self.assertIn("[-0.12,", wd)
+        self.assertIn("[-0.11,", wd)
+
+        # 2. Companion title sync: shortened title, dual-italic `*E. coli* and *K. pneumoniae*`,
+        #    trailing italic `*E. coli***`, `.`/`-` bullet separators, and UTF-8 BOM on line 0
+        d = self.tmp / "v16_comp_draft.md"
+        fs = self.tmp / "v16_comp_figspec.md"
+        cl = self.tmp / "v16_comp_cover.md"
+        d.write_text(
+            "# T\n\n## Results\n\n### Core\n\n"
+            "First paragraph text (Fig. 1a).\n\n"
+            "Second paragraph text (Fig. 2a; Extended Data Fig. 1a).\n\n"
+            "## Figure Legends\n\n"
+            "**Fig. 1 | Very long initial figure title with extra clauses.** Panel a.\n\n"
+            "**Fig. 2 | Comparison of *E. coli* and *K. pneumoniae* isolates.** Panel a.\n\n"
+            "**Extended Data Fig. 1 | Original long ED title for *E. coli***\nPanel a.\n",
+            encoding="utf-8",
+        )
+        fs.write_bytes(
+            (
+                "\ufeff### Fig. 1 | Very long initial figure title with extra clauses (panel a)\n"
+                "- **1a**: Plot.\n\n"
+                "### Fig. 2 | Comparison of *E. coli* and *K. pneumoniae* isolates\n"
+                "- **2a**: Plot.\n\n"
+                "- **ED Fig. 1 | Original long ED title for *E. coli*.** Panel a.\n"
+            ).encode("utf-8")
+        )
+        cl.write_text(
+            "Dear Editor,\n\nFig. 1 (Very long initial figure title with extra clauses) shows our main result.\n",
+            encoding="utf-8",
+        )
+        run_d = self.tmp / "v16_comp_run"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(d), "--figure-spec", str(fs), "--out", str(run_d),
+        )
+        # Split results_01 so we also verify post-split REVISION_DIFF.md parent delta!
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "split-section",
+            "--run-dir", str(run_d), "--id", "results_01", "--new-id", "results_02",
+            "--heading", "Second part", "--after-paragraph", "1",
+        )
+        # Edit Fig. 1 (shorten!), Fig. 2 (keep dual-italic + shorten), ED Fig. 1 (change title with trailing italic)
+        m = self.load_manifest(run_d)
+        for s in m["sections"]:
+            if s["role"] in ("figure_legends_main", "figure_legends_ed"):
+                p = run_d / s["file"]
+                txt = p.read_text(encoding="utf-8")
+                txt = txt.replace("Very long initial figure title with extra clauses", "Short new title")
+                txt = txt.replace("Comparison of *E. coli* and *K. pneumoniae* isolates", "*E. coli* and *K. pneumoniae* comparison")
+                txt = txt.replace("Original long ED title for *E. coli*", "Updated ED title for *E. coli*")
+                p.write_text(txt, encoding="utf-8")
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_d))
+        self.run_ok(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_d),
+            "--apply-staged", "--sync-companion-titles", "--figure-spec", str(fs), "--cover-letter", str(cl),
+            "--write-revision-diff",
+        )
+        fs_after = fs.read_bytes().decode("utf-8")
+        self.assertTrue(fs_after.startswith("\ufeff"), msg="UTF-8 BOM must survive companion sync")
+        self.assertIn("Short new title", fs_after)
+        self.assertNotIn("Very long initial figure title with extra clauses", fs_after)
+        self.assertIn("*E. coli* and *K. pneumoniae* comparison", fs_after)
+        self.assertIn("Updated ED title for *E. coli*", fs_after)
+        cl_after = cl.read_text(encoding="utf-8")
+        self.assertIn("Short new title", cl_after)
+        rev_diff = (run_d / "REVISION_DIFF.md").read_text(encoding="utf-8")
+        self.assertIn("results_01", rev_diff)
+        self.assertIn("Second paragraph text", rev_diff)
+
+        # 3. Verbatim --keep-subheadings merge with CRLF vs LF trailing newline emits no bogus hunk
+        v2_d = self.tmp / "v16_verb_crlf.md"
+        v2_d.write_bytes(
+            "# T\r\n\r\n## Results\r\n\r\n### Part A\r\n\r\nAlpha.\r\n\r\n### Part B\r\n\r\nBeta.\r\n".encode("utf-8")
+        )
+        v2_run = self.tmp / "v16_verb_run"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(v2_d), "--out", str(v2_run))
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "merge-sections",
+            "--run-dir", str(v2_run), "--into", "results_01", "--from", "results_02", "--keep-subheadings",
+        )
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(v2_run))
+        v2_p3 = (v2_run / "context/phase3_word_diff.md").read_text(encoding="utf-8")
+        self.assertIn("# Merged verbatim (no textual delta)", v2_p3)
+
+        # 4. restore_backup catches ps.BatchRollbackError distinctly
+        bk_dirs = sorted((self.tmp / "pa_backups").iterdir())
+        self.assertTrue(bk_dirs)
+        orig_awb = ps.atomic_write_batch
+
+        def _raise_rb(_items, **_kwargs):
+            raise ps.BatchRollbackError(RuntimeError("disk full"), [(d, RuntimeError("restore err"))])
+
+        ps.atomic_write_batch = _raise_rb
+        try:
+            ok_rb, rb_msgs = am.restore_backup(bk_dirs[-1], force=True)
+        finally:
+            ps.atomic_write_batch = orig_awb
+        self.assertFalse(ok_rb)
+        joined_rb = "\n".join(rb_msgs)
+        self.assertIn("disk full", joined_rb)
+        self.assertIn("PARTIAL ROLLBACK FAILURE", joined_rb)
+        self.assertIn(d.name, joined_rb)
+
 
 class TestRenumberer(_BasePaperArchitectTest):
     # 6. Renumberer torture test: prose numbers after Note, unmentioned Note tail, thematic H2 refs, YAML/math/CI/ref-links, post-Refs
@@ -2358,6 +2656,82 @@ class TestRenumberer(_BasePaperArchitectTest):
         )
         self.assertEqual(good_d.read_text(encoding="utf-8"), "# T\n\n## Results\n\nValid [2] then [1].\n")
         self.assertEqual(bad_s.read_text(encoding="utf-8"), bad_s_orig)
+
+    def test_v16_renumberer_lcms_notes_s_and_guards(self) -> None:
+        # 1. LC/MS [2] and WGS/PCR [1] renumber end-to-end + flush-left wrapped year `1995.` in REFERENCES.md!
+        d = self.tmp / "v16_rn_draft.md"
+        r = self.tmp / "v16_rn_refs.md"
+        d.write_text(
+            "# T\n\n## Results\n\n"
+            "Proteomics by LC/MS [2] complemented WGS/PCR [1] and cryo-EM/NMR [2].\n",
+            encoding="utf-8",
+        )
+        r.write_text(
+            "# References\n\n"
+            "1. Alpha, A. Genomic screening across isolates. Nature 375, 10–15\n"
+            "1995.\n"
+            "2. Beta, B. Mass spectrometry atlas. Science 380, 20–25 (2024).\n",
+            encoding="utf-8",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(d), "--refs", str(r), "--renumber-citations",
+        )
+        d_after = d.read_text(encoding="utf-8")
+        self.assertIn("LC/MS [1]", d_after)
+        self.assertIn("WGS/PCR [2]", d_after)
+        self.assertIn("cryo-EM/NMR [1]", d_after)
+        r_after = r.read_text(encoding="utf-8")
+        self.assertIn("1. Beta, B.", r_after)
+        self.assertIn("2. Alpha, A.", r_after)
+        self.assertIn("1995.", r_after)
+
+        # 2. Note S1 / Notes S1-S3 + ## Note S2 headings renumber cleanly; omitting --supp fails closed unless --allow-no-supp-file
+        d_ns = self.tmp / "v16_ns_draft.md"
+        s_ns = self.tmp / "v16_ns_supp.md"
+        d_ns_orig = "# T\n\n## Results\n\nFirst see Note S2, then Notes S1–S2, and all Notes S1–S3.\n"
+        s_ns_orig = (
+            "# SI\n\n## Note S1 | Beta analysis\n\nBeta body.\n\n"
+            "## Note S2 | Alpha analysis\n\nAlpha body.\n\n"
+            "## Note S3 | Gamma analysis\n\nGamma body.\n"
+        )
+        d_ns.write_text(d_ns_orig, encoding="utf-8")
+        s_ns.write_text(s_ns_orig, encoding="utf-8")
+        # Omitting --supp fails closed
+        self.run_fail(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(d_ns), "--renumber-supp-notes",
+            expect_in="--allow-no-supp-file",
+        )
+        # With --allow-no-supp-file (dry-run) succeeds
+        self.run_ok(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(d_ns), "--renumber-supp-notes", "--allow-no-supp-file", "--dry-run",
+        )
+        # Real renumbering with --supp swaps Note S2 -> Note S1 and Note S1 -> Note S2
+        self.run_ok(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(d_ns), "--supp", str(s_ns), "--renumber-supp-notes",
+        )
+        d_ns_after = d_ns.read_text(encoding="utf-8")
+        s_ns_after = s_ns.read_text(encoding="utf-8")
+        self.assertIn("First see Note S1", d_ns_after)
+        self.assertIn("Notes S1 and S2", d_ns_after)
+        self.assertIn("Notes S1–S3", d_ns_after)
+        self.assertIn("## Note S1 | Alpha analysis", s_ns_after)
+        self.assertIn("## Note S2 | Beta analysis", s_ns_after)
+        self.assertIn("## Note S3 | Gamma analysis", s_ns_after)
+
+        # 3. Lettered `Supplementary Note 2a` aborts fail-closed!
+        d_let = self.tmp / "v16_let_draft.md"
+        s_let = self.tmp / "v16_let_supp.md"
+        d_let.write_text("# T\n\n## Results\n\nSee Supplementary Note 2a and Supplementary Note 1.\n", encoding="utf-8")
+        s_let.write_text("# SI\n\n## Supplementary Note 1 | A\n\nA.\n\n## Supplementary Note 2 | B\n\nB.\n", encoding="utf-8")
+        self.run_fail(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(d_let), "--supp", str(s_let), "--renumber-supp-notes",
+            expect_in=("unparseable", "lettered", "2a"),
+        )
 
 class TestAuditAndIntegrity(_BasePaperArchitectTest):
     # 7. audit_numbers --strict-architect & check_integrity (--old-refs, --section-check, short-draft guard)
@@ -2930,6 +3304,7 @@ class TestAuditAndIntegrity(_BasePaperArchitectTest):
         self.assertIn("10000", nums)
         self.assertIn("1200", nums)
         self.assertIn("1450", nums)
+        self.assertIn("1234", nums)
         self.assertNotIn("39101102", nums)
         self.assertNotIn("49105", nums)
 
@@ -3348,6 +3723,244 @@ class TestAuditAndIntegrity(_BasePaperArchitectTest):
             "--old", str(ic_old), "--new", str(ic_new), "--numbers-registry", str(bad_reg),
         )
         self.assertEqual(r_mal3.returncode, 2)
+
+    def test_v16_integrity_count_brackets_legends_word_diff_and_hygiene(self) -> None:
+        import check_integrity as ci
+        import audit_numbers as an
+
+        # 1. Negative prose-citation cases for _COUNT_BRACKET_* (must be parsed as real citations!)
+        prose_cites = (
+            "# T\n\n## Results\n\n"
+            "Assays used LC/MS [9], WGS/PCR [19], cryo-EM/NMR [6], DNA/RNA [5], ROC/AUC [8], "
+            "Adam/SGD [11], sequence/MSA [12], and mode = train/test split [13]. "
+            "Validation under LOPO [23], LOOCV [14]; and (LOO [15]). "
+            "Columns: alpha, beta [16]. Regimes: high, low [17].\n\n"
+            "| Regime | Value |\n|---|---|\n| LOPO [24] | 0.91 |\n\n"
+            "Legend: CB23 = Topology/LOPO [25]; Topology/LOPO [26]. Flags: LOPO [27]. CB28 = foo [28];\n"
+        )
+        cites = set(ci.parse_citations(prose_cites, max_ref=50))
+        for must_keep in (5, 6, 8, 9, 11, 12, 13, 14, 15, 16, 17, 19, 23):
+            self.assertIn(must_keep, cites, msg=f"Legitimate prose citation [{must_keep}] was falsely dropped!")
+        for must_drop in (24, 25, 26, 27, 28):
+            self.assertNotIn(must_drop, cites, msg=f"Count-label bracket [{must_drop}] was falsely treated as citation!")
+
+        # 2. Bracketed thousands preserved when max_ref=None (audit_numbers.py)
+        k_nums = set(an.extract_numbers_with_context("Values [1,234], [2,500], and [1,499].\n").keys())
+        for tok in ("1234", "2500", "1499"):
+            self.assertIn(tok, k_nums)
+
+        # 3. --max-legend-words (default 300, custom 350, advisory-only 0), legend formats, and growth vs shrinkage
+        def _mk_leg(lead: str, n_words: int) -> str:
+            return f"{lead} " + ("word " * max(1, n_words - len(lead.split()) - 1)) + "End.\n"
+
+        leg_old = self.tmp / "v16_leg_old.md"
+        leg_new = self.tmp / "v16_leg_new.md"
+        leg_old.write_text(
+            "# T\n\n## Results\n\nSee Fig. 1 and Fig. 2.\n\n## Figure Legends\n\n"
+            + _mk_leg("### **Fig. 1.** Title one.", 250) + "\n"
+            + _mk_leg("**Fig. 2 - Title two.**", 320),
+            encoding="utf-8",
+        )
+        leg_new.write_text(
+            "# T\n\n## Results\n\nSee Fig. 1 and Fig. 2.\n\n## Figure Legends\n\n"
+            + _mk_leg("### **Fig. 1.** Title one.", 310) + "\n"
+            + _mk_leg("**Fig. 2 - Title two.**", 310),
+            encoding="utf-8",
+        )
+        # Default 300w: Fig. 1 grew from 250 -> 310 (FAILS!), whereas Fig. 2 shrunk 320 -> 310 (only Fig. 1 in new_over_300w)
+        r_300 = run_py(PA_SCRIPTS / "check_integrity.py", "--json", "--old", str(leg_old), "--new", str(leg_new))
+        self.assertNotEqual(r_300.returncode, 0)
+        rep_300 = json.loads(r_300.stdout)
+        self.assertEqual([x["figure"] for x in rep_300["hygiene"]["main_figure_legends"]["new_over_300w"]], ["Fig. 1"])
+        # Custom 350w: both 310w legends PASS (soft warn = 325)
+        r_350 = self.run_ok(
+            PA_SCRIPTS / "check_integrity.py", "--json", "--max-legend-words", "350",
+            "--old", str(leg_old), "--new", str(leg_new),
+        )
+        rep_350 = json.loads(r_350.stdout)
+        self.assertEqual(rep_350["hygiene"]["main_figure_legends"]["max_legend_words"], 350)
+        self.assertEqual(rep_350["hygiene"]["main_figure_legends"]["soft_warn_words"], 325)
+        self.assertEqual(rep_350["hygiene"]["main_figure_legends"]["over_300w"], [])
+        # Advisory-only 0: even 360w legend exits 0 with warning only
+        leg_360 = self.tmp / "v16_leg_360.md"
+        leg_360.write_text(
+            "# T\n\n## Results\n\nSee Fig. 1.\n\n## Figure Legends\n\n"
+            + _mk_leg("### Fig. 1 | Multi-paragraph legend.", 200) + "\nSecond paragraph " + ("term " * 159) + "end.\n",
+            encoding="utf-8",
+        )
+        r_adv0 = self.run_ok(
+            PA_SCRIPTS / "check_integrity.py", "--json", "--max-legend-words", "0",
+            "--old", str(leg_360), "--new", str(leg_360),
+        )
+        rep_adv0 = json.loads(r_adv0.stdout)
+        self.assertEqual(rep_adv0["hygiene"]["main_figure_legends"]["max_legend_words"], 0)
+        self.assertEqual(len(rep_adv0["hygiene"]["main_figure_legends"]["crowded_276_300w"]), 1)
+        self.assertEqual(rep_adv0["hygiene"]["main_figure_legends"]["over_300w"], [])
+        # Split plain-text `Fig. 2.` file under --section-check
+        sec_plain_leg = self.tmp / "v16_plain_leg.md"
+        sec_plain_leg.write_text("Fig. 2. Plain split legend " + ("word " * 310) + "end.\n", encoding="utf-8")
+        self.run_fail(
+            PA_SCRIPTS / "check_integrity.py", "--section-check", "--new", str(sec_plain_leg),
+            expect_in="Fig. 2",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "check_integrity.py", "--section-check", "--max-legend-words", "350",
+            "--new", str(sec_plain_leg),
+        )
+
+        # 4. --word-diff CLI mode (modified & identical)
+        wd_a = self.tmp / "wd_a.md"
+        wd_b = self.tmp / "wd_b.md"
+        wd_a.write_text("# T\n\nAccuracy was 84.2% in old cohorts.\n", encoding="utf-8")
+        wd_b.write_text("# T\n\nAccuracy reached 84.2% in held-out cohorts.\n", encoding="utf-8")
+        r_wd = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--word-diff", "--old", str(wd_a), "--new", str(wd_b))
+        self.assertIn("[-was-]{+reached+}", r_wd.stdout)
+        self.assertIn("[-old-]{+held-out+}", r_wd.stdout)
+        r_wd_same = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--word-diff", "--old", str(wd_a), "--new", str(wd_a))
+        self.assertIn("(no differences)", r_wd_same.stdout)
+
+        # 5. [AUTHOR ADVISORY] prose leak detection (warns in prose; ignores HTML comment & fenced code)
+        adv_old = self.tmp / "adv_old.md"
+        adv_new = self.tmp / "adv_new.md"
+        adv_old.write_text("# T\n\n## Results\n\nClean sentence.\n", encoding="utf-8")
+        adv_new.write_text(
+            "# T\n\n## Results\n\n"
+            "Clean sentence. [AUTHOR ADVISORY: verify sample size].\n\n"
+            "<!-- [AUTHOR ADVISORY: comment ok] -->\n\n"
+            "```\n[AUTHOR ADVISORY: code ok]\n```\n",
+            encoding="utf-8",
+        )
+        r_adv = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--json", "--old", str(adv_old), "--new", str(adv_new))
+        rep_adv = json.loads(r_adv.stdout)
+        self.assertEqual(len(rep_adv["hygiene"]["author_advisory_leaks"]), 1)
+        self.assertTrue(any("AUTHOR ADVISORY" in w for w in rep_adv["warnings"]))
+
+        # 6. Inline code `$$` / `$a` must NOT corrupt subsequent math template tokens `$\text{``a''} = {{val}} \text{``b''}$`
+        tpl_old = "# T\n\n## Results\n\nUse `$$` and `$a` then $\\text{``a''} = {{val}} \\text{``b''}$.\n"
+        tpl_res = ci.check_template_tokens(tpl_old, tpl_old)
+        self.assertEqual(tpl_res["dropped_tokens"], [])
+        self.assertEqual(tpl_res["novel_tokens"], [])
+        self.assertEqual(tpl_res["old_unique"], 1)
+        tpl_dropped = ci.check_template_tokens(tpl_old, "# T\n\n## Results\n\nUse `$$` and `$a` then $\\text{``a''} = 1 \\text{``b''}$.\n")
+        self.assertIn("{{val}}", tpl_dropped["dropped_tokens"])
+
+        # 7. Paired uppercase/ED supplement definitions normalize cleanly
+        supp_paired = (
+            "# SI\n\n"
+            "**EXTENDED DATA FIG. 1 and EXTENDED DATA TABLE 1.** Details.\n\n"
+            "**TABLE S1 and NOTE S1.** More details.\n"
+        )
+        defs = ci._extract_defined_supp_targets(supp_paired)
+        for target in ("Extended Data Fig. 1", "Extended Data Table 1", "Supplementary Table 1", "Supplementary Note 1"):
+            self.assertIn(target, defs, msg=f"Missing paired supp def {target!r} in {defs}")
+
+        # 8. H1/H3 non-body backmatter headings (Declaration of competing interests, Additional information, Funding)
+        bm_doc = (
+            "# T\n\n## Results\n\nClean body prose.\n\n"
+            "### Declaration of competing interests\n\nAuthor A—consultant.\n\n"
+            "# Additional information\n\nCorrespondence—details.\n"
+        )
+        self.assertEqual(ci.count_em_dashes_prose(bm_doc, body_only=True)[0], 0)
+
+    def test_v16_audit_numbers_sci_exp_ic_and_html_tokens(self) -> None:
+        import audit_numbers as an
+
+        # 1. _SCI_EXP_TAIL strictness: `0.842 ± 1e-3`, `0.05–1e-5`, `1.0 - 1e-5` do NOT corrupt left operand!
+        sci_txt = (
+            "Score 0.842 ± 1e-3, range 0.05–1e-5, delta 1.0 - 1e-5, "
+            "and valid shared power 1.2 ± 0.3 × 10^-5.\n"
+        )
+        sci_nums = set(an.extract_numbers_with_context(sci_txt).keys())
+        for expected in ("0.842", "0.05", "1.0", "1e-3", "1e-5", "1.2e-5", "0.3e-5"):
+            self.assertIn(expected, sci_nums, msg=f"Missing expected {expected!r} in {sci_nums}")
+        for corrupted in ("0.842e-3", "0.05e-5", "1.0e-5"):
+            self.assertNotIn(corrupted, sci_nums, msg=f"Corrupted scientific expansion {corrupted!r} in {sci_nums}")
+
+        # 2. HTML tags in _lexical_tokens do not trigger spurious collision mismatch (`<strong>0.842</strong>` vs `0.842`)
+        self.assertEqual(
+            an._lexical_tokens("accuracy reached <strong>0.842</strong> across cohorts"),
+            an._lexical_tokens("accuracy reached 0.842 across cohorts"),
+        )
+
+        # 3. --ic-resolutions hardening:
+        #    (a) Silent deletion bypass blocked when replacement `new` is absent from bundle
+        #    (b) Slash-dot key `models/v1.2/auroc` and `fig1/cutoff_0.05` resolve cleanly
+        #    (c) Non-numeric/bool values (`"N/A"`, True) rejected cleanly
+        #    (d) Duplicate old_rk (`0.81 -> 0.82` and `0.81 -> 0.83`) both honored without overwrite
+        #    (e) Rejected IC entry fails strict exit and prints reason in text mode
+        reg_p = self.tmp / "v16_reg.json"
+        reg_p.write_text(
+            json.dumps({
+                "models/v1.2/auroc": 0.82,
+                "fig1/cutoff_0.05": 0.83,
+                "models": {"v2": {"acc": 0.95}},
+            }),
+            encoding="utf-8",
+        )
+        # (a) Silent deletion bypass: old has 0.81, new deletes 0.81 completely without adding 0.82 -> MUST FAIL!
+        ic_del_old = self.tmp / "v16_ic_del_old.md"
+        ic_del_new = self.tmp / "v16_ic_del_new.md"
+        ic_del_json = self.tmp / "v16_ic_del.json"
+        ic_del_old.write_text("# T\n\n## Results\n\nAUROC was 0.81 and recall was 0.90.\n", encoding="utf-8")
+        ic_del_new.write_text("# T\n\n## Results\n\nRecall was 0.90.\n", encoding="utf-8")
+        ic_del_json.write_text(
+            json.dumps([{"id": "IC-1", "old": "0.81", "new": "0.82", "registry_key": "models/v1.2/auroc"}]),
+            encoding="utf-8",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(ic_del_old), "--new", str(ic_del_new),
+            "--ic-resolutions", str(ic_del_json), "--numbers-registry", str(reg_p),
+            expect_in="0.81",
+        )
+        # (b) + (d) Slash-dot keys + duplicate old_rk both accepted and honored when both replacements appear!
+        ic_dup_old = self.tmp / "v16_ic_dup_old.md"
+        ic_dup_new = self.tmp / "v16_ic_dup_new.md"
+        ic_dup_json = self.tmp / "v16_ic_dup.json"
+        ic_dup_old.write_text("# T\n\n## Results\n\nMetric A was 0.81 and Metric B was 0.81.\n", encoding="utf-8")
+        ic_dup_new.write_text("# T\n\n## Results\n\nMetric A was 0.82 and Metric B was 0.83.\n", encoding="utf-8")
+        ic_dup_json.write_text(
+            json.dumps([
+                {"id": "IC-1", "old": "0.81", "new": "0.82", "registry_key": "models/v1.2/auroc"},
+                {"id": "IC-2", "old": "0.81", "new": "0.83", "registry_key": "fig1/cutoff_0.05"},
+            ]),
+            encoding="utf-8",
+        )
+        r_dup = self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect", "--show-all",
+            "--old", str(ic_dup_old), "--new", str(ic_dup_new),
+            "--ic-resolutions", str(ic_dup_json), "--numbers-registry", str(reg_p),
+        )
+        self.assertIn("IC-1", r_dup.stdout)
+        self.assertIn("IC-2", r_dup.stdout)
+
+        # (c) Non-numeric and bool IC tokens rejected cleanly with exit 2
+        for bad_val in ("N/A", True):
+            bad_ic_p = self.tmp / f"v16_bad_ic_{type(bad_val).__name__}.json"
+            bad_ic_p.write_text(
+                json.dumps([{"id": "IC-BAD", "old": "0.81", "new": bad_val, "registry_key": "models/v1.2/auroc"}]),
+                encoding="utf-8",
+            )
+            r_bad = run_py(
+                PA_SCRIPTS / "audit_numbers.py",
+                "--old", str(ic_dup_old), "--new", str(ic_dup_new),
+                "--ic-resolutions", str(bad_ic_p),
+            )
+            self.assertEqual(r_bad.returncode, 2)
+
+        # (e) Rejected IC entry (wrong registry value) causes strict failure + prints rejection in text mode
+        ic_rej_p = self.tmp / "v16_ic_rej.json"
+        ic_rej_p.write_text(
+            json.dumps([{"id": "IC-WRONG", "old": "0.81", "new": "0.99", "registry_key": "models/v1.2/auroc"}]),
+            encoding="utf-8",
+        )
+        r_rej = self.run_fail(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(ic_dup_old), "--new", str(ic_dup_old),
+            "--ic-resolutions", str(ic_rej_p), "--numbers-registry", str(reg_p),
+            expect_in="IC-WRONG",
+        )
+        self.assertIn("REJECTED", r_rej.stdout + r_rej.stderr)
 
 class TestPassportAndWorkflow(_BasePaperArchitectTest):
     # 8. Reverse Outline, Resumable Material Passport (flock concurrency + resume tampering), and REVISION_DIFF.md export
@@ -4166,6 +4779,104 @@ class TestPassportAndWorkflow(_BasePaperArchitectTest):
                 "--run-dir", str(run_d), *extra_args, expect_in=needle,
             )
         self.assertEqual((run_d / "manifest.json").read_bytes(), m_guard_before)
+
+    def test_v16_manifest_ops_split_repoint_and_revert_guards(self) -> None:
+        # 1. Flat `## Results` (H2) split defaults child heading to H3; trailing `---` / HTML comment is NOT a bogus 0-word paragraph;
+        #    split-section aborts on active outgoing transfer moving to new child unless --repoint-transfers is passed;
+        #    boundary-spanning transfer aborts even with --repoint-transfers; revert-section fails closed on merged/split children!
+        d = self.tmp / "v16_mo.md"
+        s = self.tmp / "v16_mo_supp.md"
+        d.write_text(
+            "# T\n\n## Results\n\n"
+            "First paragraph reports core discovery (84.2%).\n\n"
+            "Second paragraph reports secondary validation (71.5%) to move later.\n\n"
+            "---\n\n"
+            "<!-- trailing html comment -->\n",
+            encoding="utf-8",
+        )
+        s.write_text("# SI\n\n## Supplementary Note 1 | Archive\n\nBaseline note.\n", encoding="utf-8")
+        run_d = self.tmp / "v16_mo_run"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(d), "--supp", str(s), "--out", str(run_d))
+        m0 = self.load_manifest(run_d)
+        res_id = next(x["id"] for x in m0["sections"] if x["role"] == "results")
+        supp_id = next(x["id"] for x in m0["sections"] if x["role"] == "supplement")
+
+        # Trailing `---` + comment must NOT count as a 3rd paragraph (--after-paragraph 2 must fail out of range!)
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "split-section",
+            "--run-dir", str(run_d), "--id", res_id, "--new-id", "results_bogus",
+            "--heading", "Bogus empty split", "--after-paragraph", "2",
+            expect_in="out of range",
+        )
+
+        # Register outgoing transfer on paragraph 2
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_d), "--id", "T_SPLIT_1", "--from", res_id, "--to", supp_id,
+            "--paragraph", "2", "--summary", "Demote secondary validation",
+        )
+        # Split without --repoint-transfers MUST abort!
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "split-section",
+            "--run-dir", str(run_d), "--id", res_id, "--new-id", "results_02",
+            "--heading", "Secondary validation", "--after-paragraph", "1",
+            expect_in="--repoint-transfers",
+        )
+        # Also test boundary-spanning transfer abort (excerpt spanning ¶1 + ¶2)
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_d), "--id", "T_SPAN", "--kind", "move",
+            "--from", res_id, "--to", supp_id, "--summary", "Spanning move",
+            "--excerpt", "First paragraph reports core discovery (84.2%).\n\nSecond paragraph reports secondary validation (71.5%) to move later.",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "split-section",
+            "--run-dir", str(run_d), "--id", res_id, "--new-id", "results_02",
+            "--heading", "Secondary validation", "--after-paragraph", "1", "--repoint-transfers",
+            expect_in="cuts across",
+        )
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_d), "--id", "T_SPAN", "--status", "rejected")
+
+        # Now split WITH --repoint-transfers succeeds, defaults heading to `###`, and repoints T_SPLIT_1 to results_02!
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "split-section",
+            "--run-dir", str(run_d), "--id", res_id, "--new-id", "results_02",
+            "--heading", "Secondary validation", "--after-paragraph", "1", "--repoint-transfers",
+        )
+        child_txt = self.section_path(run_d, "results_02").read_text(encoding="utf-8")
+        self.assertTrue(child_txt.startswith("### Secondary validation\n"), msg=f"Expected H3 default, got: {child_txt[:60]!r}")
+        self.assertIn("<!-- trailing html comment -->", child_txt)
+        led = json.loads((run_d / "transfer_ledger.json").read_text(encoding="utf-8"))
+        t1 = next(t for t in led["transfers"] if t["id"] == "T_SPLIT_1")
+        self.assertEqual(t1["source_section"], "results_02")
+
+        # revert-section fails closed on split parent (`res_id`) while split_from child `results_02` exists,
+        # AND rejects new child `results_02` (no Phase-0 baseline snapshot)
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "revert-section",
+            "--run-dir", str(run_d), "--section", res_id,
+            expect_in=("split", "results_02", "--force"),
+        )
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "revert-section",
+            "--run-dir", str(run_d), "--section", "results_02",
+            expect_in="no Phase-0 baseline snapshot",
+        )
+        # Merge results_02 back into res_id and verify revert-section fails closed on merged_from target without --force
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_d), "--id", "T_SPLIT_1", "--status", "rejected")
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "merge-sections",
+            "--run-dir", str(run_d), "--into", res_id, "--from", "results_02",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "revert-section",
+            "--run-dir", str(run_d), "--section", res_id,
+            expect_in=("merged_from", "--force"),
+        )
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "revert-section",
+            "--run-dir", str(run_d), "--section", res_id, "--force",
+        )
 
 
 class TestMultiComponentRegressions(_BasePaperArchitectTest):
@@ -6320,6 +7031,96 @@ class TestMultiComponentRegressions(_BasePaperArchitectTest):
         finally:
             shutil.which = orig_which
         self.assertIn("Supplementary Note 9", fb_diff)
+
+    def test_v16_paper_polish_e2e_workflow(self) -> None:
+        # Full /paper-polish workflow end-to-end using shared sibling scripts:
+        # Step 0 preflight -> backup -> body phrasing polish + Pass-1 Supp footnote edit ->
+        # Layer A audit_numbers --strict-no-add + check_integrity --old-supp --supp + --word-diff
+        work = self.tmp / "polish_e2e"
+        work.mkdir()
+        draft = work / "draft.md"
+        supp = work / "SUPPLEMENTARY.md"
+        bk = work / "backup"
+        bk.mkdir()
+        draft.write_text(
+            "# Structural modeling of protein complexes\n\n"
+            "## Abstract\n\n"
+            "Protein complexes drive cellular signalling across kingdoms [1]. "
+            "Here we show that structure-aware scoring achieves 84.2% accuracy across 1,240 complexes (Fig. 1a) [2].\n\n"
+            "## Results\n\n"
+            "### Structure-aware scoring outperforms sequence baselines\n\n"
+            "Importantly, it should be noted that across 1,240 complexes, the model—trained without leakage—achieved 84.2% accuracy (95% CI [82.1%, 86.3%], *P* = 1.4 × 10⁻¹²; Fig. 1a; Supplementary Table 1) [2].\n\n"
+            "## Figure Legends\n\n"
+            "**Fig. 1 | Structure-aware scoring outperforms baselines.** **a**, Accuracy across 1,240 complexes.\n\n"
+            "## References\n\n"
+            "1. Alpha, A. Cellular complexes. Nature 600, 1–5 (2024).\n"
+            "2. Beta, B. Structure-aware scoring. Nat. Methods 21, 10–18 (2024).\n",
+            encoding="utf-8",
+        )
+        supp.write_text(
+            "# Supplementary Information\n\n"
+            "## Supplementary Table 1 | Benchmark summary\n\n"
+            "| Cohort | Complexes | Accuracy (%) |\n|---|---:|---:|\n| Held-out | 1,240 | 84.2% |\n\n"
+            "*Note:* Accuracy—computed across held-out complexes—uses exact splits.\n",
+            encoding="utf-8",
+        )
+        # Step 0: preflight spots AI tell + body em-dashes
+        r_pre = self.run_ok(
+            PA_SCRIPTS / "check_integrity.py", "--preflight", "--show-all", "--json",
+            "--new", str(draft), "--supp", str(supp),
+        )
+        pre = json.loads(r_pre.stdout)
+        self.assertEqual(pre["hygiene"]["em_dashes_body_new"], 2)
+        self.assertTrue(pre["hygiene"]["ai_tell_hits"])
+
+        # Save baseline backups
+        bk_draft = bk / "baseline_draft.md"
+        bk_supp = bk / "baseline_supp_01.md"
+        shutil.copy2(draft, bk_draft)
+        shutil.copy2(supp, bk_supp)
+
+        # Passes 1-2: polish body prose (zero number mutation!) + Pass-1-only Supp footnote em-dash cleanup
+        draft.write_text(
+            draft.read_text(encoding="utf-8").replace(
+                "Importantly, it should be noted that across 1,240 complexes, the model—trained without leakage—achieved 84.2% accuracy",
+                "Across 1,240 complexes, the leakage-free model achieved 84.2% accuracy",
+            ),
+            encoding="utf-8",
+        )
+        supp.write_text(
+            supp.read_text(encoding="utf-8").replace(
+                "Accuracy—computed across held-out complexes—uses exact splits.",
+                "Accuracy, computed across held-out complexes, uses exact splits.",
+            ),
+            encoding="utf-8",
+        )
+
+        # Pass 3 Layer A: strict zero-number-mutation lock on BOTH draft and modified Supplement
+        self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py", "--show-all", "--strict-no-add",
+            "--old", str(bk_draft), "--new", str(draft),
+        )
+        self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py", "--show-all", "--strict-no-add",
+            "--old", str(bk_supp), "--new", str(supp),
+        )
+        r_ci = self.run_ok(
+            PA_SCRIPTS / "check_integrity.py", "--show-all", "--json",
+            "--old", str(bk_draft), "--new", str(draft),
+            "--old-supp", str(bk_supp), "--supp", str(supp),
+        )
+        ci_rep = json.loads(r_ci.stdout)
+        self.assertEqual(ci_rep["hygiene"]["em_dashes_body_new"], 0)
+        self.assertEqual(ci_rep["hygiene"]["ai_tell_hits"], [])
+        self.assertEqual(ci_rep["blockers"], [])
+
+        # Layer B diff via shared check_integrity.py --word-diff
+        r_wd = self.run_ok(
+            PA_SCRIPTS / "check_integrity.py", "--word-diff",
+            "--old", str(bk_draft), "--new", str(draft),
+        )
+        self.assertIn("[-Importantly,", r_wd.stdout)
+        self.assertIn("{+leakage-free+}", r_wd.stdout)
 
 
 if __name__ == "__main__":

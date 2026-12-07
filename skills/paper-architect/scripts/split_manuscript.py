@@ -65,15 +65,12 @@ SUPP_CONTAINER_H2_RE = re.compile(
     re.IGNORECASE,
 )
 
-FIGSPEC_MAIN_RE = re.compile(r"^#{3,4}\s+(?:Main\s+)?(?:Fig(?:ure)?\.?)\s+(\d+)\b", re.IGNORECASE)
+FIGSPEC_MAIN_RE = re.compile(r"^#{2,4}\s+(?:\*{1,3}|_{1,2})?(?:Main\s+)?(?:Fig(?:ure)?\.?)\s+(\d+)\b", re.IGNORECASE)
 FIGSPEC_ED_LINE_RE = re.compile(
-    r"^(?:[-*+]\s+(?:\*{1,2})?|#{3,4}\s+|\*{2})(?:Extended\s+Data|ED)\s+(?:Fig(?:ure)?\.?)\s+(\d+)\b",
+    r"^(?:[-*+]\s+(?:\*{1,2})?|#{2,4}\s+(?:\*{1,3}|_{1,2})?|\*{2})(?:Extended\s+Data|ED)\s+(?:Fig(?:ure)?\.?)\s+(\d+)\b",
     re.IGNORECASE,
 )
-INLINE_CAPTION_RE = re.compile(
-    r"^(?:\*{1,2}|_{1,2})(?:(?:Extended\s+Data|ED|Supplementary|Supporting|Supp\.?)\s+)?(?:Fig(?:ure)?\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,2}|_{1,2})?\s*[.:|—–]",
-    re.IGNORECASE,
-)
+INLINE_CAPTION_RE = ps.INLINE_CAPTION_LINE_RE
 TEMPLATE_FIG_LINE_RE = re.compile(
     r"^\{\{\s*(?:compfig|fig|figure|table)\s*:[^{}\n]+\}\}\s*$",
     re.IGNORECASE,
@@ -97,17 +94,17 @@ def classify_h2(heading: str) -> str:
         return "abstract"
     if re.match(r"^(?:introduction|background)\b", hl):
         return "intro"
-    if re.match(r"^(?:results(?:\s+and\s+discussion)?|findings)\b", hl):
+    if re.match(r"^(?:results(?:\s+(?:and|&)\s+discussion)?|findings)\b", hl):
         return "results"
-    if re.match(r"^(?:discussion(?:\s+and\s+conclusions?)?|conclusions?|summary\s+and\s+conclusions?)\b", hl):
+    if re.match(r"^(?:discussion(?:\s+(?:and|&)\s+conclusions?)?|conclusions?|summary\s+(?:and|&)\s+conclusions?)\b", hl):
         return "discussion"
-    if re.match(r"^(?:online\s+|star\s*[★*]?\s*|materials\s+and\s+|experimental\s+)?methods\b|^experimental\s+procedures\b", hl):
+    if re.match(r"^(?:online\s+|star\s*[★*]?\s*|materials\s+(?:and|&)\s+|experimental\s+)?methods\b|^experimental\s+procedures\b", hl):
         return "methods"
     if re.match(r"^extended\s+data\s+tables?\b", hl):
         return "tables_ed"
     if re.match(r"^extended\s+data(?:\s+(?:(?:figure\s+)?legends?|figures?)\b|\s*$)", hl):
         return "figure_legends_ed"
-    if re.match(r"^(?:main\s+)?figure\s+legends?\b|^figures?$", hl):
+    if re.match(r"^(?:main\s+)?figure\s+legends?\b|^(?:main\s+)?figures?$", hl):
         return "figure_legends_main"
     if re.match(r"^(?:main\s+)?tables?\b|^key\s+resources\s+table\b", hl):
         return "tables"
@@ -260,7 +257,6 @@ def raw_prose_stats(text: str, role: str = "") -> dict:
         if ci.LIST_ITEM_RE.match(s_clean):
             flush()
             buf.append(s)
-            flush()
             continue
         buf.append(s)
     flush()
@@ -336,22 +332,23 @@ def _strip_blockquotes_and_fences(text: str) -> str:
     """Return text with YAML frontmatter, code fences, HTML comments, and Markdown `>` blockquotes removed."""
     lines = text.splitlines(keepends=True)
     kept: list[str] = []
-    for idx, raw, s in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=True):
+    for _idx, _raw, s in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=True):
         if s.strip().startswith(">"):
             continue
-        kept.append(raw.lstrip("\ufeff") if idx == 0 else raw)
+        kept.append(s + "\n")
     return "".join(kept)
 
 
 def _extract_xref_counts_no_quotes(text: str) -> dict[str, int]:
-    """Count display-item mentions per canonical key (`Fig. 1`, `Extended Data Fig. 3`, ...) excluding `>` blockquotes."""
-    clean = _strip_blockquotes_and_fences(text)
-    ordered = ci._extract_ordered_xrefs_from_text(clean)
+    """Count display-item mentions per canonical key (`Fig. 1`, `Extended Data Fig. 3`, ...) excluding `>` blockquotes & comments."""
+    clean = ps.normalize_ed_xrefs(_strip_blockquotes_and_fences(text))
     counts: dict[str, int] = {}
-    for pref, nums in ordered.items():
-        for num in nums:
-            key = f"{pref} {num}"
-            counts[key] = counts.get(key, 0) + 1
+    for chunk in ci._split_heading_isolated_chunks(clean):
+        ordered = ci._extract_ordered_xrefs_from_text(chunk, already_cleaned=True)
+        for pref, nums in ordered.items():
+            for num in nums:
+                key = f"{pref} {num}"
+                counts[key] = counts.get(key, 0) + 1
     return counts
 
 
@@ -638,7 +635,7 @@ def split_draft_file(
             add_sec("intro", "02_introduction.md", "intro", h2_title, h2_idx, block_end, True)
         elif role in ("results", "methods"):
             is_results = role == "results"
-            is_combined = is_results and bool(re.search(r"results\s+and\s+discussion", h2_title, re.IGNORECASE))
+            is_combined = is_results and bool(re.search(r"results\s+(?:and|&)\s+discussion", h2_title, re.IGNORECASE))
             extra_flag = {"combined_results_discussion": True} if is_combined else None
             file_pfx = "03_results" if is_results else "05_methods"
             h3s = scan_headings(block_lines, level=3)
@@ -792,10 +789,13 @@ def split_draft_file(
     has_intro = any(r["role"] == "intro" for r in records)
     for r in records:
         if r["role"] == "abstract" and not has_intro:
-            n_paras = len(_extract_prose_paragraphs(ps.read_utf8_exact(sec_dir / Path(r["file"]).name)))
-            if n_paras >= 2:
+            paras = _extract_prose_paragraphs(ps.read_utf8_exact(sec_dir / Path(r["file"]).name))
+            if len(paras) >= 2:
                 r["has_unheaded_intro"] = True
-                r["paragraph_count"] = n_paras
+                r["paragraph_count"] = len(paras)
+                intro_tail = " ".join(paras[1:])
+                r["metrics"]["unheaded_intro_words"] = ci.count_words(intro_tail)
+                r["metrics"]["unheaded_intro_ws_words"] = len(ci.HTML_INLINE_TAG_RE.sub("", intro_tail).split())
 
     return records
 
@@ -915,10 +915,12 @@ def build_figure_pairing(sections: list[dict], figspec_map: dict[str, str]) -> t
         if s.get("table_key"):
             table_by_key.setdefault(s["table_key"], s["id"])
 
-    results_secs = [s for s in sections if s["role"] == "results"]
+    results_secs = [s for s in sections if s["role"] == "results" or s.get("combined_results_discussion")]
+    results_ids = {s["id"] for s in results_secs}
     fallback_secs = (
         [s for s in sections if s["role"] == "abstract" and s.get("has_unheaded_intro")]
         + [s for s in sections if s["role"] == "intro"]
+        + [s for s in sections if s["role"] == "discussion" and s["id"] not in results_ids]
         + [s for s in sections if s["role"] == "methods"]
     )
 
@@ -1021,11 +1023,16 @@ def render_manuscript_map(manifest: dict) -> str:
     editable_secs = [s for s in secs if s["editable"]]
     n_res = sum(1 for s in secs if s["role"] == "results")
     n_meth = sum(1 for s in secs if s["role"] == "methods")
+    n_bm = sum(1 for s in secs if s["role"] == "backmatter")
     n_supp = sum(1 for s in secs if s["role"] == "supplement")
     n_arch = sum(1 for s in secs if s["role"] == "archive")
     main_body_secs = [s for s in secs if s["role"] in ("intro", "results", "discussion")]
     main_prose_w = sum(s["metrics"].get("words", 0) for s in main_body_secs)
     main_ws_w = sum(s["metrics"].get("ws_words", s["metrics"].get("words", 0)) for s in main_body_secs)
+    for s in secs:
+        if s["role"] == "abstract" and s.get("has_unheaded_intro"):
+            main_prose_w += s["metrics"].get("unheaded_intro_words", 0)
+            main_ws_w += s["metrics"].get("unheaded_intro_ws_words", s["metrics"].get("unheaded_intro_words", 0))
     crowded = [s["id"] for s in secs if s["metrics"].get("crowded")]
     monoliths = [s["id"] for s in secs if s["metrics"].get("max_paragraph_words", 0) > 200]
     flags = manifest.get("layout_flags", {})
@@ -1040,10 +1047,11 @@ def render_manuscript_map(manifest: dict) -> str:
         flag_notes.append("template placeholders (`{{key}}`) active — 100% zero-drop/zero-typo conservation enforced by `check_integrity.py` & `transfer_ledger.py`")
 
     arch_part = f", {n_arch} Archive" if n_arch else ""
+    w2_total = n_meth + n_bm + n_supp + n_arch
     lines.append(
         f"**Sections:** {len(editable_secs)} editable ({n_res} Results, {n_meth} Methods, {n_supp} Supplement{arch_part}) | "
         f"**Main body (Intro+Res+Disc):** {main_prose_w:,} prose w ({main_ws_w:,} whitespace w) | "
-        f"**Wave-2 pool trigger (`methods+supp+archive > 10`):** {'POOLED (max 6 concurrent)' if (n_meth + n_supp + n_arch) > 10 else 'DIRECT (1 per section)'} | "
+        f"**Wave-2 pool trigger (`methods+backmatter+supp+archive > 10`):** {'POOLED (max 6 concurrent)' if w2_total > 10 else 'DIRECT (1 per section)'} | "
         f"**Crowded (>4.5 nums/sent):** {', '.join(crowded) if crowded else 'none'} | "
         f"**Monolith ¶ (>200w):** {', '.join(monoliths) if monoliths else 'none'}"
     )

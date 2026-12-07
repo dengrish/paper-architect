@@ -38,11 +38,6 @@ VALID_KINDS = ("move", "demote_to_supp", "promote_to_main", "copy_promote", "cut
 DEMOTE_VALID_KINDS = ("demote_to_supp", "move", "cut_to_archive")
 
 _HEADING_LINE_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+\S")
-_INLINE_CAPTION_LINE_RE = re.compile(
-    r"^[ \t]{0,3}(?:\*{1,2}|_{1,2})(?:(?:Extended\s+Data|ED|Supplementary|Supporting|Supp\.?)\s+)?"
-    r"(?:Fig(?:ure)?\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,2}|_{1,2})?\s*[.:|—–]",
-    re.IGNORECASE,
-)
 _NON_ANCHOR_ROLES = frozenset({
     "figure_legends_main",
     "figure_legends_ed",
@@ -52,14 +47,11 @@ _NON_ANCHOR_ROLES = frozenset({
     "tables_ed_header",
     "references",
 })
-_ACR_SKIP_SHORT = frozenset({"IN", "ON", "AT", "TO", "OF", "BY", "IS", "IT", "AS", "NO", "AM", "PM"})
-_ED_SHORT_RE = re.compile(r"\bED\s+(Fig(?:ure)?s?\.?|Tables?)\b", re.IGNORECASE)
-_FALLBACK_XREF_RE = re.compile(
-    r"\b((?:Extended\s+Data\s+|Supplementary\s+|Supporting\s+|Supp\.?\s*)?"
-    r"(?:Figs?\.?|Figures?|Tables?|Notes?))\s+(S?\d+)\b",
-    re.IGNORECASE,
-)
-_FALLBACK_CITE_RE = re.compile(r"\[(\d+(?:\s*[,–\-]\s*\d+)*)\](?!\()")
+_ACR_SKIP_SHORT = frozenset({
+    "OR", "ID", "NO", "IN", "AT", "US", "AM", "PM", "IS", "IT", "AS", "TO",
+    "OF", "ON", "BY", "AI", "ML", "DNA", "RNA", "GC", "TM", "3D", "SE", "SD", "CI",
+})
+_STRUCTURAL_PLACEHOLDER_RE = re.compile(r"\{\{\s*(?:compfig|fig|figure|table)\s*:[^}\n]*\}\}", re.IGNORECASE)
 
 
 def _ledger_lock(run_dir: Path, exclusive: bool):
@@ -107,8 +99,11 @@ def _validate_transfer_endpoints(
     """Validate transfer endpoints, editability, and archive-kind compatibility. Returns error message or None."""
     if src_sec == dst_sec:
         return f"self-transfer rejected (--from and --to are both '{src_sec}')."
-    if check_source and src_sec not in sec_by_id:
-        return f"unknown source section ID '{src_sec}' (not in manifest.json)."
+    if check_source:
+        if src_sec not in sec_by_id:
+            return f"unknown source section ID '{src_sec}' (not in manifest.json)."
+        if kind != "copy_promote" and sec_by_id[src_sec].get("editable") is False:
+            return f"source section '{src_sec}' is read-only (editable=False) and cannot be mutated by '{kind}' transfers."
     if dst_sec not in sec_by_id:
         if allow_new_target:
             return None
@@ -193,32 +188,18 @@ def _missing_from_pool(
     return missing
 
 
-_SETTLE_STOPWORDS = frozenset({
-    "that", "this", "with", "from", "were", "have", "been", "into", "over", "than",
-    "then", "when", "where", "which", "while", "also", "more", "most", "each", "both",
-    "across", "after", "before", "between", "under", "within", "without", "using",
-    "used", "show", "shown", "shows", "results", "result", "table", "note", "supplementary",
-})
-_SETTLE_STAT_ACRS = frozenset({
-    "AUC", "CI", "FDR", "SD", "SE", "SEM", "OR", "RR", "HR", "IQR", "ROC", "PRC",
-    "MSE", "MAE", "CV", "DF", "NS", "NA", "ND", "NR", "BH", "OLS", "GLM", "LMM",
-    "MLE", "AIC", "BIC", "VIF", "ICC", "MAD", "STD", "VAR", "AVG", "MIN", "MAX",
-    "SUM", "LOG", "EXP", "FIG", "TAB", "SUP", "REF", "EQ",
-})
-
-
 def _excerpt_lexical_overlap(excerpt: str, target_text: str) -> float:
     ex_clean = ci.TEMPLATE_TOKEN_RE.sub(" ", excerpt)
     tgt_clean = ci.TEMPLATE_TOKEN_RE.sub(" ", target_text)
     ex_words = {
         w for w in re.findall(r"[a-z]{4,}", ex_clean.lower())
-        if w not in _SETTLE_STOPWORDS
-    } | {a for a in re.findall(r"\b[A-Z]{2,3}\b", ex_clean) if a not in _SETTLE_STAT_ACRS}
+        if w not in an._LEXICAL_STOPWORDS
+    } | {a for a in re.findall(r"\b[A-Z]{2,3}\b", ex_clean) if a not in an._LEXICAL_STAT_ACRS}
     if not ex_words:
         # Fail safe on stat-only excerpts (e.g. `AUC = 0.87 (95% CI: 0.84–0.90)`): require Wave-2 worker review
         return 0.0
     tgt_words = set(re.findall(r"[a-z]{4,}", tgt_clean.lower())) | {
-        a for a in re.findall(r"\b[A-Z]{2,3}\b", tgt_clean) if a not in _SETTLE_STAT_ACRS
+        a for a in re.findall(r"\b[A-Z]{2,3}\b", tgt_clean) if a not in an._LEXICAL_STAT_ACRS
     }
     return len(ex_words & tgt_words) / len(ex_words)
 
@@ -263,7 +244,7 @@ def settle_unchanged_transfers(run_dir: Path) -> tuple[list[str], list[str]]:
         ts = ps.now_iso()
         w2_roles = (
             "supplement", "supplement_preamble", "supplement_header",
-            "methods", "methods_header", "references", "archive", "archive_preamble",
+            "methods", "methods_header", "backmatter", "references", "archive", "archive_preamble",
         )
 
         # Track cumulative required tokens per target section (pre-seeded with already-received transfers
@@ -515,9 +496,19 @@ def _parse_body_paragraphs(norm_text: str) -> list[tuple[int, int, str]]:
         nonlocal blk_start, blk_end
         if blk_start is not None:
             raw_blk = norm_text[blk_start:blk_end].rstrip("\n")
-            if raw_blk.strip() and not ci._HR_RE.match(raw_blk.strip()):
-                if not re.fullmatch(r"\s*<!--[\s\S]*?-->\s*", raw_blk):
-                    paragraphs.append((blk_start, blk_start + len(raw_blk), raw_blk))
+            s_blk = raw_blk.strip()
+            # Exclude non-prose blocks (HRs, standalone comments, bare images, structural macros, inline captions,
+            # pipe tables, blockquotes) so 1-based paragraph numbering aligns with reverse_outline_baseline.md.
+            is_non_prose = (
+                not s_blk
+                or bool(ci._HR_RE.match(s_blk))
+                or bool(re.fullmatch(r"<!--[\s\S]*?-->", s_blk))
+                or s_blk.startswith(("![", "|", ">"))
+                or bool(_STRUCTURAL_PLACEHOLDER_RE.fullmatch(s_blk))
+                or bool(ps.INLINE_CAPTION_LINE_RE.match(s_blk))
+            )
+            if not is_non_prose:
+                paragraphs.append((blk_start, blk_start + len(raw_blk), raw_blk))
             blk_start = None
             blk_end = 0
 
@@ -626,72 +617,44 @@ def _select_paragraph(
 
 
 def _extract_citations_safe(text: str, ref_def_tail: str = "") -> list[int]:
-    """Extract numeric citation IDs using check_integrity.parse_citations (with safe regex fallback)."""
+    """Extract numeric citation IDs using check_integrity.parse_citations."""
     probe = f"{text}\n\n{ref_def_tail}" if ref_def_tail else text
-    if hasattr(ci, "parse_citations"):
-        return ci.parse_citations(probe)
-    out: list[int] = []
-    for m in _FALLBACK_CITE_RE.finditer(text):
-        for part in re.split(r"\s*,\s*", m.group(1).strip()):
-            rng = re.split(r"\s*[–\-]\s*", part)
-            if len(rng) == 2 and rng[0].isdigit() and rng[1].isdigit():
-                a, b = int(rng[0]), int(rng[1])
-                if 0 < a < b <= 500 and (b - a) <= 50:
-                    out.extend(range(a, b + 1))
-            elif len(rng) == 1 and rng[0].isdigit():
-                n = int(rng[0])
-                if 0 < n <= 500:
-                    out.append(n)
-    return out
+    return ci.parse_citations(probe)
 
 
-def _strip_inline_caption_lines(text: str) -> str:
-    """Mask inline figure/table caption paragraphs (`**Fig. 1 | ...**`) so they don't hide orphaned display anchors."""
+def _strip_inline_caption_paragraphs(text: str) -> str:
+    """Mask entire blank-line-delimited inline caption paragraphs, inline images, and `{{compfig:...}}` macros."""
+    work = ci.MD_IMAGE_RE.sub(" ", text)
+    work = _STRUCTURAL_PLACEHOLDER_RE.sub(" ", work)
     kept: list[str] = []
-    for ln in text.splitlines(keepends=True):
-        if _INLINE_CAPTION_LINE_RE.match(ln):
-            kept.append("\n" if ln.endswith("\n") else "")
-        else:
+    in_caption = False
+    for ln in work.splitlines(keepends=True):
+        s = ln.strip()
+        if not s:
+            in_caption = False
             kept.append(ln)
+            continue
+        if in_caption:
+            kept.append("\n" if ln.endswith("\n") else "")
+            continue
+        if ps.INLINE_CAPTION_LINE_RE.match(s):
+            in_caption = True
+            kept.append("\n" if ln.endswith("\n") else "")
+            continue
+        kept.append(ln)
     return "".join(kept)
 
 
 def _extract_display_mentions(text: str, strip_inline_captions: bool = False) -> list[str]:
     """Extract canonical display-item mentions (Fig. K, Extended Data Fig. K, Supplementary Table/Fig./Note K, etc.)."""
-    work = _strip_inline_caption_lines(text) if strip_inline_captions else text
-    work = _ED_SHORT_RE.sub(r"Extended Data \1", work)
-    if hasattr(ci, "extract_xref_bases"):
-        bases = ci.extract_xref_bases(work)
-    else:
-        bases = set()
-        for m in _FALLBACK_XREF_RE.finditer(work):
-            pref = ci.canonical_xref_prefix(m.group(1)) if hasattr(ci, "canonical_xref_prefix") else m.group(1).strip()
-            num_raw = m.group(2)
-            if num_raw.startswith(("S", "s")):
-                num = int(num_raw[1:])
-                if pref == "Fig.":
-                    pref = "Supplementary Fig."
-                elif pref == "Table":
-                    pref = "Supplementary Table"
-                elif pref == "Note":
-                    pref = "Supplementary Note"
-            else:
-                num = int(num_raw)
-            bases.add(f"{pref} {num}")
-    return sorted(bases, key=_display_sort_key)
+    work = _strip_inline_caption_paragraphs(text) if strip_inline_captions else text
+    work = ps.normalize_ed_xrefs(work)
+    return sorted(ci.extract_xref_bases(work), key=_display_sort_key)
 
 
 def _mask_text_for_acronym_usage(text: str) -> str:
     """Clean and mask code, math, template tokens, HTML tags, and advisories while preserving character offsets."""
-    clean = ci._clean_for_acronyms(text)
-    cm_spans = ci._code_and_math_spans(clean)
-    if cm_spans:
-        buf = list(clean)
-        for cs, ce in cm_spans:
-            for k in range(cs, ce):
-                if buf[k] != "\n":
-                    buf[k] = " "
-        clean = "".join(buf)
+    clean = ci._mask_code_and_math(ci._clean_for_acronyms(text))
     return ci._mask_non_acronym_markup(clean, preserve_len=True)
 
 
@@ -735,12 +698,12 @@ def _scan_paragraph_ripples(
 
     # Preserve Markdown reference-link definitions `[N]: <url>` from across the source so reference links
     # aren't miscounted as numeric citations when scanning individual sections or the isolated paragraph.
-    ref_def_lines: list[str] = []
-    if hasattr(ci, "MD_REF_DEF_RE"):
-        for txt in [src_norm_text] + [t for _, t in earlier_texts + later_texts if t]:
-            for ln in txt.splitlines():
-                if ci.MD_REF_DEF_RE.match(ln):
-                    ref_def_lines.append(ln)
+    ref_def_lines: list[str] = [
+        ln
+        for txt in [src_norm_text] + [t for _, t in earlier_texts + later_texts if t]
+        for ln in txt.splitlines()
+        if ci.MD_REF_DEF_RE.match(ln)
+    ]
     ref_def_tail = "\n".join(ref_def_lines)
 
     src_before = src_norm_text[:para_start]
@@ -786,7 +749,7 @@ def _scan_paragraph_ripples(
     first_display_anchors = [x for x in all_display_mentions if x not in before_xrefs]
 
     # 3. Acronym ripple: definitions inside para whose acronym is used downstream without an earlier definition
-    para_defs = ci.extract_defined_acronyms(para_text) if hasattr(ci, "extract_defined_acronyms") else {}
+    para_defs = ci.extract_defined_acronyms(para_text)
     orphaned_acronyms: list[str] = []
     if para_defs:
         before_non_ref = "\n\n".join(
@@ -800,15 +763,15 @@ def _scan_paragraph_ripples(
         later_masked = _mask_text_for_acronym_usage(later_non_ref) if later_non_ref.strip() else ""
 
         for acr in sorted(para_defs.keys()):
-            variants = ci.acr_usage_variants(acr) if hasattr(ci, "acr_usage_variants") else [acr]
-            if any(v in _ACR_SKIP_SHORT for v in (ci.acr_variants(acr) if hasattr(ci, "acr_variants") else [acr])):
+            variants = ci.acr_usage_variants(acr)
+            if any(v in _ACR_SKIP_SHORT for v in ci.acr_variants(acr)):
                 continue
             if any(v in earlier_defs for v in variants):
                 continue
             if not later_masked:
                 continue
             later_redef_pos = min((later_defs[v] for v in variants if v in later_defs), default=None)
-            pat = re.compile(rf"(?<![A-Za-z0-9_])(?:{'|'.join(re.escape(v) for v in variants)})(?![A-Za-z0-9_])")
+            pat = ci._acr_boundary_re(acr)
             used_bare_later = False
             for m in pat.finditer(later_masked):
                 if m.start() > 0 and later_masked[m.start() - 1] == "-":
@@ -825,7 +788,7 @@ def _scan_paragraph_ripples(
             if used_bare_later:
                 orphaned_acronyms.append(acr)
 
-    word_count = ci.count_words(para_text) if hasattr(ci, "count_words") else len(para_text.split())
+    word_count = ci.count_words(para_text)
     return {
         "word_count": word_count,
         "all_citations": all_citations,
@@ -986,7 +949,7 @@ def _remove_unique_paragraph(raw_text: str, excerpt: str) -> tuple[bool, str, st
     """
     has_bom = raw_text.startswith("\ufeff")
     body = raw_text[1:] if has_bom else raw_text
-    eol = "\r\n" if "\r\n" in body else "\n"
+    eol = ps.detect_eol(body)
     norm_text = body.replace("\r\n", "\n")
     excerpt_norm = excerpt.replace("\r\n", "\n").strip("\n")
 
@@ -1078,7 +1041,7 @@ def execute_demotion(run_dir: Path, tid: str, agent: str) -> tuple[bool, list[st
 
     w_cnt = (rec.get("ripples") or {}).get("word_count")
     if w_cnt is None:
-        w_cnt = ci.count_words(excerpt) if hasattr(ci, "count_words") else len(excerpt.split())
+        w_cnt = ci.count_words(excerpt)
     return True, [
         f"Executed demotion {tid}: removed paragraph (-{w_cnt}w) from '{src_sec}' and marked SENT by {agent} "
         f"(target '{rec['target_section']}' still awaits landing + mark --event received)."

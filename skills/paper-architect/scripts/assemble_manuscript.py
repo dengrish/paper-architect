@@ -297,32 +297,28 @@ def _python_word_diff(old_text: str, new_text: str, old_label: str, new_label: s
     return "\n".join(out)
 
 
-def _crop_line_to_changed_sentences(line: str, max_pad: int = 220) -> str:
-    """Crop a single-line word-diff paragraph down to the sentences enclosing `[-...-]` / `{+...+}` edits."""
-    matches = list(_WORD_EDIT_RE.finditer(line))
-    if not matches:
+def _crop_line_to_spans(line: str, edit_spans: list[tuple[int, int]], max_pad: int = 220) -> str:
+    """Crop a single-line word-diff paragraph down to the sentences enclosing explicit edit `(start, end)` spans."""
+    if not edit_spans:
         return _window_long_diff_line(line)
     n = len(line)
     spans: list[tuple[int, int]] = []
-    for m in matches:
-        # Expand left to previous sentence boundary within max_pad chars
-        left_lim = max(0, m.start() - max_pad)
-        left_seg = line[left_lim : m.start()]
+    for e_st, e_en in edit_spans:
+        left_lim = max(0, e_st - max_pad)
+        left_seg = line[left_lim:e_st]
         sent_starts = [b.end() for b in re.finditer(r"[.!?]\s+", left_seg)]
         st = (left_lim + sent_starts[-1]) if sent_starts else left_lim
-        # Avoid cutting mid-word when hitting left_lim
         if st > 0 and st == left_lim and not line[st - 1].isspace():
-            sp = line.find(" ", st, m.start())
+            sp = line.find(" ", st, e_st)
             if sp != -1:
                 st = sp + 1
 
-        # Expand right to next sentence boundary within max_pad chars
-        right_lim = min(n, m.end() + max_pad)
-        right_seg = line[m.end() : right_lim]
+        right_lim = min(n, e_en + max_pad)
+        right_seg = line[e_en:right_lim]
         sent_end = re.search(r"[.!?](?:\s+|$)", right_seg)
-        en = (m.end() + sent_end.end()) if sent_end else right_lim
+        en = (e_en + sent_end.end()) if sent_end else right_lim
         if en < n and en == right_lim and not line[en].isspace():
-            sp = line.rfind(" ", m.end(), en)
+            sp = line.rfind(" ", e_en, en)
             if sp != -1:
                 en = sp
         spans.append((st, en))
@@ -345,35 +341,33 @@ def _crop_line_to_changed_sentences(line: str, max_pad: int = 220) -> str:
     return "  [...]  ".join(parts) if parts else _window_long_diff_line(line)
 
 
-def _compact_word_diff(old_path: Path, new_path: Path, old_label: str, new_label: str) -> str:
-    """Produce a compact sentence-cropped word diff (zero unchanged boilerplate lines; git with difflib fallback)."""
-    raw = ""
-    if shutil.which("git"):
-        cp = subprocess.run(
-            [
-                "git", "diff", "--no-index", "--no-ext-diff", "--color=never",
-                "-U0", "--word-diff=plain", "--", str(old_path), str(new_path),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        if cp.returncode in (0, 1):
-            raw = cp.stdout
-    if not raw:
-        old_t = ps.read_utf8_exact(old_path, errors="replace") if old_path.is_file() else ""
-        new_t = ps.read_utf8_exact(new_path, errors="replace") if new_path.is_file() else ""
-        if old_t == new_t:
-            return ""
-        raw = _python_word_diff(old_t, new_t, old_label, new_label)
+def _crop_line_to_changed_sentences(line: str, max_pad: int = 220) -> str:
+    """Crop a single-line word-diff paragraph down to the sentences enclosing `[-...-]` / `{+...+}` edits."""
+    spans = [(m.start(), m.end()) for m in _WORD_EDIT_RE.finditer(line)]
+    return _crop_line_to_spans(line, spans, max_pad=max_pad)
 
+
+def _render_porcelain_word_diff(raw_porcelain: str, old_label: str, new_label: str) -> str:
+    """
+    Convert `git diff --word-diff=porcelain` output into compact sentence-cropped `[-...-]` / `{+...+}`
+    lines using exact token spans (immune to literal prose `[-0.12, 0.02]` or `{+` brackets).
+    """
     out_lines: list[str] = []
     in_hunk = False
-    open_del = 0
-    open_ins = 0
-    for ln in raw.splitlines():
+    cur_parts: list[str] = []
+    cur_len = 0
+    cur_spans: list[tuple[int, int]] = []
+
+    def flush_cur() -> None:
+        nonlocal cur_parts, cur_len, cur_spans
+        if cur_spans:
+            full = "".join(cur_parts)
+            out_lines.append(_crop_line_to_spans(full, cur_spans))
+        cur_parts = []
+        cur_len = 0
+        cur_spans = []
+
+    for ln in raw_porcelain.splitlines():
         if not in_hunk:
             if ln.startswith("diff --git ") or ln.startswith("index "):
                 continue
@@ -389,24 +383,109 @@ def _compact_word_diff(old_path: Path, new_path: Path, old_label: str, new_label
                 continue
             continue
         if ln.startswith("@@ "):
-            open_del = 0
-            open_ins = 0
+            flush_cur()
             out_lines.append(ln)
             continue
-        had_open = (open_del > 0) or (open_ins > 0)
-        has_marker = any(tok in ln for tok in ("[-", "-]", "{+", "+}"))
-        if not had_open and not has_marker:
-            # Skip pure unchanged context lines to keep Phase-3 audit compact
+        if ln == "~":
+            flush_cur()
             continue
-        # Track unbalanced multi-line [- ... -] / {+ ... +} spans
-        next_del = max(0, open_del + ln.count("[-") - ln.count("-]"))
-        next_ins = max(0, open_ins + ln.count("{+") - ln.count("+}"))
-        if not had_open and next_del == 0 and next_ins == 0 and _WORD_EDIT_RE.search(ln):
-            out_lines.append(_crop_line_to_changed_sentences(ln))
-        else:
-            out_lines.append(_window_long_diff_line(ln))
-        open_del, open_ins = next_del, next_ins
+        if ln.startswith(" "):
+            seg = ln[1:]
+            cur_parts.append(seg)
+            cur_len += len(seg)
+        elif ln.startswith("-"):
+            seg = f"[-{ln[1:]}-]"
+            cur_spans.append((cur_len, cur_len + len(seg)))
+            cur_parts.append(seg)
+            cur_len += len(seg)
+        elif ln.startswith("+"):
+            seg = f"{{+{ln[1:]}+}}"
+            cur_spans.append((cur_len, cur_len + len(seg)))
+            cur_parts.append(seg)
+            cur_len += len(seg)
+    flush_cur()
     return "\n".join(out_lines)
+
+
+def _compact_word_diff(old_path: Path, new_path: Path, old_label: str, new_label: str) -> str:
+    """Produce a compact sentence-cropped word diff (zero unchanged boilerplate lines; git porcelain with difflib fallback)."""
+    if shutil.which("git"):
+        cp = subprocess.run(
+            [
+                "git", "diff", "--no-index", "--no-ext-diff", "--color=never",
+                "-U0", "--word-diff=porcelain", "--", str(old_path), str(new_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if cp.returncode in (0, 1):
+            return _render_porcelain_word_diff(cp.stdout, old_label, new_label) if cp.stdout else ""
+
+    old_t = ps.read_utf8_exact(old_path, errors="replace") if old_path.is_file() else ""
+    new_t = ps.read_utf8_exact(new_path, errors="replace") if new_path.is_file() else ""
+    if old_t == new_t:
+        return ""
+    old_lines = old_t.splitlines()
+    new_lines = new_t.splitlines()
+    sm_l = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    out: list[str] = [f"--- {old_label}", f"+++ {new_label}"]
+    for tag, i1, i2, j1, j2 in sm_l.get_opcodes():
+        if tag == "equal":
+            continue
+        out.append(f"@@ -{i1 + 1},{i2 - i1} +{j1 + 1},{j2 - j1} @@")
+        if tag == "delete":
+            for ln in old_lines[i1:i2]:
+                if ln:
+                    seg = f"[-{ln}-]"
+                    out.append(_crop_line_to_spans(seg, [(0, len(seg))]))
+        elif tag == "insert":
+            for ln in new_lines[j1:j2]:
+                if ln:
+                    seg = f"{{+{ln}+}}"
+                    out.append(_crop_line_to_spans(seg, [(0, len(seg))]))
+        else:
+            a_toks = re.findall(r"\S+|\s+", "\n".join(old_lines[i1:i2]))
+            b_toks = re.findall(r"\S+|\s+", "\n".join(new_lines[j1:j2]))
+            sm_w = difflib.SequenceMatcher(None, a_toks, b_toks, autojunk=False)
+            cur_parts: list[str] = []
+            cur_len = 0
+            cur_spans: list[tuple[int, int]] = []
+
+            def _emit_seg(seg: str, is_edit: bool) -> None:
+                nonlocal cur_parts, cur_len, cur_spans
+                for idx_p, part in enumerate(seg.split("\n")):
+                    if idx_p > 0:
+                        if cur_spans:
+                            out.append(_crop_line_to_spans("".join(cur_parts), cur_spans))
+                        cur_parts, cur_len, cur_spans = [], 0, []
+                    if part:
+                        if is_edit:
+                            cur_spans.append((cur_len, cur_len + len(part)))
+                        cur_parts.append(part)
+                        cur_len += len(part)
+
+            for wt, ai1, ai2, bi1, bi2 in sm_w.get_opcodes():
+                if wt == "equal":
+                    _emit_seg("".join(a_toks[ai1:ai2]), False)
+                elif wt == "delete":
+                    del_s = "".join(a_toks[ai1:ai2])
+                    _emit_seg(f"[-{del_s}-]" if del_s.strip() else del_s, bool(del_s.strip()))
+                elif wt == "insert":
+                    ins_s = "".join(b_toks[bi1:bi2])
+                    _emit_seg(f"{{+{ins_s}+}}" if ins_s.strip() else ins_s, bool(ins_s.strip()))
+                else:
+                    del_s = "".join(a_toks[ai1:ai2])
+                    ins_s = "".join(b_toks[bi1:bi2])
+                    if del_s.strip():
+                        _emit_seg(f"[-{del_s}-]", True)
+                    if ins_s.strip():
+                        _emit_seg(f"{{+{ins_s}+}}", True)
+            if cur_spans:
+                out.append(_crop_line_to_spans("".join(cur_parts), cur_spans))
+    return "\n".join(out)
 
 
 def _section_lineage_tags(sec: dict) -> str:
@@ -470,15 +549,6 @@ def _resolve_merged_baseline_paths(run_dir: Path, sec: dict) -> list[Path]:
         for rel in merged_files_raw:
             if isinstance(rel, str) and rel:
                 raw_rels.append(rel)
-    elif isinstance(merged_files_raw, dict):
-        seen_keys: set[str] = set()
-        for sid in merged_from:
-            if sid in merged_files_raw and isinstance(merged_files_raw[sid], str):
-                raw_rels.append(merged_files_raw[sid])
-                seen_keys.add(sid)
-        for k, rel in merged_files_raw.items():
-            if k not in seen_keys and isinstance(rel, str) and rel:
-                raw_rels.append(rel)
 
     paths: list[Path] = []
     seen_paths: set[Path] = set()
@@ -527,6 +597,95 @@ def _word_or_unified_diff_bytes(old_bytes: bytes, new_path: Path, old_label: str
         return _word_or_unified_diff(tmp_old, new_path, old_label, new_label)
 
 
+def _can_section_diff_source(run_dir: Path, src: dict, src_secs: list[dict], new_bytes: bytes) -> bool:
+    """Return True when section files exist and re-join cleanly to match staged assembled bytes."""
+    if not src_secs or src.get("is_new"):
+        return False
+    chunks: list[bytes] = []
+    for s in src_secs:
+        sp = run_dir / s["file"]
+        if not sp.is_file():
+            return False
+        chunks.append(sp.read_bytes())
+    return _join_sections_clean(chunks, _detect_eol(chunks)) == new_bytes
+
+
+def _iter_source_diff_entries(
+    run_dir: Path,
+    src: dict,
+    src_secs: list[dict],
+    target_prefix: str,
+    diff_file_fn,
+    diff_bytes_fn,
+    preview_cap: int | None = None,
+) -> tuple[bool, list[str], list[str], list[tuple[str, dict | None, str]]]:
+    """
+    Shared per-section diff generator for `write_phase3_word_diff` and `write_revision_diff`.
+    Returns `(reordered, base_order, cur_order, entries)` where each entry is `(kind, sec_or_None, diff_text)`
+    with `kind` in `("order", "modified", "new", "unchanged")`.
+    """
+    orig_existing = [s for s in src_secs if not s.get("is_new") and s.get("start_line", 0) > 0]
+    base_order = [s["id"] for s in sorted(orig_existing, key=lambda x: x["start_line"])]
+    cur_order = [s["id"] for s in orig_existing]
+    reordered = base_order != cur_order
+    entries: list[tuple[str, dict | None, str]] = []
+    if reordered:
+        ord_lbl = "order" if target_prefix == "assembled" else "section order"
+        entries.append((
+            "order",
+            None,
+            f"--- baseline/{src['basename']} ({ord_lbl})\n"
+            f"+++ {target_prefix}/{src['basename']} ({ord_lbl})\n"
+            f"-order: {', '.join(base_order)}\n+order: {', '.join(cur_order)}",
+        ))
+
+    for s in src_secs:
+        sp = run_dir / s["file"]
+        b_rel = s.get("baseline_section_file")
+        bp = (run_dir / b_rel) if b_rel else None
+        lineage_tag = _section_lineage_tags(s)
+        merged_from = s.get("merged_from") or []
+        split_from = s.get("split_from")
+        comp_bytes = _collect_composite_baseline_bytes(run_dir, s) if (merged_from or s.get("merged_from_files")) else None
+
+        if comp_bytes is not None:
+            cur_bytes = sp.read_bytes()
+            merged_lbl = f"baseline/{s['id']}+{'+'.join(str(x) for x in merged_from)}" if merged_from else f"baseline/{s['id']}"
+            if comp_bytes.rstrip(b"\r\n") == cur_bytes.rstrip(b"\r\n"):
+                entries.append((
+                    "modified",
+                    s,
+                    f"--- {merged_lbl}\n+++ {target_prefix}/{s['id']}{lineage_tag}\n# Merged verbatim (no textual delta)",
+                ))
+            else:
+                to_lbl = f"{target_prefix}/{s['id']}" if target_prefix == "assembled" else f"{target_prefix}/{s['id']}{lineage_tag}"
+                d_txt = diff_bytes_fn(comp_bytes, sp, merged_lbl, to_lbl)
+                entries.append(("modified", s, d_txt.rstrip()))
+        elif s.get("is_new") or bp is None or not bp.is_file():
+            body_lines = ps.read_utf8_exact(sp, errors="replace").splitlines()
+            if preview_cap is not None:
+                shown_lines = body_lines[:preview_cap]
+                tail_note = [f"... (+{len(body_lines) - preview_cap} more lines)"] if len(body_lines) > preview_cap else []
+            else:
+                shown_lines = body_lines
+                tail_note = []
+            if split_from:
+                from_hdr = f"--- baseline/{split_from} (split)"
+                to_hdr = f"+++ {target_prefix}/{s['id']}{lineage_tag}"
+            else:
+                from_hdr = "--- /dev/null"
+                to_hdr = f"+++ {target_prefix}/{s['id']} (NEW){lineage_tag}"
+            diff_txt = f"{from_hdr}\n{to_hdr}\n" + "\n".join([*(f"+{ln}" for ln in shown_lines), *tail_note])
+            entries.append(("new", s, diff_txt))
+        elif bp.read_bytes() == sp.read_bytes():
+            entries.append(("unchanged", s, ""))
+        else:
+            to_lbl = f"{target_prefix}/{s['id']}" if target_prefix == "assembled" else f"{target_prefix}/{s['id']}{lineage_tag}"
+            d_txt = diff_file_fn(bp, sp, f"baseline/{s['id']}", to_lbl)
+            entries.append(("modified", s, d_txt.rstrip()))
+    return reordered, base_order, cur_order, entries
+
+
 def write_phase3_word_diff(run_dir: Path, manifest: dict | None = None) -> Path | None:
     """
     Auto-emit `<run_dir>/context/phase3_word_diff.md` with compact sentence-cropped,
@@ -566,87 +725,28 @@ def write_phase3_word_diff(run_dir: Path, manifest: dict | None = None) -> Path 
         new_bytes = asm_p.read_bytes()
         src_secs = secs_by_src.get(src_id, [])
 
-        # Prefer section-by-section diffs when sections align with assembled bytes
-        can_sec = bool(src_secs) and not src.get("is_new") and base_sec_dir.is_dir()
-        if can_sec:
-            chunks: list[bytes] = []
-            for s in src_secs:
-                sp = run_dir / s["file"]
-                if not sp.is_file():
-                    can_sec = False
-                    break
-                chunks.append(sp.read_bytes())
-            if can_sec and _join_sections_clean(chunks, _detect_eol(chunks)) != new_bytes:
-                can_sec = False
-
-        if can_sec:
-            orig_existing = [s for s in src_secs if not s.get("is_new") and s.get("start_line", 0) > 0]
-            base_order = [s["id"] for s in sorted(orig_existing, key=lambda x: x["start_line"])]
-            cur_order = [s["id"] for s in orig_existing]
-            if base_order != cur_order:
-                blocks.append((
-                    f"`{src_id}` — Section Order Changed (`{src['basename']}`)",
-                    f"--- baseline/{src['basename']} (order)\n+++ assembled/{src['basename']} (order)\n"
-                    f"-order: {', '.join(base_order)}\n+order: {', '.join(cur_order)}",
-                ))
-            for s in src_secs:
-                sp = run_dir / s["file"]
-                b_rel = s.get("baseline_section_file")
-                bp = (run_dir / b_rel) if b_rel else None
-                lineage_tag = _section_lineage_tags(s)
-                merged_from = s.get("merged_from") or []
-                split_from = s.get("split_from")
-                comp_bytes = _collect_composite_baseline_bytes(run_dir, s) if (merged_from or s.get("merged_from_files")) else None
-
-                if comp_bytes is not None:
-                    cur_bytes = sp.read_bytes()
-                    merged_lbl = f"baseline/{s['id']}+{ '+'.join(str(x) for x in merged_from) }" if merged_from else f"baseline/{s['id']}"
-                    if comp_bytes == cur_bytes:
-                        modified_secs += 1
-                        diff_txt = (
-                            f"--- {merged_lbl}\n"
-                            f"+++ assembled/{s['id']}{lineage_tag}\n"
-                            f"# Merged verbatim (no textual delta)"
-                        )
-                        blocks.append((
-                            f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, {s.get('role', '')}){lineage_tag}",
-                            diff_txt,
-                        ))
-                    else:
-                        modified_secs += 1
-                        d_txt = _compact_word_diff_bytes(comp_bytes, sp, merged_lbl, f"assembled/{s['id']}")
-                        if d_txt.strip():
-                            blocks.append((
-                                f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, {s.get('role', '')}){lineage_tag}",
-                                d_txt.rstrip(),
-                            ))
-                elif s.get("is_new") or bp is None or not bp.is_file():
+        if base_sec_dir.is_dir() and _can_section_diff_source(run_dir, src, src_secs, new_bytes):
+            _, _, _, entries = _iter_source_diff_entries(
+                run_dir, src, src_secs, "assembled",
+                _compact_word_diff, _compact_word_diff_bytes, preview_cap=30,
+            )
+            for kind, s, diff_txt in entries:
+                if kind == "order":
+                    blocks.append((f"`{src_id}` — Section Order Changed (`{src['basename']}`)", diff_txt))
+                elif kind == "unchanged":
+                    unchanged_secs += 1
+                elif kind == "new" and s is not None:
                     new_secs += 1
-                    body_lines = ps.read_utf8_exact(sp, errors="replace").splitlines()
-                    preview_lines = body_lines[:30]
-                    tail_note = [f"... (+{len(body_lines) - 30} more lines)"] if len(body_lines) > 30 else []
-                    if split_from:
-                        from_hdr = f"--- baseline/{split_from} (split)"
-                        to_hdr = f"+++ assembled/{s['id']}{lineage_tag}"
-                    else:
-                        from_hdr = "--- /dev/null"
-                        to_hdr = f"+++ assembled/{s['id']} (NEW){lineage_tag}"
-                    diff_txt = f"{from_hdr}\n{to_hdr}\n" + "\n".join(
-                        [*(f"+{ln}" for ln in preview_lines), *tail_note]
-                    )
                     blocks.append((
-                        f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, NEW){lineage_tag}",
+                        f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, NEW){_section_lineage_tags(s)}",
                         diff_txt,
                     ))
-                elif bp.read_bytes() == sp.read_bytes():
-                    unchanged_secs += 1
-                else:
+                elif kind == "modified" and s is not None:
                     modified_secs += 1
-                    d_txt = _compact_word_diff(bp, sp, f"baseline/{s['id']}", f"assembled/{s['id']}")
-                    if d_txt.strip():
+                    if diff_txt.strip():
                         blocks.append((
-                            f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, {s.get('role', '')}){lineage_tag}",
-                            d_txt.rstrip(),
+                            f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, {s.get('role', '')}){_section_lineage_tags(s)}",
+                            diff_txt,
                         ))
         else:
             if old_bytes == new_bytes:
@@ -778,70 +878,15 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         # Prefer per-section diffs (`baseline_sections/*` vs `sections/*`) when `assembled/` matches joined `sections/`
         # so paragraph splits & heading renames never misalign across section boundaries!
         src_secs = secs_by_src.get(src["id"], [])
-        sec_chunks: list[bytes] = []
-        can_section_diff = bool(src_secs) and not src.get("is_new")
-        if can_section_diff:
-            for s in src_secs:
-                sp = run_dir / s["file"]
-                if not sp.is_file():
-                    can_section_diff = False
-                    break
-                sec_chunks.append(sp.read_bytes())
-        if can_section_diff:
-            joined_cur = _join_sections_clean(sec_chunks, _detect_eol(sec_chunks))
-            if joined_cur != new_bytes:
-                can_section_diff = False
-
-        if can_section_diff:
-            sec_diff_blocks: list[str] = []
-            # Detect section reorders explicitly so unchanged reordered sections are never hidden
-            orig_existing = [s for s in src_secs if not s.get("is_new") and s.get("start_line", 0) > 0]
-            base_order = [s["id"] for s in sorted(orig_existing, key=lambda x: x["start_line"])]
-            cur_order = [s["id"] for s in orig_existing]
-            if base_order != cur_order:
-                sec_diff_blocks.append(
-                    f"--- baseline/{src['basename']} (section order)\n"
-                    f"+++ final/{src['basename']} (section order)\n"
-                    f"-order: {', '.join(base_order)}\n"
-                    f"+order: {', '.join(cur_order)}"
-                )
-            for s in src_secs:
-                sp = run_dir / s["file"]
-                b_rel = s.get("baseline_section_file")
-                bp = (run_dir / b_rel) if b_rel else None
-                lineage_tag = _section_lineage_tags(s)
-                merged_from = s.get("merged_from") or []
-                split_from = s.get("split_from")
-                comp_bytes = _collect_composite_baseline_bytes(run_dir, s) if (merged_from or s.get("merged_from_files")) else None
-
-                if comp_bytes is not None:
-                    merged_lbl = f"baseline/{s['id']}+{ '+'.join(str(x) for x in merged_from) }" if merged_from else f"baseline/{s['id']}"
-                    if comp_bytes == sp.read_bytes():
-                        sec_diff_blocks.append(
-                            f"--- {merged_lbl}\n+++ final/{s['id']}{lineage_tag}\n# Merged verbatim (no textual delta)"
-                        )
-                    else:
-                        d_sec = _word_or_unified_diff_bytes(comp_bytes, sp, merged_lbl, f"final/{s['id']}{lineage_tag}")
-                        if d_sec.strip():
-                            sec_diff_blocks.append(d_sec.rstrip())
-                elif s.get("is_new") or bp is None or not bp.is_file():
-                    if split_from:
-                        from_hdr = f"--- baseline/{split_from} (split)"
-                        to_hdr = f"+++ final/{s['id']}{lineage_tag}"
-                    else:
-                        from_hdr = "--- /dev/null"
-                        to_hdr = f"+++ final/{s['id']} (NEW){lineage_tag}"
-                    sec_diff_blocks.append(
-                        f"{from_hdr}\n{to_hdr}\n"
-                        + "\n".join(f"+{ln}" for ln in ps.read_utf8_exact(sp, errors="replace").splitlines())
-                    )
-                elif bp.read_bytes() != sp.read_bytes():
-                    d_sec = _word_or_unified_diff(bp, sp, f"baseline/{s['id']}", f"final/{s['id']}{lineage_tag}")
-                    if d_sec.strip():
-                        sec_diff_blocks.append(d_sec.rstrip())
+        if _can_section_diff_source(run_dir, src, src_secs, new_bytes):
+            reordered, _, _, entries = _iter_source_diff_entries(
+                run_dir, src, src_secs, "final",
+                _word_or_unified_diff, _word_or_unified_diff_bytes, preview_cap=None,
+            )
+            sec_diff_blocks = [d_txt for kind, _s, d_txt in entries if kind != "unchanged" and d_txt.strip()]
             if sec_diff_blocks:
-                reord_tag = ", reordered" if base_order != cur_order else ""
-                n_mod = len(sec_diff_blocks) - (1 if base_order != cur_order else 0)
+                reord_tag = ", reordered" if reordered else ""
+                n_mod = len(sec_diff_blocks) - (1 if reordered else 0)
                 file_diffs.append((f"{src['basename']} (`{src['id']}` — {n_mod} modified section(s){reord_tag})", "\n\n".join(sec_diff_blocks)))
             else:
                 file_diffs.append((f"{src['basename']} (`{src['id']}`)", _word_or_unified_diff(base_p, asm_p, f"baseline/{src['basename']}", f"final/{src['basename']}")))
@@ -869,7 +914,16 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
             if (run_dir / b_rel).read_bytes() == sec_p.read_bytes():
                 unchanged_cnt += 1
                 continue
-        old_m = sec.get("metrics") or {}
+        if not sec.get("is_new"):
+            comp_b = _collect_composite_baseline_bytes(run_dir, sec) if is_merged else None
+            if comp_b is not None:
+                old_m = sm.section_metrics(comp_b.decode("utf-8", errors="replace"), sec["role"])
+            elif b_rel and (run_dir / b_rel).is_file():
+                old_m = sm.section_metrics(ps.read_utf8_exact(run_dir / b_rel), sec["role"])
+            else:
+                old_m = sec.get("metrics") or {}
+        else:
+            old_m = sec.get("metrics") or {}
         new_m = sm.section_metrics(ps.read_utf8_exact(sec_p), sec["role"])
         ow, nw = old_m.get("words", 0), new_m.get("words", 0)
         if sec.get("is_new"):
@@ -950,31 +1004,64 @@ _FIG_HEAD_RE = re.compile(
 )
 
 
+def _has_stale_title(haystack: str, old_t: str, new_t: str) -> bool:
+    """Return True if `old_t` still appears in `haystack` outside any occurrence of `new_t` (handles shortened & lengthened titles)."""
+    if not old_t or old_t == new_t or old_t not in haystack:
+        return False
+    if new_t and new_t in old_t:
+        # Shortened title (`new_t` is a substring of `old_t`): presence of `old_t` proves stale text remains.
+        return True
+    if new_t and old_t in new_t:
+        # Lengthened title (`old_t` is a substring of `new_t`): check outside existing `new_t` matches.
+        return old_t in haystack.replace(new_t, "")
+    return not (new_t and new_t in haystack)
+
+
+def _replace_stale_title(line: str, old_t: str, new_t: str) -> str:
+    """Idempotently replace `old_t` with `new_t` even when one title is a substring of the other."""
+    if not _has_stale_title(line, old_t, new_t):
+        return line
+    if new_t and old_t in new_t and new_t in line:
+        return new_t.join(seg.replace(old_t, new_t) for seg in line.split(new_t))
+    return line.replace(old_t, new_t)
+
+
+def _strip_outer_whole_emph(text: str) -> str:
+    """Strip balanced whole-string outer Markdown emphasis without stripping inner species italics (`*E. coli* ... *K. pneumoniae*`)."""
+    s = text.strip()
+    for tok in ("***", "**", "__", "*", "_"):
+        if s.startswith(tok) and s.endswith(tok) and len(s) > 2 * len(tok):
+            inner = s[len(tok):-len(tok)]
+            if tok not in inner:
+                return inner.strip()
+    return s
+
+
 def _extract_draft_fig_titles(text: str) -> dict[str, str]:
     """Extract structured Main / Extended Data Figure legend titles from an assembled draft."""
     import check_integrity as ci
 
     titles: dict[str, str] = {}
-    # 1. Whole bold title: `**Fig. 1 | Title.**`, `**Fig. 1. Title.**`, `**Fig. 1 — Title.**`
+    # 1. Whole bold title: `**Fig. 1 | Title.**`, `**Fig. 1 | Host range of *E. coli***`, `**Fig. 1 - Title.**`
     bold_wrap_re = re.compile(
-        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.—–])\s*((?:(?!\*\*|__).)+?)(?:\*\*|__)",
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.—–]|\s+-\s+)\s*((?:(?!\*\*|__).)+?(?:\*(?=\*\*)|_(?=__))?)(?:\*\*|__)(?![*_])",
         re.IGNORECASE,
     )
     # 2. Bold label + separate bold title: `**Fig. 1.** **Title.** ...` or `**Fig. 1** — **Title.**`
     bold_split_re = re.compile(
-        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.—–])?(?:\*\*|__)\s*(?:\||[:.—–])?\s*(?:\*\*|__)((?:(?!\*\*|__).)+?)(?:\*\*|__)",
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||[:.—–])?(?:\*\*|__)\s*(?:\||[:.—–]|\s*-\s*)?\s*(?:\*\*|__)((?:(?!\*\*|__).)+?(?:\*(?=\*\*)|_(?=__))?)(?:\*\*|__)(?![*_])",
         re.IGNORECASE,
     )
     # 3. Bold label + plain/italic title sentence: `**Fig. 1.** *E. coli* host range. **a**, ...` or `**Fig. 4** — Title.`
     bold_label_re = re.compile(
-        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:(?:\||[:.—–])(?:\*\*|__)|(?:\*\*|__)\s*(?:\||[:.—–]))\s+(.+)$",
+        r"^[ \t]{0,3}(?:\*\*|__)(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:(?:\||[:.—–])(?:\*\*|__)|(?:\*\*|__)\s*(?:\||[:.—–]|\s*-\s*))\s+(.+)$",
         re.IGNORECASE,
     )
     for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._fence_toggle):
         m = bold_wrap_re.match(clean) or bold_split_re.match(clean) or _FIG_HEAD_RE.match(clean)
         if m:
             key = _canon_fig_key(m.group(1), m.group(2))
-            title = ps.strip_closing_atx(m.group(3)).strip("*_ ")
+            title = _strip_outer_whole_emph(ps.strip_closing_atx(m.group(3)))
         else:
             ml = bold_label_re.match(clean)
             if not ml:
@@ -995,7 +1082,7 @@ def _extract_figspec_titles(text: str) -> dict[str, str]:
 
     titles: dict[str, str] = {}
     bullet_re = re.compile(
-        r"^[ \t]{0,3}[-*+][ \t]+(?:\*\*|__)(?:Main\s+)?(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:|—|–)\s*((?:(?!\*\*|__).)+?)(?:\*\*|__)",
+        r"^[ \t]{0,3}[-*+][ \t]+(?:\*\*|__)(?:Main\s+)?(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:|\.|—|–|\s+-\s+)\s*((?:(?!\*\*|__).)+?(?:\*(?=\*\*)|_(?=__))?)(?:\*\*|__)(?![*_])",
         re.IGNORECASE,
     )
     trailing_meta_re = re.compile(r"\s*\((?:panels?\b|`)[^)]*\)\s*:?\s*$", re.IGNORECASE)
@@ -1004,7 +1091,7 @@ def _extract_figspec_titles(text: str) -> dict[str, str]:
         if not m:
             continue
         key = _canon_fig_key(m.group(1), m.group(2))
-        raw_t = trailing_meta_re.sub("", ps.strip_closing_atx(m.group(3)).strip("*_ ")).rstrip(":").strip()
+        raw_t = trailing_meta_re.sub("", _strip_outer_whole_emph(ps.strip_closing_atx(m.group(3)))).rstrip(":.").strip()
         if key not in titles and raw_t:
             titles[key] = raw_t
     return titles
@@ -1038,12 +1125,12 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     if cover_p.is_file():
         cover_txt = ps.read_utf8_exact(cover_p, errors="replace")
         issues: list[str] = []
-        if new_title and new_title not in cover_txt:
-            if old_title and old_title in cover_txt:
+        if new_title:
+            if old_title and _has_stale_title(cover_txt, old_title, new_title):
                 issues.append(f"Title updated (`{old_title}` -> `{new_title}`) — update `COVER_LETTER.md`.")
-            else:
+            elif new_title not in cover_txt:
                 issues.append(f"Current Title (`{new_title}`) not found verbatim in `COVER_LETTER.md`.")
-        cover_norm = re.sub(r"\bED\s+(Fig(?:ure)?s?\.?|Tables?)\b", r"Extended Data \1", cover_txt, flags=re.IGNORECASE)
+        cover_norm = ps.normalize_ed_xrefs(cover_txt)
         cover_figs = {x for x in ci.extract_xref_bases(cover_norm) if x.startswith(("Fig. ", "Extended Data Fig. "))}
         missing_in_draft = sorted(cover_figs - new_figs)
         if missing_in_draft:
@@ -1057,14 +1144,14 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     figspec_p = Path(manifest["figure_spec_path"]) if manifest.get("figure_spec_path") else (draft_dir / "FIGURE_SPEC.md")
     if figspec_p.is_file():
         fs_txt = ps.read_utf8_exact(figspec_p, errors="replace")
-        fs_norm = re.sub(r"\bED\s+(Fig(?:ure)?s?\.?|Tables?)\b", r"Extended Data \1", fs_txt, flags=re.IGNORECASE)
+        fs_norm = ps.normalize_ed_xrefs(fs_txt)
         fs_figs = {x for x in ci.extract_xref_bases(fs_norm) if x.startswith(("Fig. ", "Extended Data Fig. "))}
         added_figs = sorted(new_figs - old_figs)
         dropped_figs = sorted(old_figs - new_figs)
         fs_only = sorted(fs_figs - new_figs)
         fs_issues: list[str] = []
         fs_action_needed = False
-        if new_title and old_title and new_title != old_title and old_title in fs_txt and new_title not in fs_txt:
+        if new_title and old_title and _has_stale_title(fs_txt, old_title, new_title):
             fs_action_needed = True
             fs_issues.append(f"Manuscript Title updated (`{old_title}` -> `{new_title}`) — update `{figspec_p.name}`.")
         if added_figs:
@@ -1096,13 +1183,13 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
 
 _FIG_HEAD_SYNC_RE = re.compile(
     r"^(?P<pre>[ \t]{0,3}#{2,4}[ \t]+)(?P<open_emph>\*{1,3}|_{1,2})?"
-    r"(?P<lbl>(?:Main\s+)?(?P<ed>Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(?P<num>\d+)\s*(?:\||:|\.|—|–))"
+    r"(?P<lbl>(?:Main\s+)?(?P<ed>Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(?P<num>\d+)\s*(?:\||:|\.|—|–|\s+-\s+))"
     r"(?P<mid_emph>\*{1,3}|_{1,2})?(?P<sp>\s*)(?P<body>.+?)(?P<close>(?:[ \t]+#+)?[ \t]*)$",
     re.IGNORECASE,
 )
 _FIG_BULLET_SYNC_RE = re.compile(
-    r"^(?P<pre>[ \t]{0,3}[-*+][ \t]+(?P<wrap>\*\*|__)(?:Main\s+)?(?P<ed>Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(?P<num>\d+)\s*(?:\||:|—|–)\s*)"
-    r"(?P<body>(?:(?!\*\*|__).)+?)(?P<tail>(?P=wrap).*)$",
+    r"^(?P<pre>[ \t]{0,3}[-*+][ \t]+(?P<wrap>\*\*|__)(?:Main\s+)?(?P<ed>Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(?P<num>\d+)\s*(?:\||:|\.|—|–|\s+-\s+)\s*)"
+    r"(?P<body>(?:(?!\*\*|__).)+?(?:\*(?=\*\*)|_(?=__))?)(?P<tail>(?P=wrap).*)$",
     re.IGNORECASE,
 )
 _FIGSPEC_TRAILING_META_RE = re.compile(r"(\s*\((?:panels?\b|`)[^)]*\)\s*:?\s*)$", re.IGNORECASE)
@@ -1168,11 +1255,14 @@ def _sync_figure_spec_titles(
     for idx, raw, clean in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=False):
         eol = "\r\n" if raw.endswith("\r\n") else ("\n" if raw.endswith("\n") else "")
         line_no_eol = raw[:-len(eol)] if eol else raw
+        bom = "\ufeff" if (idx == 0 and line_no_eol.startswith("\ufeff")) else ""
+        if bom:
+            line_no_eol = line_no_eol[1:]
         if h1_change is not None:
             old_h1, new_h1 = h1_change
-            if old_h1 in line_no_eol and new_h1 not in line_no_eol:
-                line_no_eol = line_no_eol.replace(old_h1, new_h1)
-                lines[idx] = line_no_eol + eol
+            if _has_stale_title(line_no_eol, old_h1, new_h1):
+                line_no_eol = _replace_stale_title(line_no_eol, old_h1, new_h1)
+                lines[idx] = bom + line_no_eol + eol
                 if "Manuscript Title" not in updated:
                     updated.append("Manuscript Title")
                 continue
@@ -1195,7 +1285,12 @@ def _sync_figure_spec_titles(
                     inner = body[:-len(open_e)]
                 elif not open_e and not mid_e:
                     for w_tok in ("***", "**", "__", "*", "_"):
-                        if inner.startswith(w_tok) and inner.endswith(w_tok) and len(inner) > 2 * len(w_tok):
+                        if (
+                            inner.startswith(w_tok)
+                            and inner.endswith(w_tok)
+                            and len(inner) > 2 * len(w_tok)
+                            and w_tok not in inner[len(w_tok):-len(w_tok)]
+                        ):
                             open_e_body = w_tok
                             inner = inner[len(w_tok):-len(w_tok)]
                             m_meta = _FIGSPEC_TRAILING_META_RE.search(inner)
@@ -1205,7 +1300,7 @@ def _sync_figure_spec_titles(
                             core_clean = core.rstrip(":").strip()
                             if _norm_fig_title(core_clean) != _norm_fig_title(new_t):
                                 lines[idx] = (
-                                    f"{mh.group('pre')}{mh.group('lbl')}{mh.group('sp')}"
+                                    f"{bom}{mh.group('pre')}{mh.group('lbl')}{mh.group('sp')}"
                                     f"{open_e_body}{new_t}{colon_tail}{meta_tail}{open_e_body}{mh.group('close')}{eol}"
                                 )
                                 if fkey not in updated:
@@ -1221,7 +1316,7 @@ def _sync_figure_spec_titles(
                 core_clean = core.rstrip(":").strip()
                 if _norm_fig_title(core_clean) != _norm_fig_title(new_t):
                     lines[idx] = (
-                        f"{mh.group('pre')}{open_e}{mh.group('lbl')}{mid_e}{mh.group('sp')}"
+                        f"{bom}{mh.group('pre')}{open_e}{mh.group('lbl')}{mid_e}{mh.group('sp')}"
                         f"{new_t}{colon_tail}{meta_tail}{end_e}{mh.group('close')}{eol}"
                     )
                     if fkey not in updated:
@@ -1234,13 +1329,13 @@ def _sync_figure_spec_titles(
             if fkey in fig_changes:
                 _, new_t = fig_changes[fkey]
                 body = mb.group("body")
-                colon_tail = ":" if body.rstrip().endswith(":") else ""
-                body_no_colon = body.rstrip()[:-1] if colon_tail else body
-                m_meta = _FIGSPEC_TRAILING_META_RE.search(body_no_colon)
+                punct_tail = body.rstrip()[-1] if body.rstrip().endswith((":", ".")) else ""
+                body_no_punct = body.rstrip()[:-1] if punct_tail else body
+                m_meta = _FIGSPEC_TRAILING_META_RE.search(body_no_punct)
                 meta_tail = m_meta.group(1) if m_meta else ""
-                core_clean = (body_no_colon[:m_meta.start()] if m_meta else body_no_colon).strip()
+                core_clean = (body_no_punct[:m_meta.start()] if m_meta else body_no_punct).strip()
                 if _norm_fig_title(core_clean) != _norm_fig_title(new_t):
-                    lines[idx] = f"{mb.group('pre')}{new_t}{meta_tail}{colon_tail}{mb.group('tail')}{eol}"
+                    lines[idx] = f"{bom}{mb.group('pre')}{new_t}{meta_tail}{punct_tail}{mb.group('tail')}{eol}"
                     if fkey not in updated:
                         updated.append(fkey)
     return "".join(lines), updated
@@ -1262,14 +1357,14 @@ def _sync_cover_letter_titles(
         changed_line = False
         if h1_change is not None:
             old_h1, new_h1 = h1_change
-            if old_h1 in line_no_eol and new_h1 not in line_no_eol:
-                line_no_eol = line_no_eol.replace(old_h1, new_h1)
+            if _has_stale_title(line_no_eol, old_h1, new_h1):
+                line_no_eol = _replace_stale_title(line_no_eol, old_h1, new_h1)
                 changed_line = True
                 if "Manuscript Title" not in updated:
                     updated.append("Manuscript Title")
         for fkey, (old_t, new_t) in fig_changes.items():
-            if len(old_t) >= 8 and old_t in line_no_eol and new_t not in line_no_eol:
-                line_no_eol = line_no_eol.replace(old_t, new_t)
+            if len(old_t) >= 8 and _has_stale_title(line_no_eol, old_t, new_t):
+                line_no_eol = _replace_stale_title(line_no_eol, old_t, new_t)
                 changed_line = True
                 if fkey not in updated:
                     updated.append(fkey)
@@ -1355,8 +1450,8 @@ def _scan_stale_companion_artifacts(
         for label, old_t, new_t in title_pairs:
             norm_old = _norm_fig_title(old_t)
             norm_new = _norm_fig_title(new_t)
-            if (old_t in haystack or (len(norm_old) >= 8 and norm_old in norm_hay)) and (
-                new_t not in haystack and (not norm_new or norm_new not in norm_hay)
+            if _has_stale_title(haystack, old_t, new_t) or (
+                len(norm_old) >= 8 and _has_stale_title(norm_hay, norm_old, norm_new)
             ):
                 stale.append(label)
         return stale
@@ -1841,13 +1936,16 @@ def restore_backup(
             for sid, target, cur_bytes in to_remove:
                 target.unlink()
                 unlinked.append((target, cur_bytes))
+    except ps.BatchRollbackError as exc:
+        return False, msgs + [f"CRITICAL ERROR during restore (PARTIAL ROLLBACK FAILURE): {exc}"]
     except Exception as exc:
         # Roll back any unlinked created files AND any overwritten restores so restore is all-or-nothing
+        rb_errors: list[str] = []
         for u_path, u_bytes in reversed(unlinked):
             try:
                 ps.atomic_write_bytes(u_path, u_bytes, preserve_mode=False)
-            except Exception:
-                pass
+            except Exception as rb_exc:
+                rb_errors.append(f"{u_path}: {rb_exc}")
         if wrote_restores:
             for r_path, prev_bytes in reversed(pre_restore_live):
                 try:
@@ -1855,8 +1953,12 @@ def restore_backup(
                         r_path.unlink(missing_ok=True)
                     else:
                         ps.atomic_write_bytes(r_path, prev_bytes, preserve_mode=True)
-                except Exception:
-                    pass
+                except Exception as rb_exc:
+                    rb_errors.append(f"{r_path}: {rb_exc}")
+        if rb_errors:
+            return False, msgs + [
+                f"CRITICAL ERROR during restore (PARTIAL ROLLBACK FAILURE: {'; '.join(rb_errors)}): {exc}"
+            ]
         return False, msgs + [f"ERROR during restore (rolled back cleanly): {exc}"]
 
     if restores:

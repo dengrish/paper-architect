@@ -54,11 +54,12 @@ LATEX_TEN_EXP_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0
 TEN_UNICODE_EXP_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)|(?<=\d[×xX]))10([⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
 
 # Unit suffixes (longest first; supports SI & microbiology/lab/physics units and slash denominators)
-_SIMPLE_UNIT = (
-    r"(?:%|pp|PFU|CFU|rpm|IU|min|hrs?|days?|wks?|yrs?|k?Da|[kMG]?Hz|[kMG]?Pa"
+_UNIT_CORE = (
+    r"%|pp|PFU|CFU|rpm|IU|min|hrs?|days?|wks?|yrs?|k?Da|[kMG]?Hz|[kMG]?Pa"
     r"|kbp|Mbp|Gbp|kb|Mb|Gb|bp|nt|aa|[kMGT]?eV|dB|[mkMG]W|[munµ]A|[kM]J|k?cal|kN"
-    r"|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B|[gLmMsVhK]|[×xXkMB])"
+    r"|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B"
 )
+_SIMPLE_UNIT = rf"(?:{_UNIT_CORE}|[gLmMsVhK]|[×xXkMB])"
 _DENOM_UNIT = r"(?:[kcdmunpfµ][gLlmMsV]|[gLlmMsVhK]|k?Da|mol|min|hrs?|days?|wks?|yrs?|kbp|Mbp|Gbp|bp|kb|Mb|Gb)"
 _UNIT_ALT = rf"(?:{_SIMPLE_UNIT}(?:/{_DENOM_UNIT})?)"
 
@@ -72,11 +73,7 @@ SCI_RE = re.compile(
     r")"
 )
 
-UNIT_SUFFIX_RE = re.compile(
-    rf"((?:%|pp|PFU|CFU|rpm|IU|min|hrs?|days?|wks?|yrs?|k?Da|[kMG]?Hz|[kMG]?Pa"
-    rf"|kbp|Mbp|Gbp|kb|Mb|Gb|bp|nt|aa|[kMGT]?eV|dB|[mkMG]W|[munµ]A|[kM]J|k?cal|kN"
-    rf"|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B|[gLmMsVhK]|[xkMB])(?:/{_DENOM_UNIT})?)$"
-)
+UNIT_SUFFIX_RE = re.compile(rf"((?:{_UNIT_CORE}|[gLmMsVhK]|[xkMB])(?:/{_DENOM_UNIT})?)$")
 
 LATEX_CITE_RE = re.compile(r"\\cite[a-z]*(?:\[[^\]\n]*\]){0,2}\{[^}]*\}")
 CODE_FENCE_RE = ci.CODE_FENCE_RE
@@ -149,57 +146,54 @@ def _mask_display_xrefs(text: str) -> str:
     return "".join(out)
 
 
+_NUM_LB = r"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)"
 _UNSIGNED_NUM = r"(?:(?:[1-9]\d{0,2}(?:,\d{3}){1,6}|\d+)(?:\.\d+)?|\.\d+)"
 _SCI_NUM_UNSIGNED = rf"(?:10\^[-+]?\d+|{_UNSIGNED_NUM}(?:\s*[×xX]\s*10\^[-+]?\d+|[eE][-+]?\d+)?)"
 _SCI_NUM_SIGNED = rf"(?:[-+])?{_SCI_NUM_UNSIGNED}"
 _DIST_FOLD_CHAIN_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)"
-    rf"{_SCI_NUM_SIGNED}-(?:,\s*{_SCI_NUM_SIGNED}-){{0,12}}(?:,\s*|\s+)(?:and|or|to)\s+{_SCI_NUM_SIGNED}-fold"
+    rf"{_NUM_LB}{_SCI_NUM_SIGNED}-(?:,\s*{_SCI_NUM_SIGNED}-){{0,12}}(?:,\s*|\s+)(?:and|or|to)\s+{_SCI_NUM_SIGNED}-fold"
     r"(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _DIST_FOLD_ITEM_RE = re.compile(rf"({_SCI_NUM_SIGNED})-(?=(?:,|\s+(?:and|or|to)\b))", re.IGNORECASE)
 # Unspaced ASCII hyphen ranges propagate unambiguous units (avoiding algebraic `1-2x`, `10-3m`).
-_HYPHEN_SAFE_SIMPLE_UNIT = (
-    r"(?:%|pp|PFU|CFU|rpm|IU|min|hrs?|days?|wks?|yrs?|k?Da|[kMG]?Hz|[kMG]?Pa"
-    r"|kbp|Mbp|Gbp|kb|Mb|Gb|bp|nt|aa|[kMGT]?eV|dB|[mkMG]W|[munµ]A|[kM]J|k?cal|kN"
-    r"|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B|×)"
-)
+_HYPHEN_SAFE_SIMPLE_UNIT = rf"(?:{_UNIT_CORE}|×)"
 _HYPHEN_SAFE_UNIT_ALT = rf"(?:{_HYPHEN_SAFE_SIMPLE_UNIT}(?:/{_DENOM_UNIT})?|{_SIMPLE_UNIT}/{_DENOM_UNIT})"
 
-_SCI_EXP_TAIL = rf"(?:\s*[×xX]\s*10\^[-+]?\d+{_UNIT_ALT}?|[eE][-+]?\d+{_UNIT_ALT}?)"
+# Distribute ONLY explicit `× 10^k` scientific tails (`1.2–3.4 × 10^-5`, `1.2 ± 0.3 × 10^-5`);
+# NEVER distribute `e`-notation (`0.842 ± 1e-3`, `0.05–1e-5`, `1.0 - 1e-5`), which binds tightly to its own mantissa.
+_SCI_EXP_TAIL = rf"\s*[×xX]\s*10\^[-+]?\d+{_UNIT_ALT}?"
 _RANGE_OR_PM_SCI_EXP_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)"
-    rf"((?:[-+])?{_UNSIGNED_NUM})\s*(?:([–]|\bto\b)\s*((?:[-+])?{_UNSIGNED_NUM})|([-±])\s*({_UNSIGNED_NUM}))({_SCI_EXP_TAIL})"
+    rf"{_NUM_LB}((?:[-+])?{_UNSIGNED_NUM})\s*(?:([–]|\bto\b)\s*((?:[-+])?{_UNSIGNED_NUM})|([-±])\s*({_UNSIGNED_NUM}))({_SCI_EXP_TAIL})"
     r"(?!(?:[A-Za-z0-9µ]|\.\d|\^[-+]?\d|_{1,2}[A-Za-z0-9]))"
 )
 _PM_FOLD_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*±\s*({_SCI_NUM_UNSIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
+    rf"{_NUM_LB}({_SCI_NUM_SIGNED})\s*±\s*({_SCI_NUM_UNSIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _PM_UNIT_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*±\s*({_SCI_NUM_UNSIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
+    rf"{_NUM_LB}({_SCI_NUM_SIGNED})\s*±\s*({_SCI_NUM_UNSIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _RANGE_FOLD_ENDASH_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
+    rf"{_NUM_LB}({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _RANGE_FOLD_TO_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s+\bto\b\s+({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
+    rf"{_NUM_LB}({_SCI_NUM_SIGNED})\s+\bto\b\s+({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _RANGE_FOLD_HYPHEN_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
+    rf"{_NUM_LB}({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _RANGE_UNIT_ENDASH_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
+    rf"{_NUM_LB}({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _RANGE_UNIT_TO_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s+\bto\b\s+({_SCI_NUM_SIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
+    rf"{_NUM_LB}({_SCI_NUM_SIGNED})\s+\bto\b\s+({_SCI_NUM_SIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _RANGE_UNIT_HYPHEN_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})({_HYPHEN_SAFE_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
+    rf"{_NUM_LB}({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})({_HYPHEN_SAFE_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _HYPHEN_ID_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
 _NON_RANGE_TO_PREFIX_RE = re.compile(
@@ -527,7 +521,7 @@ def _lexical_tokens(window: str) -> set[str]:
     """Extract content-bearing lexical tokens from a ±10-word window (excluding stopwords & generic stat acronyms)."""
     if not window:
         return set()
-    cleaned = ci.TEMPLATE_TOKEN_RE.sub(" ", window)
+    cleaned = ci._HTML_ANY_TAG_RE.sub(" ", ci.TEMPLATE_TOKEN_RE.sub(" ", window))
     cleaned = re.sub(r"[`*_~|<>()\[\]{}]+", " ", cleaned)
     toks: set[str] = set()
     for w in re.findall(r"[a-z]{4,}", cleaned.lower()):
@@ -585,11 +579,14 @@ def _word_window_in_lines(lines: list[str], line_idx: int, start: int, end: int,
     return " ".join([*left_slice, mid, *right_slice]).strip()
 
 
-def extract_numbers_with_windows(text: str, word_radius: int = 10) -> dict[str, list[str]]:
-    """Extract normalized numeric tokens mapped to their surrounding ±`word_radius`-word windows."""
-    clean = preprocess_for_numbers(text)
-    lines = clean.splitlines()
-    found: dict[str, list[str]] = {}
+def _extract_numbers_and_windows(
+    text: str,
+    word_radius: int = 10,
+) -> tuple[dict[str, list[str]], dict[str, list[str]], list[str]]:
+    """Single-pass extractor returning `(contexts_by_tok, windows_by_tok, preprocessed_lines)`."""
+    lines = preprocess_for_numbers(text).splitlines()
+    ctxs: dict[str, list[str]] = {}
+    wins: dict[str, list[str]] = {}
     for idx, line in enumerate(lines):
         if line.lstrip().startswith("#"):
             continue
@@ -598,55 +595,73 @@ def extract_numbers_with_windows(text: str, word_radius: int = 10) -> dict[str, 
             norm = normalize_token(raw)
             if not norm or norm in ("-", "+"):
                 continue
-            win = _word_window_in_lines(lines, idx, m.start(), m.end(), radius=word_radius)
-            found.setdefault(norm, []).append(win)
-    return found
+            start = max(0, m.start() - 35)
+            end = min(len(line), m.end() + 35)
+            ctxs.setdefault(norm, []).append(line[start:end].strip())
+            wins.setdefault(norm, []).append(_word_window_in_lines(lines, idx, m.start(), m.end(), radius=word_radius))
+    return ctxs, wins, lines
+
+
+def _extract_files_numbers_and_windows(
+    texts: list[str],
+    word_radius: int = 10,
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    merged_ctxs: dict[str, list[str]] = {}
+    merged_wins: dict[str, list[str]] = {}
+    for text in texts:
+        ctxs, wins, _ = _extract_numbers_and_windows(text, word_radius=word_radius)
+        for tok, c_list in ctxs.items():
+            merged_ctxs.setdefault(tok, []).extend(c_list)
+        for tok, w_list in wins.items():
+            merged_wins.setdefault(tok, []).extend(w_list)
+    return merged_ctxs, merged_wins
+
+
+def extract_numbers_with_windows(text: str, word_radius: int = 10) -> dict[str, list[str]]:
+    """Extract normalized numeric tokens mapped to their surrounding ±`word_radius`-word windows."""
+    return _extract_numbers_and_windows(text, word_radius=word_radius)[1]
 
 
 def extract_windows_from_files(texts: list[str], word_radius: int = 10) -> dict[str, list[str]]:
-    merged: dict[str, list[str]] = {}
-    for text in texts:
-        for tok, wins in extract_numbers_with_windows(text, word_radius=word_radius).items():
-            merged.setdefault(tok, []).extend(wins)
-    return merged
+    return _extract_files_numbers_and_windows(texts, word_radius=word_radius)[1]
 
 
 def _normalize_ic_scalar(raw_val: object) -> str:
     """Normalize a single numeric value from an IC resolution entry using audit_numbers' exact tokenizer."""
+    if isinstance(raw_val, bool) or raw_val is None:
+        return ""
     s = str(raw_val).strip()
     if not s:
         return ""
     extracted = extract_numbers_with_context(s)
     if len(extracted) == 1:
         return next(iter(extracted))
-    return normalize_token(s)
+    nt = normalize_token(s)
+    return nt if (nt and parse_decimal_for_rounding(nt) is not None) else ""
 
 
 def _lookup_registry_key(registry: object, key: str) -> tuple[bool, object]:
-    """Resolve exact or dot/slash-delimited key path inside a JSON numbers registry."""
+    """Resolve exact or slash/dot-delimited key path inside a JSON numbers registry."""
     if not isinstance(registry, (dict, list)) or not key:
         return False, None
     if isinstance(registry, dict) and key in registry:
         return True, registry[key]
-    sep = "." if "." in key else ("/" if "/" in key else None)
-    if sep is None:
-        return False, None
-    cur: object = registry
-    for part in key.split(sep):
-        if isinstance(cur, dict):
-            if part in cur:
+    # Prefer `/` when present so keys containing dots (`models/v1.2/auroc`, `fig1/cutoff_0.05`) resolve cleanly.
+    seps = [s for s in ("/", ".") if s in key]
+    for sep in seps:
+        cur: object = registry
+        ok = True
+        for part in key.split(sep):
+            if isinstance(cur, dict) and part in cur:
                 cur = cur[part]
+            elif isinstance(cur, list) and part.isdigit() and 0 <= int(part) < len(cur):
+                cur = cur[int(part)]
             else:
-                return False, None
-        elif isinstance(cur, list) and part.isdigit():
-            idx = int(part)
-            if 0 <= idx < len(cur):
-                cur = cur[idx]
-            else:
-                return False, None
-        else:
-            return False, None
-    return True, cur
+                ok = False
+                break
+        if ok:
+            return True, cur
+    return False, None
 
 
 def _collect_registry_tokens(val: object) -> set[str]:
@@ -771,6 +786,45 @@ def load_and_verify_ic_resolutions(
     return accepted, rejected
 
 
+def _pool_match_cands(
+    rep_tok: str,
+    rk: str,
+    prec_cands: list[str],
+    pool_nums: dict[str, list[str]],
+    pool_rk_counts: Counter[str],
+    pool_round_index: dict[tuple[bool, str], list[tuple[str, Decimal, int]]] | None,
+) -> tuple[bool, list[str]]:
+    """Return `(exact_or_rk_hit, higher_precision_matches)` against one provenance pool."""
+    in_exact = rep_tok in pool_nums or pool_rk_counts[rk] > 0
+    hp: list[str] = []
+    if not in_exact and pool_round_index:
+        seen: set[str] = set()
+        for ct in prec_cands:
+            for m in find_higher_precision_supp_matches(ct, pool_round_index):
+                if m not in seen:
+                    seen.add(m)
+                    hp.append(m)
+    return in_exact, hp
+
+
+def _pick_ic_for_old(
+    ic_by_old_rk: dict[str, list[dict]] | None,
+    rk: str,
+    present_new_rks: set[str],
+) -> dict | None:
+    """Return a matching IC resolution for removed `rk` ONLY when its replacement `new_rk` actually exists."""
+    if not ic_by_old_rk:
+        return None
+    val = ic_by_old_rk.get(rk)
+    if not val:
+        return None
+    recs = [val] if isinstance(val, dict) else val
+    for rec in recs:
+        if rec["new_rk"] in present_new_rks:
+            return rec
+    return None
+
+
 def find_partial_count_drops(
     old_text: str,
     new_text: str,
@@ -787,14 +841,16 @@ def find_partial_count_drops(
     supp_windows: dict[str, list[str]] | None = None,
     archive_windows: dict[str, list[str]] | None = None,
     figspec_windows: dict[str, list[str]] | None = None,
-    ic_resolved_old_rks: dict[str, dict] | None = None,
+    ic_resolved_old_rks: dict[str, list[dict]] | None = None,
+    old_clean_lines: list[str] | None = None,
+    new_clean_lines: list[str] | None = None,
 ) -> list[dict]:
     """
     Catch silent drops of repeated tokens (e.g. `19 phyla`, `103 phyla`) that survive
     set-based diffing because the same numeral still appears elsewhere in `--new`.
     """
-    old_lines = preprocess_for_numbers(old_text).splitlines()
-    new_lines = preprocess_for_numbers(new_text).splitlines()
+    old_lines = old_clean_lines if old_clean_lines is not None else preprocess_for_numbers(old_text).splitlines()
+    new_lines = new_clean_lines if new_clean_lines is not None else preprocess_for_numbers(new_text).splitlines()
     new_full_text = "\n".join(new_lines)
 
     hunk_contexts: dict[str, list[tuple[int, str, bool, str]]] = {}  # (line, ctx, absent_from_full_new, win10)
@@ -854,6 +910,13 @@ def find_partial_count_drops(
     supp_rk_wins = _build_rk_windows(supp_windows) if supp_windows else {}
     arch_rk_wins = _build_rk_windows(archive_windows) if archive_windows else {}
     fs_rk_wins = _build_rk_windows(figspec_windows) if figspec_windows else {}
+    present_new_rks = set(new_rk_counts) | set(supp_rk_counts) | set(arch_rk_counts) | set(fs_rk_counts)
+
+    pool_specs = [
+        ("supp", supp_nums, supp_rk_counts, supp_rk_ctxs, supp_round_index, supp_windows or {}, supp_rk_wins),
+        ("archive", arch_dict, arch_rk_counts, arch_rk_ctxs, archive_round_index, archive_windows or {}, arch_rk_wins),
+        ("figure_spec", fs_dict, fs_rk_counts, fs_rk_ctxs, figspec_round_index, figspec_windows or {}, fs_rk_wins),
+    ]
 
     drops = []
     for rk in sorted(old_rk_counts):
@@ -873,7 +936,6 @@ def find_partial_count_drops(
             cands[0],
         )
         raw_locs = hunk_contexts.get(rk, [])
-        # Prefer genuinely deleted occurrences (absent from full new_text) ahead of moved paragraphs
         non_moved = [(ln, ctx, w10) for ln, ctx, absent, w10 in raw_locs if absent]
         ordered_locs = non_moved if non_moved else [(ln, ctx, w10) for ln, ctx, _, w10 in raw_locs]
         dedup_locs: list[tuple[int, str]] = []
@@ -890,77 +952,34 @@ def find_partial_count_drops(
         if not drop_win10s:
             drop_win10s = [ctx]
 
-        in_supp_exact = rep_tok in supp_nums or supp_rk_counts[rk] > 0
-        # Check higher-precision matches across all candidate representations (most precise first, e.g. `0.50` before `0.5`)
         prec_cands = sorted(cands, key=lambda t: (-len(t), t))
-        hp_matches: list[str] = []
-        if not in_supp_exact and supp_round_index:
-            seen_hp: set[str] = set()
-            for ct in prec_cands:
-                for m in find_higher_precision_supp_matches(ct, supp_round_index):
-                    if m not in seen_hp:
-                        seen_hp.add(m)
-                        hp_matches.append(m)
-        in_arch_exact = rep_tok in arch_dict or arch_rk_counts[rk] > 0
-        arch_hp: list[str] = []
-        if not in_arch_exact and archive_round_index:
-            seen_ahp: set[str] = set()
-            for ct in prec_cands:
-                for m in find_higher_precision_supp_matches(ct, archive_round_index):
-                    if m not in seen_ahp:
-                        seen_ahp.add(m)
-                        arch_hp.append(m)
-        in_fs_exact = rep_tok in fs_dict or fs_rk_counts[rk] > 0
-        fs_hp: list[str] = []
-        if not in_fs_exact and figspec_round_index:
-            seen_fhp: set[str] = set()
-            for ct in prec_cands:
-                for m in find_higher_precision_supp_matches(ct, figspec_round_index):
-                    if m not in seen_fhp:
-                        seen_fhp.add(m)
-                        fs_hp.append(m)
-
+        pool_hits: dict[str, tuple[bool, list[str]]] = {}
         matched_pool: str | None = None
         matched_tok: str | None = None
         matched_wins: list[str] = []
-        if in_supp_exact:
-            supp_ctxs = supp_rk_ctxs.get(rk, [])[:3]
-            matched_pool = "supp"
-            matched_tok = rep_tok
-            matched_wins = supp_rk_wins.get(rk, []) or supp_ctxs
-        elif hp_matches:
-            supp_ctxs = [supp_nums[m][0] for m in hp_matches[:3] if m in supp_nums]
-            matched_pool = "supp"
-            matched_tok = hp_matches[0]
-            matched_wins = [w for m in hp_matches for w in (supp_windows or {}).get(m, [])] or supp_ctxs
-        elif in_arch_exact:
-            supp_ctxs = arch_rk_ctxs.get(rk, [])[:3]
-            matched_pool = "archive"
-            matched_tok = rep_tok
-            matched_wins = arch_rk_wins.get(rk, []) or supp_ctxs
-        elif arch_hp:
-            supp_ctxs = [arch_dict[m][0] for m in arch_hp[:3] if m in arch_dict]
-            matched_pool = "archive"
-            matched_tok = arch_hp[0]
-            matched_wins = [w for m in arch_hp for w in (archive_windows or {}).get(m, [])] or supp_ctxs
-        elif in_fs_exact:
-            supp_ctxs = fs_rk_ctxs.get(rk, [])[:3]
-            matched_pool = "figure_spec"
-            matched_tok = rep_tok
-            matched_wins = fs_rk_wins.get(rk, []) or supp_ctxs
-        elif fs_hp:
-            supp_ctxs = [fs_dict[m][0] for m in fs_hp[:3] if m in fs_dict]
-            matched_pool = "figure_spec"
-            matched_tok = fs_hp[0]
-            matched_wins = [w for m in fs_hp for w in (figspec_windows or {}).get(m, [])] or supp_ctxs
-        else:
-            supp_ctxs = []
+        supp_ctxs: list[str] = []
+        for pname, pnums, prk_cnts, prk_ctxs, prnd, pwins, prk_wins in pool_specs:
+            in_ex, hp = _pool_match_cands(rep_tok, rk, prec_cands, pnums, prk_cnts, prnd)
+            pool_hits[pname] = (in_ex, hp)
+            if matched_pool is None and (in_ex or hp):
+                matched_pool = pname
+                if in_ex:
+                    supp_ctxs = prk_ctxs.get(rk, [])[:3]
+                    matched_tok = rep_tok
+                    matched_wins = prk_wins.get(rk, []) or supp_ctxs
+                else:
+                    supp_ctxs = [pnums[m][0] for m in hp[:3] if m in pnums]
+                    matched_tok = hp[0]
+                    matched_wins = [w for m in hp for w in pwins.get(m, [])] or supp_ctxs
 
+        in_supp_flag = pool_hits["supp"][0] or bool(pool_hits["supp"][1])
+        in_arch_flag = pool_hits["archive"][0] or bool(pool_hits["archive"][1])
+        in_fs_flag = pool_hits["figure_spec"][0] or bool(pool_hits["figure_spec"][1])
+        hp_matches = pool_hits["supp"][1]
+        arch_hp = pool_hits["archive"][1]
+        fs_hp = pool_hits["figure_spec"][1]
         lex_warn = bool(matched_pool and matched_wins and has_zero_lexical_overlap(drop_win10s, matched_wins))
-        ic_rec = (ic_resolved_old_rks or {}).get(rk)
-        in_supp_flag = in_supp_exact or bool(hp_matches)
-        in_arch_flag = in_arch_exact or bool(arch_hp)
-        in_fs_flag = in_fs_exact or bool(fs_hp)
+        ic_rec = _pick_ic_for_old(ic_resolved_old_rks, rk, present_new_rks)
 
         drop_rec = {
             "token": rep_tok,
@@ -1028,29 +1047,11 @@ def _precision_sig(tok: str) -> tuple[int, int] | None:
 
 
 def extract_numbers_with_context(text: str) -> dict[str, list[str]]:
-    clean = preprocess_for_numbers(text)
-    found: dict[str, list[str]] = {}
-    for line in clean.splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        for m in SCI_RE.finditer(line):
-            raw = m.group(0).strip()
-            norm = normalize_token(raw)
-            if not norm or norm in ("-", "+"):
-                continue
-            start = max(0, m.start() - 35)
-            end = min(len(line), m.end() + 35)
-            snippet = line[start:end].strip()
-            found.setdefault(norm, []).append(snippet)
-    return found
+    return _extract_numbers_and_windows(text, word_radius=0)[0]
 
 
 def extract_numbers_from_files(texts: list[str]) -> dict[str, list[str]]:
-    merged: dict[str, list[str]] = {}
-    for text in texts:
-        for tok, ctxs in extract_numbers_with_context(text).items():
-            merged.setdefault(tok, []).extend(ctxs)
-    return merged
+    return _extract_files_numbers_and_windows(texts, word_radius=0)[0]
 
 
 def iter_paragraphs(text: str, body_only: bool = False) -> list[str]:
@@ -1166,8 +1167,11 @@ def main() -> int:
             print(f"ERROR: failed to load --numbers-registry: {exc}", file=sys.stderr)
             return 2
 
-    ic_by_old_rk: dict[str, dict] = {r["old_rk"]: r for r in ic_accepted}
-    ic_by_new_rk: dict[str, dict] = {r["new_rk"]: r for r in ic_accepted}
+    ic_by_old_rk: dict[str, list[dict]] = {}
+    ic_by_new_rk: dict[str, list[dict]] = {}
+    for rec in ic_accepted:
+        ic_by_old_rk.setdefault(rec["old_rk"], []).append(rec)
+        ic_by_new_rk.setdefault(rec["new_rk"], []).append(rec)
     ic_exact_pairs: set[tuple[str, str]] = {(r["old"], r["new"]) for r in ic_accepted}
 
     old_text = load_text(args.old)
@@ -1185,10 +1189,6 @@ def main() -> int:
 
     old_eff_text = _ARCHIVE_DATE_META_RE.sub(" ", old_text) if args.old_is_archive else old_text
     new_eff_text = _ARCHIVE_DATE_META_RE.sub(" ", new_text) if args.old_is_archive else new_text
-    old_nums = extract_numbers_with_context(old_eff_text)
-    new_nums = extract_numbers_with_context(new_eff_text)
-    supp_nums = extract_numbers_from_files(supp_texts)
-    old_supp_nums = extract_numbers_from_files(old_supp_texts) if old_supp_texts is not None else None
     # Strip provenance date/restore metadata lines from archives so dates never mask dropped draft numbers
     archive_clean_texts = [_ARCHIVE_DATE_META_RE.sub(" ", t) for t in archive_texts]
     old_archive_clean_texts = (
@@ -1196,26 +1196,22 @@ def main() -> int:
         if old_archive_texts is not None
         else None
     )
-    archive_nums = extract_numbers_from_files(archive_clean_texts)
-    old_archive_nums = (
-        extract_numbers_from_files(old_archive_clean_texts)
-        if old_archive_clean_texts is not None
-        else None
-    )
-    figspec_nums = extract_numbers_from_files(figspec_texts)
 
-    # Extract ±10-word surrounding windows for lexical-overlap collision checks
-    old_wins = extract_numbers_with_windows(old_eff_text, word_radius=10)
-    new_wins = extract_numbers_with_windows(new_eff_text, word_radius=10)
-    supp_wins = extract_windows_from_files(supp_texts, word_radius=10)
-    old_supp_wins = extract_windows_from_files(old_supp_texts, word_radius=10) if old_supp_texts is not None else {}
-    archive_wins = extract_windows_from_files(archive_clean_texts, word_radius=10)
-    old_archive_wins = (
-        extract_windows_from_files(old_archive_clean_texts, word_radius=10)
-        if old_archive_clean_texts is not None
-        else {}
+    old_nums, old_wins, old_clean_lines = _extract_numbers_and_windows(old_eff_text, word_radius=10)
+    new_nums, new_wins, new_clean_lines = _extract_numbers_and_windows(new_eff_text, word_radius=10)
+    supp_nums, supp_wins = _extract_files_numbers_and_windows(supp_texts, word_radius=10)
+    old_supp_nums, old_supp_wins = (
+        _extract_files_numbers_and_windows(old_supp_texts, word_radius=10)
+        if old_supp_texts is not None
+        else (None, {})
     )
-    figspec_wins = extract_windows_from_files(figspec_texts, word_radius=10)
+    archive_nums, archive_wins = _extract_files_numbers_and_windows(archive_clean_texts, word_radius=10)
+    old_archive_nums, old_archive_wins = (
+        _extract_files_numbers_and_windows(old_archive_clean_texts, word_radius=10)
+        if old_archive_clean_texts is not None
+        else (None, {})
+    )
+    figspec_nums, figspec_wins = _extract_files_numbers_and_windows(figspec_texts, word_radius=10)
 
     new_rk_wins = _build_rk_windows(new_wins)
     supp_rk_wins = _build_rk_windows(supp_wins)
@@ -1302,6 +1298,35 @@ def main() -> int:
     ic_resolved_removed = []
     unaccounted = []
 
+    def _record_collision(kind: str, tok: str, matched_tok: str, pool: str, main_ctx: str, matched_ctx: str) -> None:
+        lexical_collision_warnings.append({
+            "kind": kind,
+            "token": tok,
+            "matched_token": matched_tok,
+            "pool": pool,
+            "main_context": main_ctx,
+            "matched_context": matched_ctx,
+        })
+
+    def _record_ic_removed(tok: str, ic_rec: dict) -> None:
+        ic_resolved_removed.append({
+            "token": tok,
+            "id": ic_rec["id"],
+            "old": ic_rec["old"],
+            "new": ic_rec["new"],
+            "registry_key": ic_rec["registry_key"],
+            "registry_verified": ic_rec["registry_verified"],
+            "context": old_nums[tok][0],
+        })
+
+    # Ordered archive provenance pools for removed draft tokens: (pool_id, nums, relaxed, rk_counts, old_rk_counts, rk_ctxs, rk_wins, wins, round_idx, exact_toks_out, exact_details_out, rounded_out, key_prefix, ctx_limit, delta_key, include_rounded_ctxs_list)
+    removed_pools = [
+        ("supp", supp_nums, supp_relaxed, supp_rk_counts, old_supp_rk_counts, supp_rk_ctxs, supp_rk_wins, supp_wins, supp_round_index, archived_in_supp, archived_in_supp_details, archived_in_supp_rounded, "supp", 3, "supp_delta", True),
+        ("archive", archive_nums, archive_relaxed, archive_rk_counts, old_archive_rk_counts, archive_rk_ctxs, archive_rk_wins, archive_wins, archive_round_index, None, archived_in_cut, archived_in_cut_rounded, "archive", 2, "archive_delta", False),
+        ("figure_spec", figspec_nums, figspec_relaxed, figspec_rk_counts, None, figspec_rk_ctxs, figspec_rk_wins, figspec_wins, figspec_round_index, archived_in_figure_spec, archived_in_figure_spec_details, archived_in_figure_spec_rounded, "figure_spec", 3, None, True),
+    ]
+    bundle_new_rks = new_relaxed | supp_relaxed | archive_relaxed | figspec_relaxed
+
     for tok in removed_exact:
         rk = relaxed_key(tok)
         main_w = old_wins.get(tok, old_nums[tok])
@@ -1310,327 +1335,167 @@ def main() -> int:
             tgt_w = new_rk_wins.get(rk, [])
             if tgt_w and has_zero_lexical_overlap(main_w, tgt_w):
                 matched_toks = new_by_rk.get(rk, [tok])
-                lexical_collision_warnings.append({
-                    "kind": "equivalent_in_new",
-                    "token": tok,
-                    "matched_token": matched_toks[0],
-                    "pool": "new_draft",
-                    "main_context": old_nums[tok][0],
-                    "matched_context": new_nums[matched_toks[0]][0] if matched_toks[0] in new_nums else "",
-                })
-        elif rk in ic_by_old_rk and ic_by_old_rk[rk]["new_rk"] in new_relaxed:
-            ic_rec = ic_by_old_rk[rk]
-            ic_resolved_removed.append({
-                "token": tok,
-                "id": ic_rec["id"],
-                "old": ic_rec["old"],
-                "new": ic_rec["new"],
-                "registry_key": ic_rec["registry_key"],
-                "registry_verified": ic_rec["registry_verified"],
-                "context": old_nums[tok][0],
-            })
-        elif tok in supp_nums or rk in supp_relaxed:
-            archived_in_supp.append(tok)
-            s_delta = (supp_rk_counts[rk] - old_supp_rk_counts[rk]) if old_supp_rk_counts is not None else None
-            tgt_w = supp_rk_wins.get(rk, [])
-            lex_warn = bool(tgt_w and has_zero_lexical_overlap(main_w, tgt_w))
-            s_ctxs = supp_rk_ctxs.get(rk, [])[:3]
-            archived_in_supp_details.append({
-                "token": tok,
-                "old_context": old_nums[tok][0],
-                "supp_delta": s_delta,
-                "supp_contexts": s_ctxs,
-                "lexical_overlap_warning": lex_warn,
-            })
-            if lex_warn:
-                lexical_collision_warnings.append({
-                    "kind": "archived_in_supp",
-                    "token": tok,
-                    "matched_token": tok,
-                    "pool": "supp",
-                    "main_context": old_nums[tok][0],
-                    "matched_context": s_ctxs[0] if s_ctxs else "",
-                })
-        else:
-            hp_matches = find_higher_precision_supp_matches(tok, supp_round_index)
-            if hp_matches:
-                tgt_w = [w for m in hp_matches for w in supp_wins.get(m, [])]
+                _record_collision(
+                    "equivalent_in_new", tok, matched_toks[0], "new_draft",
+                    old_nums[tok][0], new_nums[matched_toks[0]][0] if matched_toks[0] in new_nums else "",
+                )
+            continue
+        ic_in_new = _pick_ic_for_old(ic_by_old_rk, rk, new_relaxed)
+        if ic_in_new is not None:
+            _record_ic_removed(tok, ic_in_new)
+            continue
+        matched_any_pool = False
+        for (
+            pool_id, p_nums, p_relaxed, p_rk_counts, p_old_rk_counts, p_rk_ctxs, p_rk_wins, p_wins,
+            p_round_idx, exact_toks_out, exact_details_out, rounded_out, kpref, ctx_lim, delta_key, with_ctxs_list,
+        ) in removed_pools:
+            kind_base = "archived_in_cut" if pool_id == "archive" else f"archived_in_{pool_id}"
+            if tok in p_nums or rk in p_relaxed:
+                if exact_toks_out is not None:
+                    exact_toks_out.append(tok)
+                tgt_w = p_rk_wins.get(rk, [])
                 lex_warn = bool(tgt_w and has_zero_lexical_overlap(main_w, tgt_w))
-                s_ctx0 = supp_nums[hp_matches[0]][0] if hp_matches[0] in supp_nums else ""
-                archived_in_supp_rounded.append({
-                    "token": tok,
-                    "supp_match": hp_matches[0],
-                    "supp_matches": hp_matches,
-                    "supp_context": s_ctx0,
-                    "supp_contexts": [
-                        {"match": m, "context": supp_nums[m][0]}
-                        for m in hp_matches if m in supp_nums
-                    ],
-                    "lexical_overlap_warning": lex_warn,
-                })
-                if lex_warn:
-                    lexical_collision_warnings.append({
-                        "kind": "archived_in_supp_rounded",
-                        "token": tok,
-                        "matched_token": hp_matches[0],
-                        "pool": "supp",
-                        "main_context": old_nums[tok][0],
-                        "matched_context": s_ctx0,
-                    })
-            elif tok in archive_nums or rk in archive_relaxed:
-                a_delta = (archive_rk_counts[rk] - old_archive_rk_counts[rk]) if old_archive_rk_counts is not None else None
-                tgt_w = archive_rk_wins.get(rk, [])
-                lex_warn = bool(tgt_w and has_zero_lexical_overlap(main_w, tgt_w))
-                a_ctxs = archive_rk_ctxs.get(rk, [])[:2]
-                archived_in_cut.append({
+                p_ctxs = p_rk_ctxs.get(rk, [])[:ctx_lim]
+                rec: dict = {
                     "token": tok,
                     "old_context": old_nums[tok][0],
-                    "archive_delta": a_delta,
-                    "archive_contexts": a_ctxs,
+                    f"{kpref}_contexts": p_ctxs,
                     "lexical_overlap_warning": lex_warn,
-                })
+                }
+                if delta_key is not None:
+                    rec[delta_key] = (p_rk_counts[rk] - p_old_rk_counts[rk]) if p_old_rk_counts is not None else None
+                exact_details_out.append(rec)
                 if lex_warn:
-                    lexical_collision_warnings.append({
-                        "kind": "archived_in_cut",
-                        "token": tok,
-                        "matched_token": tok,
-                        "pool": "archive",
-                        "main_context": old_nums[tok][0],
-                        "matched_context": a_ctxs[0] if a_ctxs else "",
-                    })
-            else:
-                cut_hp = find_higher_precision_supp_matches(tok, archive_round_index) if archive_round_index else []
-                if cut_hp:
-                    tgt_w = [w for m in cut_hp for w in archive_wins.get(m, [])]
-                    lex_warn = bool(tgt_w and has_zero_lexical_overlap(main_w, tgt_w))
-                    a_ctx0 = archive_nums[cut_hp[0]][0] if cut_hp[0] in archive_nums else ""
-                    archived_in_cut_rounded.append({
-                        "token": tok,
-                        "archive_match": cut_hp[0],
-                        "archive_matches": cut_hp,
-                        "archive_context": a_ctx0,
-                        "lexical_overlap_warning": lex_warn,
-                    })
-                    if lex_warn:
-                        lexical_collision_warnings.append({
-                            "kind": "archived_in_cut_rounded",
-                            "token": tok,
-                            "matched_token": cut_hp[0],
-                            "pool": "archive",
-                            "main_context": old_nums[tok][0],
-                            "matched_context": a_ctx0,
-                        })
-                elif tok in figspec_nums or rk in figspec_relaxed:
-                    archived_in_figure_spec.append(tok)
-                    tgt_w = figspec_rk_wins.get(rk, [])
-                    lex_warn = bool(tgt_w and has_zero_lexical_overlap(main_w, tgt_w))
-                    fs_ctxs = figspec_rk_ctxs.get(rk, [])[:3]
-                    archived_in_figure_spec_details.append({
-                        "token": tok,
-                        "old_context": old_nums[tok][0],
-                        "figure_spec_contexts": fs_ctxs,
-                        "lexical_overlap_warning": lex_warn,
-                    })
-                    if lex_warn:
-                        lexical_collision_warnings.append({
-                            "kind": "archived_in_figure_spec",
-                            "token": tok,
-                            "matched_token": tok,
-                            "pool": "figure_spec",
-                            "main_context": old_nums[tok][0],
-                            "matched_context": fs_ctxs[0] if fs_ctxs else "",
-                        })
-                else:
-                    fs_hp = find_higher_precision_supp_matches(tok, figspec_round_index) if figspec_round_index else []
-                    if fs_hp:
-                        tgt_w = [w for m in fs_hp for w in figspec_wins.get(m, [])]
-                        lex_warn = bool(tgt_w and has_zero_lexical_overlap(main_w, tgt_w))
-                        fs_ctx0 = figspec_nums[fs_hp[0]][0] if fs_hp[0] in figspec_nums else ""
-                        archived_in_figure_spec_rounded.append({
-                            "token": tok,
-                            "figure_spec_match": fs_hp[0],
-                            "figure_spec_matches": fs_hp,
-                            "figure_spec_context": fs_ctx0,
-                            "figure_spec_contexts": [
-                                {"match": m, "context": figspec_nums[m][0]}
-                                for m in fs_hp if m in figspec_nums
-                            ],
-                            "lexical_overlap_warning": lex_warn,
-                        })
-                        if lex_warn:
-                            lexical_collision_warnings.append({
-                                "kind": "archived_in_figure_spec_rounded",
-                                "token": tok,
-                                "matched_token": fs_hp[0],
-                                "pool": "figure_spec",
-                                "main_context": old_nums[tok][0],
-                                "matched_context": fs_ctx0,
-                            })
-                    elif rk in ic_by_old_rk:
-                        ic_rec = ic_by_old_rk[rk]
-                        ic_resolved_removed.append({
-                            "token": tok,
-                            "id": ic_rec["id"],
-                            "old": ic_rec["old"],
-                            "new": ic_rec["new"],
-                            "registry_key": ic_rec["registry_key"],
-                            "registry_verified": ic_rec["registry_verified"],
-                            "context": old_nums[tok][0],
-                        })
-                    else:
-                        unaccounted.append({
-                            "token": tok,
-                            "context": old_nums[tok][0],
-                        })
+                    _record_collision(kind_base, tok, tok, pool_id, old_nums[tok][0], p_ctxs[0] if p_ctxs else "")
+                matched_any_pool = True
+                break
+            hp = find_higher_precision_supp_matches(tok, p_round_idx) if p_round_idx else []
+            if hp:
+                tgt_w = [w for m in hp for w in p_wins.get(m, [])]
+                lex_warn = bool(tgt_w and has_zero_lexical_overlap(main_w, tgt_w))
+                ctx0 = p_nums[hp[0]][0] if hp[0] in p_nums else ""
+                r_rec: dict = {
+                    "token": tok,
+                    f"{kpref}_match": hp[0],
+                    f"{kpref}_matches": hp,
+                    f"{kpref}_context": ctx0,
+                    "lexical_overlap_warning": lex_warn,
+                }
+                if with_ctxs_list:
+                    r_rec[f"{kpref}_contexts"] = [{"match": m, "context": p_nums[m][0]} for m in hp if m in p_nums]
+                rounded_out.append(r_rec)
+                if lex_warn:
+                    _record_collision(f"{kind_base}_rounded", tok, hp[0], pool_id, old_nums[tok][0], ctx0)
+                matched_any_pool = True
+                break
+        if matched_any_pool:
+            continue
+        # Only whitelist an IC removal when its verified replacement actually exists somewhere in the audited bundle.
+        ic_in_bundle = _pick_ic_for_old(ic_by_old_rk, rk, bundle_new_rks)
+        if ic_in_bundle is not None:
+            _record_ic_removed(tok, ic_in_bundle)
+        else:
+            unaccounted.append({"token": tok, "context": old_nums[tok][0]})
 
     added_exact = sorted(set(new_nums) - set(old_nums))
     added_novel = []
     for tok in added_exact:
         rk = relaxed_key(tok)
-        if rk not in old_relaxed:
-            # When --old-supp is supplied (e.g. paper-architect), require provenance strictly from BASELINE
-            # --old-supp (blocking co-fabrication into both draft_new and supp_new); fall back to --supp only
-            # when --old-supp is omitted (read-only companion mode in /paper-polish).
-            in_supp_exact = False
-            hp_matches: list[str] = []
-            from_old_supp = False
-            in_old_exact = False
-            old_hp_matches: list[str] = []
-            if old_supp_nums is not None:
-                in_old_exact = tok in old_supp_nums or (old_supp_rk_counts is not None and rk in old_supp_rk_counts)
-                if not in_old_exact and old_supp_round_index:
-                    old_hp_matches = find_higher_precision_supp_matches(tok, old_supp_round_index)
-                from_old_supp = in_old_exact or bool(old_hp_matches)
-            else:
-                in_supp_exact = bool(supp_nums) and (tok in supp_nums or rk in supp_relaxed)
-                hp_matches = [] if (in_supp_exact or not supp_round_index) else find_higher_precision_supp_matches(tok, supp_round_index)
-            in_supp = in_supp_exact or bool(hp_matches) or from_old_supp
-            from_old_archive = False
-            arch_old_exact = False
-            arch_old_hp: list[str] = []
-            if not in_supp and old_archive_nums is not None:
-                if tok in old_archive_nums or rk in old_archive_relaxed:
-                    from_old_archive = True
-                    arch_old_exact = True
-                elif old_archive_round_index:
-                    arch_old_hp = find_higher_precision_supp_matches(tok, old_archive_round_index)
-                    if arch_old_hp:
-                        from_old_archive = True
-            in_fs_exact = bool(figspec_nums) and (tok in figspec_nums or rk in figspec_relaxed)
-            fs_hp_matches: list[str] = (
-                [] if (in_fs_exact or not figspec_round_index) else find_higher_precision_supp_matches(tok, figspec_round_index)
-            )
-            in_figure_spec = in_fs_exact or bool(fs_hp_matches)
-            draft_hp_matches = (
-                []
-                if (in_supp or from_old_archive or in_figure_spec or not old_draft_round_index)
-                else find_higher_precision_supp_matches(tok, old_draft_round_index)
-            )
-            ic_rec = ic_by_new_rk.get(rk)
-            item = {
-                "token": tok,
-                "in_supp": in_supp,
-                "in_figure_spec": in_figure_spec,
-                "context": new_nums[tok][0],
-            }
-            if from_old_archive:
-                item["from_old_archive"] = True
-                if arch_old_exact:
-                    item["archive_contexts"] = old_archive_rk_ctxs.get(rk, [])[:2]
-                elif arch_old_hp and old_archive_nums is not None:
-                    item["archive_higher_match"] = arch_old_hp[0]
-                    item["archive_higher_matches"] = arch_old_hp
-                    item["archive_contexts"] = [old_archive_nums[m][0] for m in arch_old_hp[:2] if m in old_archive_nums]
-            if in_figure_spec:
-                if in_fs_exact:
-                    item["figure_spec_contexts"] = figspec_rk_ctxs.get(rk, [])[:2]
-                elif fs_hp_matches:
-                    item["figure_spec_higher_match"] = fs_hp_matches[0]
-                    item["figure_spec_higher_matches"] = fs_hp_matches
-                    item["figure_spec_contexts"] = [figspec_nums[m][0] for m in fs_hp_matches[:2] if m in figspec_nums]
-            if draft_hp_matches:
-                item["from_old_draft_rounded"] = True
-                item["draft_higher_match"] = draft_hp_matches[0]
-                item["draft_higher_matches"] = draft_hp_matches
-            if from_old_supp:
+        if rk in old_relaxed:
+            continue
+        # When --old-supp is supplied (e.g. paper-architect), require provenance strictly from BASELINE
+        # --old-supp (blocking co-fabrication into both draft_new and supp_new); fall back to --supp only
+        # when --old-supp is omitted (read-only companion mode in /paper-polish).
+        item: dict = {"token": tok, "in_supp": False, "in_figure_spec": False, "context": new_nums[tok][0]}
+        pool_name: str | None = None
+        matched_tok_name = tok
+        matched_w: list[str] = []
+        matched_ctx_disp = ""
+
+        def _set_collision_target(p_name: str, m_tok: str, m_w: list[str], m_ctx: str) -> None:
+            nonlocal pool_name, matched_tok_name, matched_w, matched_ctx_disp
+            if pool_name is None:
+                pool_name, matched_tok_name, matched_w, matched_ctx_disp = p_name, m_tok, m_w, m_ctx
+
+        if old_supp_nums is not None:
+            in_old_ex = tok in old_supp_nums or (old_supp_rk_counts is not None and rk in old_supp_rk_counts)
+            old_hp = [] if (in_old_ex or not old_supp_round_index) else find_higher_precision_supp_matches(tok, old_supp_round_index)
+            if in_old_ex or old_hp:
+                item["in_supp"] = True
                 item["from_old_supp"] = True
-            if in_supp_exact:
-                item["supp_contexts"] = supp_rk_ctxs.get(rk, [])[:2]
-            elif hp_matches:
-                item["supp_higher_match"] = hp_matches[0]
-                item["supp_higher_matches"] = hp_matches
-                item["supp_contexts"] = [supp_nums[m][0] for m in hp_matches[:2] if m in supp_nums]
-            elif in_old_exact:
-                item["supp_contexts"] = old_supp_rk_ctxs.get(rk, [])[:2]
-            elif old_hp_matches and old_supp_nums is not None:
-                item["supp_higher_match"] = old_hp_matches[0]
-                item["supp_higher_matches"] = old_hp_matches
-                item["supp_contexts"] = [old_supp_nums[m][0] for m in old_hp_matches[:2] if m in old_supp_nums]
-            if ic_rec is not None:
-                item["ic_resolved"] = True
-                item["ic_resolution_id"] = ic_rec["id"]
-                item["ic_registry_key"] = ic_rec["registry_key"]
-                item["ic_registry_verified"] = ic_rec["registry_verified"]
+                if in_old_ex:
+                    item["supp_contexts"] = old_supp_rk_ctxs.get(rk, [])[:2]
+                    _set_collision_target("old_supp", tok, old_supp_rk_wins.get(rk, []), (item["supp_contexts"] or [""])[0])
+                else:
+                    item["supp_higher_match"] = old_hp[0]
+                    item["supp_higher_matches"] = old_hp
+                    item["supp_contexts"] = [old_supp_nums[m][0] for m in old_hp[:2] if m in old_supp_nums]
+                    _set_collision_target("old_supp", old_hp[0], [w for m in old_hp for w in old_supp_wins.get(m, [])], (item["supp_contexts"] or [""])[0])
+        else:
+            in_s_ex = bool(supp_nums) and (tok in supp_nums or rk in supp_relaxed)
+            s_hp = [] if (in_s_ex or not supp_round_index) else find_higher_precision_supp_matches(tok, supp_round_index)
+            if in_s_ex or s_hp:
+                item["in_supp"] = True
+                if in_s_ex:
+                    item["supp_contexts"] = supp_rk_ctxs.get(rk, [])[:2]
+                    _set_collision_target("supp", tok, supp_rk_wins.get(rk, []), (item["supp_contexts"] or [""])[0])
+                else:
+                    item["supp_higher_match"] = s_hp[0]
+                    item["supp_higher_matches"] = s_hp
+                    item["supp_contexts"] = [supp_nums[m][0] for m in s_hp[:2] if m in supp_nums]
+                    _set_collision_target("supp", s_hp[0], [w for m in s_hp for w in supp_wins.get(m, [])], (item["supp_contexts"] or [""])[0])
 
-            # Lexical-overlap collision check when novel Main-text number is matched across a different file/section
-            new_w = new_wins.get(tok, new_nums[tok])
-            pool_name: str | None = None
-            matched_tok_name: str = tok
-            matched_w: list[str] = []
-            matched_ctx_disp: str = ""
-            if in_supp_exact:
-                pool_name = "supp"
-                matched_w = supp_rk_wins.get(rk, [])
-                matched_ctx_disp = (item.get("supp_contexts") or [""])[0]
-            elif hp_matches:
-                pool_name = "supp"
-                matched_tok_name = hp_matches[0]
-                matched_w = [w for m in hp_matches for w in supp_wins.get(m, [])]
-                matched_ctx_disp = (item.get("supp_contexts") or [""])[0]
-            elif in_old_exact:
-                pool_name = "old_supp"
-                matched_w = old_supp_rk_wins.get(rk, [])
-                matched_ctx_disp = (item.get("supp_contexts") or [""])[0]
-            elif old_hp_matches:
-                pool_name = "old_supp"
-                matched_tok_name = old_hp_matches[0]
-                matched_w = [w for m in old_hp_matches for w in old_supp_wins.get(m, [])]
-                matched_ctx_disp = (item.get("supp_contexts") or [""])[0]
-            elif from_old_archive:
-                pool_name = "old_archive"
-                matched_tok_name = arch_old_hp[0] if arch_old_hp else tok
-                matched_w = (
-                    old_archive_rk_wins.get(rk, [])
-                    if arch_old_exact
-                    else [w for m in arch_old_hp for w in old_archive_wins.get(m, [])]
-                )
-                matched_ctx_disp = (item.get("archive_contexts") or [""])[0]
-            elif in_figure_spec:
-                pool_name = "figure_spec"
-                matched_tok_name = fs_hp_matches[0] if fs_hp_matches else tok
-                matched_w = (
-                    figspec_rk_wins.get(rk, [])
-                    if in_fs_exact
-                    else [w for m in fs_hp_matches for w in figspec_wins.get(m, [])]
-                )
-                matched_ctx_disp = (item.get("figure_spec_contexts") or [""])[0]
-            elif draft_hp_matches:
-                pool_name = "old_draft"
-                matched_tok_name = draft_hp_matches[0]
-                matched_w = [w for m in draft_hp_matches for w in old_wins.get(m, [])]
-                matched_ctx_disp = old_nums[draft_hp_matches[0]][0] if draft_hp_matches[0] in old_nums else ""
+        if not item["in_supp"] and old_archive_nums is not None:
+            a_ex = tok in old_archive_nums or rk in old_archive_relaxed
+            a_hp = [] if (a_ex or not old_archive_round_index) else find_higher_precision_supp_matches(tok, old_archive_round_index)
+            if a_ex or a_hp:
+                item["from_old_archive"] = True
+                if a_ex:
+                    item["archive_contexts"] = old_archive_rk_ctxs.get(rk, [])[:2]
+                    _set_collision_target("old_archive", tok, old_archive_rk_wins.get(rk, []), (item["archive_contexts"] or [""])[0])
+                else:
+                    item["archive_higher_match"] = a_hp[0]
+                    item["archive_higher_matches"] = a_hp
+                    item["archive_contexts"] = [old_archive_nums[m][0] for m in a_hp[:2] if m in old_archive_nums]
+                    _set_collision_target("old_archive", a_hp[0], [w for m in a_hp for w in old_archive_wins.get(m, [])], (item["archive_contexts"] or [""])[0])
 
-            if pool_name and matched_w and has_zero_lexical_overlap(new_w, matched_w):
-                item["lexical_overlap_warning"] = True
-                lexical_collision_warnings.append({
-                    "kind": f"added_in_{pool_name}",
-                    "token": tok,
-                    "matched_token": matched_tok_name,
-                    "pool": pool_name,
-                    "main_context": new_nums[tok][0],
-                    "matched_context": matched_ctx_disp,
-                })
-            added_novel.append(item)
+        in_fs_ex = bool(figspec_nums) and (tok in figspec_nums or rk in figspec_relaxed)
+        fs_hp = [] if (in_fs_ex or not figspec_round_index) else find_higher_precision_supp_matches(tok, figspec_round_index)
+        if in_fs_ex or fs_hp:
+            item["in_figure_spec"] = True
+            if in_fs_ex:
+                item["figure_spec_contexts"] = figspec_rk_ctxs.get(rk, [])[:2]
+                _set_collision_target("figure_spec", tok, figspec_rk_wins.get(rk, []), (item["figure_spec_contexts"] or [""])[0])
+            else:
+                item["figure_spec_higher_match"] = fs_hp[0]
+                item["figure_spec_higher_matches"] = fs_hp
+                item["figure_spec_contexts"] = [figspec_nums[m][0] for m in fs_hp[:2] if m in figspec_nums]
+                _set_collision_target("figure_spec", fs_hp[0], [w for m in fs_hp for w in figspec_wins.get(m, [])], (item["figure_spec_contexts"] or [""])[0])
+
+        if not (item["in_supp"] or item.get("from_old_archive") or item["in_figure_spec"]) and old_draft_round_index:
+            d_hp = find_higher_precision_supp_matches(tok, old_draft_round_index)
+            if d_hp:
+                item["from_old_draft_rounded"] = True
+                item["draft_higher_match"] = d_hp[0]
+                item["draft_higher_matches"] = d_hp
+                _set_collision_target(
+                    "old_draft", d_hp[0], [w for m in d_hp for w in old_wins.get(m, [])],
+                    old_nums[d_hp[0]][0] if d_hp[0] in old_nums else "",
+                )
+
+        ic_cands = ic_by_new_rk.get(rk, [])
+        ic_rec = next((r for r in ic_cands if r["old_rk"] in old_relaxed), ic_cands[0] if ic_cands else None)
+        if ic_rec is not None:
+            item["ic_resolved"] = True
+            item["ic_resolution_id"] = ic_rec["id"]
+            item["ic_registry_key"] = ic_rec["registry_key"]
+            item["ic_registry_verified"] = ic_rec["registry_verified"]
+
+        new_w = new_wins.get(tok, new_nums[tok])
+        if pool_name and matched_w and has_zero_lexical_overlap(new_w, matched_w):
+            item["lexical_overlap_warning"] = True
+            _record_collision(f"added_in_{pool_name}", tok, matched_tok_name, pool_name, new_nums[tok][0], matched_ctx_disp)
+        added_novel.append(item)
 
     partial_drops = find_partial_count_drops(
         old_eff_text,
@@ -1649,6 +1514,8 @@ def main() -> int:
         archive_windows=archive_wins if archive_wins else None,
         figspec_windows=figspec_wins if figspec_wins else None,
         ic_resolved_old_rks=ic_by_old_rk if ic_by_old_rk else None,
+        old_clean_lines=old_clean_lines,
+        new_clean_lines=new_clean_lines,
     )
     for d_item in partial_drops:
         if d_item.get("lexical_overlap_warning"):
@@ -1738,19 +1605,29 @@ def main() -> int:
             for item in c["sigfig_changes"]:
                 ic_s = " [IC resolved]" if item.get("ic_resolved") else ""
                 print(f"    ~ {item['old_token']:14s} -> {', '.join(item['new_tokens'])}{ic_s} | ...{item['context']}...")
-        print(f"  Archived in supplement:    {c['archived_in_supp']}")
-        if args.show_all and c["archived_in_supp_details"]:
-            preex = [
-                item for item in c["archived_in_supp_details"]
-                if (item["supp_delta"] is None or item["supp_delta"] <= 0)
-                and _is_nontrivial_stat_token(item["token"])
-                and item["supp_contexts"]
-            ]
-            for item in preex:
+        def _print_pool_exact(details: list[dict], ctx_key: str, tag: str, delta_key: str | None = None, require_ctxs: bool = False) -> None:
+            if not (args.show_all and details):
+                return
+            for item in details:
+                if delta_key is not None and item.get(delta_key) is not None and item[delta_key] > 0:
+                    continue
+                if delta_key is not None and not _is_nontrivial_stat_token(item["token"]):
+                    continue
+                if require_ctxs and not item.get(ctx_key):
+                    continue
                 lw = " [COLLISION WARN: 0 lexical overlap]" if item.get("lexical_overlap_warning") else ""
                 print(f"    = {item['token']:14s}{lw} | old: ...{item['old_context']}...")
-                for sc in item["supp_contexts"][:2]:
-                    print(f"      {'':14s}   supp: ...{sc}...")
+                for sc in item.get(ctx_key, [])[:2]:
+                    print(f"      {'':14s}   {tag}: ...{sc}...")
+
+        def _fmt_hp_list(hp_list: list[str]) -> str:
+            shown_hp = ", ".join(hp_list if args.show_all else hp_list[:3])
+            if not args.show_all and len(hp_list) > 3:
+                shown_hp += f", +{len(hp_list) - 3} more"
+            return shown_hp
+
+        print(f"  Archived in supplement:    {c['archived_in_supp']}")
+        _print_pool_exact(c["archived_in_supp_details"], "supp_contexts", "supp", delta_key="supp_delta", require_ctxs=True)
         print(f"  Archived in supp (higher): {c['archived_in_supp_rounded_count']}")
         if c["archived_in_supp_rounded"]:
             r_limit = None if args.show_all else 10
@@ -1766,37 +1643,21 @@ def main() -> int:
                     print(f"      {'':14s}    {extra['match']}{e_ctx}")
                 if c_limit is not None and len(ctxs) > c_limit:
                     print(f"      {'':14s}    (+{len(ctxs) - c_limit} more; pass --show-all for all)")
-        if args.archive:
-            print(f"  Archived in cut file:      {c['archived_in_cut']}")
-            if args.show_all and c["archived_in_cut_details"]:
-                for item in c["archived_in_cut_details"]:
-                    if (item.get("archive_delta") is None or item["archive_delta"] <= 0) and _is_nontrivial_stat_token(item["token"]):
-                        lw = " [COLLISION WARN: 0 lexical overlap]" if item.get("lexical_overlap_warning") else ""
-                        print(f"    = {item['token']:14s}{lw} | old: ...{item['old_context']}...")
-                        for ac in item.get("archive_contexts", [])[:2]:
-                            print(f"      {'':14s}   cut: ...{ac}...")
-            if c["archived_in_cut_rounded_count"]:
-                print(f"  Archived in cut (higher):  {c['archived_in_cut_rounded_count']}")
+        for enabled, exact_lbl, rnd_lbl, c_key, d_key, r_cnt_key, r_key, kpref, tag, d_delta in (
+            (args.archive, "Archived in cut file:     ", "Archived in cut (higher): ", "archived_in_cut", "archived_in_cut_details", "archived_in_cut_rounded_count", "archived_in_cut_rounded", "archive", "cut", "archive_delta"),
+            (args.figure_spec, "Archived in figure spec:  ", "Archived in figspec (hi): ", "archived_in_figure_spec", "archived_in_figure_spec_details", "archived_in_figure_spec_rounded_count", "archived_in_figure_spec_rounded", "figure_spec", "figspec", None),
+        ):
+            if not enabled:
+                continue
+            print(f"  {exact_lbl} {c[c_key]}")
+            _print_pool_exact(c[d_key], f"{kpref}_contexts", tag, delta_key=d_delta)
+            if c[r_cnt_key]:
+                print(f"  {rnd_lbl} {c[r_cnt_key]}")
                 if args.show_all:
-                    for item in c["archived_in_cut_rounded"]:
-                        a_ctx = f" | cut: ...{item['archive_context']}..." if item.get("archive_context") else ""
+                    for item in c[r_key]:
+                        p_ctx = f" | {tag}: ...{item[f'{kpref}_context']}..." if item.get(f"{kpref}_context") else ""
                         lw = " [COLLISION WARN: 0 lexical overlap]" if item.get("lexical_overlap_warning") else ""
-                        print(f"    ~ {item['token']:14s} -> {item['archive_match']}{lw}{a_ctx}")
-        if args.figure_spec:
-            print(f"  Archived in figure spec:   {c['archived_in_figure_spec']}")
-            if args.show_all and c["archived_in_figure_spec_details"]:
-                for item in c["archived_in_figure_spec_details"]:
-                    lw = " [COLLISION WARN: 0 lexical overlap]" if item.get("lexical_overlap_warning") else ""
-                    print(f"    = {item['token']:14s}{lw} | old: ...{item['old_context']}...")
-                    for fc in item.get("figure_spec_contexts", [])[:2]:
-                        print(f"      {'':14s}   figspec: ...{fc}...")
-            if c["archived_in_figure_spec_rounded_count"]:
-                print(f"  Archived in figspec (hi):  {c['archived_in_figure_spec_rounded_count']}")
-                if args.show_all:
-                    for item in c["archived_in_figure_spec_rounded"]:
-                        f_ctx = f" | figspec: ...{item['figure_spec_context']}..." if item.get("figure_spec_context") else ""
-                        lw = " [COLLISION WARN: 0 lexical overlap]" if item.get("lexical_overlap_warning") else ""
-                        print(f"    ~ {item['token']:14s} -> {item['figure_spec_match']}{lw}{f_ctx}")
+                        print(f"    ~ {item['token']:14s} -> {item[f'{kpref}_match']}{lw}{p_ctx}")
         if c["ic_resolved_removed_count"]:
             print(f"  Resolved by IC ledger:     {c['ic_resolved_removed_count']}")
             for item in c["ic_resolved_removed"]:
@@ -1859,24 +1720,15 @@ def main() -> int:
                 arch_hp_list = item.get("archive_higher_matches") or []
                 fs_hp_list = item.get("figure_spec_higher_matches") or []
                 if hp_list:
-                    shown_hp = ", ".join(hp_list if args.show_all else hp_list[:3])
-                    if not args.show_all and len(hp_list) > 3:
-                        shown_hp += f", +{len(hp_list) - 3} more"
-                    presence = f"in supp (higher: {shown_hp})"
+                    presence = f"in supp (higher: {_fmt_hp_list(hp_list)})"
                 elif item["in_supp"]:
                     presence = "in supp"
                 elif arch_hp_list:
-                    shown_ahp = ", ".join(arch_hp_list if args.show_all else arch_hp_list[:3])
-                    if not args.show_all and len(arch_hp_list) > 3:
-                        shown_ahp += f", +{len(arch_hp_list) - 3} more"
-                    presence = f"in archive (higher: {shown_ahp})"
+                    presence = f"in archive (higher: {_fmt_hp_list(arch_hp_list)})"
                 elif item.get("in_archive"):
                     presence = "in archive"
                 elif fs_hp_list:
-                    shown_fhp = ", ".join(fs_hp_list if args.show_all else fs_hp_list[:3])
-                    if not args.show_all and len(fs_hp_list) > 3:
-                        shown_fhp += f", +{len(fs_hp_list) - 3} more"
-                    presence = f"in figure spec (higher: {shown_fhp}; NOT in supp)"
+                    presence = f"in figure spec (higher: {_fmt_hp_list(fs_hp_list)}; NOT in supp)"
                 elif item.get("in_figure_spec"):
                     presence = "in figure spec (NOT in supp)"
                 elif item.get("ic_resolved"):
@@ -1929,12 +1781,13 @@ def main() -> int:
             if w_limit is not None and c["lexical_collision_warnings_count"] > w_limit:
                 print(f"    (+{c['lexical_collision_warnings_count'] - w_limit} more; pass --show-all for all)")
 
-    if args.strict_conservation and unaccounted:
+    if args.strict_conservation and (unaccounted or ic_rejected):
         return 1
-    if args.strict_partial_drops and partial_drops_not_in_supp:
+    if args.strict_partial_drops and (partial_drops_not_in_supp or ic_rejected):
         return 1
     if args.strict_architect and (
         unaccounted
+        or ic_rejected
         or any(
             not item.get("in_supp")
             and not item.get("from_old_archive")
@@ -1947,6 +1800,7 @@ def main() -> int:
         return 1
     if args.strict_no_add and (
         unaccounted
+        or ic_rejected
         or any(not item.get("ic_resolved") for item in added_novel)
         or any(not item.get("ic_resolved") for item in sigfig_changes)
         or bool(partial_drops_not_in_supp)

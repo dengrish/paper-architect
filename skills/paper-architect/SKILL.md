@@ -25,7 +25,7 @@ and proving **100% lossless numeric and structural conservation**.
    **correct and immutable**—never critique validity, rerun analyses, alter
    numbers/signs/units, or change claim strength.
 2. **Lossless Conservation, 8-Point Anti-Inflation Contract & Zero Fabrication ([editorial_protocol.md](./references/editorial_protocol.md) §3, [scidedense_rules.md](./references/scidedense_rules.md)):**
-   Every worker (Abstract, Intro, Results, Discussion, Methods, Legends, Backmatter, Supplement) obeys the **Shared 8-Point Semantic-Preservation & Anti-Inflation Contract** and runs a `git diff --word-diff=plain` self-check against `baseline_sections/` before `[done]`—forbidding comparator/baseline/denominator/CI deletion, operation zeugma, subset-label collapse, clause-merge `*P*`-value/estimand misbinding, orphaned metric promises, antecedent-ripple cuts, editorial inflation during tightening, and threshold polarity/unit drops. Log missing facts/citations as `[AUTHOR ADVISORY]`; leave genuine numeric conflicts untouched as `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` unless explicitly approved at Gate 2 via `--ic-resolutions` verified against `--numbers-registry <numbers.json>`; conserve 100% of numbers, `{{placeholder}}` tokens, controls, `NS` flags, and caveats across the submitted bundle plus Gate-2-approved `cut_to_archive` entries in non-submitted `CUT_FINDINGS.md` (never auto-cut; enforced by `audit_numbers.py --strict-architect`, `check_integrity.py`, and `transfer_ledger.py verify`).
+   Every worker obeys the **Shared 8-Point Semantic-Preservation & Anti-Inflation Contract** (`editorial_protocol.md` §3) and runs a word-diff self-check against `baseline_sections/` before `[done]`. Log missing facts/citations as `[AUTHOR ADVISORY]` and genuine numeric conflicts as `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` **in reports/board posts only—NEVER write literal `[AUTHOR ADVISORY...]` strings into manuscript `.md` files** (flagged by `check_integrity.py`). Leave numeric conflicts untouched unless explicitly approved at Gate 2 via `--ic-resolutions` verified against `--numbers-registry <numbers.json>`; conserve 100% of numbers, `{{placeholder}}` tokens, controls, `NS` flags, and caveats across the submitted bundle plus Gate-2-approved `cut_to_archive` entries in non-submitted `CUT_FINDINGS.md` (never auto-cut; enforced by `audit_numbers.py --strict-architect`, `check_integrity.py`, and `transfer_ledger.py verify`).
 3. **Clean Handoff to `/paper-polish`:** Skip sentence-level
    `/sciwrite`/`/humanizer` passes here; keep clean formal prose (`0` em dashes
    `—`, `0` spaced en dashes ` – `, `0` AI staging, `0` `>60w` sentences, one
@@ -79,11 +79,10 @@ Load references progressively per the Role → Rubric table in
    `*.template.md` (`detected_template_source`) or `CUT_FINDINGS.md`
    (`detected_archive_source`), confirm at Gate 1 and re-split into a **fresh**
    `--out` directory (or pass `--overwrite`) if switching inputs.
-2. **Split deterministically** (prefer a persistent `--out` directory for 20+
-   section manuscripts; aborts if `--out` already has `manifest.json` unless
-   `--overwrite`, and aborts on SHA-256 round-trip mismatch):
+2. **Split deterministically** (prefer a gitignored workspace `scratch/` or persistent `--out` directory so sandboxed read-only subagents can access run artifacts cleanly; aborts if `--out` already has `manifest.json` unless `--overwrite`, and aborts on SHA-256 round-trip mismatch):
    ```bash
-   PA_RUN=$(mktemp -d /tmp/paper_architect.XXXXXX)   # or persistent path
+   PA_RUN_ROOT="${PAPER_ARCHITECT_TMP_DIR:-$([ -d "$PWD/scratch" ] && echo "$PWD/scratch" || echo /tmp)}"
+   PA_RUN=$(mktemp -d "$PA_RUN_ROOT/paper_architect.XXXXXX")   # or persistent path
    python3 "<skill_dir>/scripts/split_manuscript.py" \
      --draft "<draft_path>" [--supp "<supp_path>" ...] \
      [--refs "<refs_path>"] [--archive "<cut_findings_path>" ...] \
@@ -105,10 +104,13 @@ Load references progressively per the Role → Rubric table in
    is true—layout flags, `detected_template_source`, `detected_archive_source`,
    density/monolith/acronym diagnostics across body, Backmatter, and Supplement,
    Figure/Legend pairings + `unassigned_legends`, active venue/archetype/spelling/
-   `verify_*.py`/Backmatter Lock settings, Wave-2 sharding mode, opt-in `IC-*`
-   reconciliation policy against `numbers.json`, sequential renumbering policy,
-   optional `--sync-companion-titles`, **Apply mode** [live staged apply with
-   automatic persistent backup vs. dry-run `--export-staged` +
+   `verify_*.py`/Backmatter Lock/legend-cap (`--max-legend-words <N>`, default
+   `300`, `350` for *Nature Comms*, `0` advisory-only) settings, optional
+   targeted-revision section lock (`manifest_ops.py set-editable --editable
+   false --id <sec_id>` on untouched sections), Wave-2 sharding mode, opt-in
+   `IC-*` reconciliation policy against `numbers.json`, sequential renumbering
+   policy, optional `--sync-companion-titles`, **Apply mode** [live staged apply
+   with automatic persistent backup vs. dry-run `--export-staged` +
    `REVISION_DIFF.md`], and the explicit **Restructuring Mode & Figure Renumber
    Policy**):
    - **`spine-locked` (`--figure-renumber-policy locked`):** Keep current Results
@@ -145,13 +147,15 @@ Load references progressively per the Role → Rubric table in
    `DEMOTE_TO_SUPP` and explicitly states whether its section should stand
    alone, merge into an adjacent section, or split into two. `chief-editor`
    writes `"$PA_RUN/MASTER_BLUEPRINT.md"` per Brief A—including the
-   **Paragraph-Level Story Triage** table for Main Results & Discussion,
-   **Two-Option Gate 2** (**Option A — Preserve Section/Figure Spine** vs.
-   **Option B — Bold Restructure**, required whenever `--restructure-mode` is
-   `merge-and-demote` or `full-rearchitecture`), any proposed `verify_*.py`
-   heading-anchor updates, and pre-assigned temporary citation IDs for restored
-   `CUT_FINDINGS.md` citations—registers partial moves via
-   `transfer_ledger.py propose` and whole-paragraph demotions/moves/cuts via
+   **Paragraph-Level Story Triage** table for Main Results & Discussion (tagging
+   already-clean sections `KEEP` in §2 so repeat runs converge cleanly without
+   churn), **Two-Option Gate 2** (**Option A — Preserve Section/Figure Spine**
+   vs. **Option B — Bold Restructure**, offered whenever `--restructure-mode` is
+   `merge-and-demote` or `full-rearchitecture` AND genuine structural
+   opportunities exist; never force artificial splits/merges on a clean spine),
+   any proposed `verify_*.py` heading-anchor updates, and pre-assigned temporary
+   citation IDs for restored `CUT_FINDINGS.md` citations—registers partial moves
+   via `transfer_ledger.py propose` and whole-paragraph demotions/moves/cuts via
    `transfer_ledger.py demote-paragraph` (which runs an automatic citation,
    display-anchor, and acronym ripple scan; pass `--allow-new-target` for
    planned Gate-2 new sections):
@@ -163,69 +167,75 @@ Load references progressively per the Role → Rubric table in
    ```
    `chief-editor` then posts `@coordinator [BLUEPRINT]`. Advance
    `phase_1_blueprint_ready`.
-3. **Gate 2 (User Approval):** Present an executive summary + links to
-   `"$PA_RUN/MASTER_BLUEPRINT.md"` and `transfer_ledger.py render --run-dir
-   "$PA_RUN"` (which prints each `demote-paragraph` ripple summary). Whenever
-   `--restructure-mode` is `merge-and-demote` or `full-rearchitecture`,
-   **explicitly ask the author to choose Option A (Preserve Section/Figure
-   Spine), Option B (Bold Restructure), or a hybrid** before executing Gate-2
-   mutations and waking Wave 1A. End turn without `swarm_wait`. After approval:
-   - Run approved `manifest_ops.py` mutations (always passing `--run-dir
-     "$PA_RUN"`):
-     - **Merge thin/overlapping sections** (keeps `baseline_sections/` intact,
-       records `merged_from`, updates `owned_legend_sections`, and optionally
-       repoints ledger entries):
-       ```bash
-       python3 "<skill_dir>/scripts/manifest_ops.py" merge-sections \
-         --run-dir "$PA_RUN" --into "<dst_id>" --from "<src_id>" [--from ...] \
-         [--heading "..."] [--keep-subheadings] [--repoint-transfers]
-       ```
-     - **Split an overloaded section** (inserts `<dst_id>` immediately after
-       `<src_id>`, records `split_from`, and reassigns `owned_legend_sections`
-       between halves):
-       ```bash
-       python3 "<skill_dir>/scripts/manifest_ops.py" split-section \
-         --run-dir "$PA_RUN" --id "<src_id>" --new-id "<dst_id>" \
-         --heading "..." (--after-paragraph <N> | --at-pattern "<regex>") \
-         [--heading-level <2|3>]
-       ```
-     - **`reorder` / `add-section` / `add-source` / `set-editable`:** Use
-       `manifest_ops.py set-editable --run-dir "$PA_RUN" --editable true|false
-       --id <sec_id>` or `--role <role>` to lock/unlock `backmatter`,
-       `legend_ed`, etc. For a brand-new `CUT_FINDINGS.md`, run **both**
-       `add-source --run-dir "$PA_RUN" --kind archive --path <dir>/CUT_FINDINGS.md`
-       AND `add-section --run-dir "$PA_RUN" --source archive --id <dst_id> --role archive --heading "<title>"`
-       for each approved `cut_to_archive` target (if loaded via `--archive`, run
-       **only** `add-section`). For a brand-new `SUPPLEMENTARY.md`, `add-source
-       --kind supplement` registers `source_id = supp_01`; when adding an H3
-       item inside an H2 container, pass `--content-file <tmp_file>` (safe for
-       multiline content; or `$'### ...\n\n...'`) and `--after <sec_id>`.
-   - If the author selected a hybrid requiring additional whole-paragraph
-     demotions, register them with `transfer_ledger.py demote-paragraph` before
-     deciding T-IDs.
-   - If the author approved any opt-in `IC-*` numeric reconciliations against
-     `numbers.json`, write the audited JSON manifest (`id`, `old`, `new`,
-     `registry_key`) to `"$PA_RUN/ic_resolutions.json"` for Phase 4
-     `audit_numbers.py --ic-resolutions` verification.
-   - Run `transfer_ledger.py decide --run-dir "$PA_RUN" --id <T-ID> --status
-     approved|rejected` on every T-ID (authors may approve `cut_to_archive` for
-     any finding—never auto-cut).
-   - Lock Blueprint SHA-256: `passport.py set-phase --run-dir "$PA_RUN" --phase
-     gate_2_approved --blueprint-path "$PA_RUN/MASTER_BLUEPRINT.md"`.
-   - `kill` read-only `supp-curator` (and any Wave-1 `results-*` worker whose
-     section was completely absorbed by `merge-sections`; assign any newly
-     created `split-section` ID to an existing or newly added `results-*`
-     worker before waking Wave 1A).
+3. **Gate 2 (User Approval & Convergence Exit):** Present an executive summary +
+   links to `"$PA_RUN/MASTER_BLUEPRINT.md"` and `transfer_ledger.py render
+   --run-dir "$PA_RUN"` (which prints each `demote-paragraph` ripple summary).
+   - **Convergence Exit:** If every editable section in `MASTER_BLUEPRINT.md §2`
+     is tagged `KEEP` with `0` transfers and `0` structural actions, offer a
+     clean zero-edit exit (`kill` workers, close out without churning files).
+   - Whenever Two-Option Gate 2 is presented, **explicitly ask the author to
+     choose Option A, Option B, or a hybrid** before executing Gate-2 mutations
+     and waking Wave 1A. End turn without `swarm_wait`. After approval, execute
+     in this **strict collision-safe order**:
+     1. **Reject unchosen/colliding `proposed` T-IDs FIRST** (`transfer_ledger.py
+        decide --run-dir "$PA_RUN" --id <T-ID> --status rejected`) so unchosen
+        option proposals between merged/split sections never trigger self-transfer
+        or boundary collisions during `manifest_ops.py`.
+     2. **Run approved `manifest_ops.py` mutations** (always passing `--run-dir
+        "$PA_RUN"`):
+        - **Merge thin/overlapping sections** (keeps `baseline_sections/` intact,
+          records `merged_from`, updates `owned_legend_sections`, and optionally
+          repoints ledger entries):
+          ```bash
+          python3 "<skill_dir>/scripts/manifest_ops.py" merge-sections \
+            --run-dir "$PA_RUN" --into "<dst_id>" --from "<src_id>" [--from ...] \
+            [--heading "..."] [--keep-subheadings] [--repoint-transfers]
+          ```
+        - **Split an overloaded section** (inserts `<dst_id>` immediately after
+          `<src_id>`, records `split_from`, reassigns `owned_legend_sections`,
+          and optionally repoints moved outgoing transfers):
+          ```bash
+          python3 "<skill_dir>/scripts/manifest_ops.py" split-section \
+            --run-dir "$PA_RUN" --id "<src_id>" --new-id "<dst_id>" \
+            --heading "..." (--after-paragraph <N> | --at-pattern "<regex>") \
+            [--heading-level <2|3>] [--repoint-transfers]
+          ```
+        - **`reorder` / `add-section` / `add-source` / `set-editable`:** Use
+          `manifest_ops.py set-editable --run-dir "$PA_RUN" --editable true|false
+          --id <sec_id>` or `--role <role>` to lock/unlock `backmatter`,
+          `legend_ed`, etc. For a brand-new `CUT_FINDINGS.md`, run **both**
+          `add-source --run-dir "$PA_RUN" --kind archive --path <dir>/CUT_FINDINGS.md`
+          AND `add-section --run-dir "$PA_RUN" --source archive --id <dst_id> --role archive --heading "<title>"`
+          for each approved `cut_to_archive` target (if loaded via `--archive`,
+          run **only** `add-section`). For a brand-new `SUPPLEMENTARY.md`,
+          `add-source --kind supplement` registers `source_id = supp_01`; when
+          adding an H3 item inside an H2 container, pass `--content-file
+          <tmp_file>` and `--after <sec_id>`.
+     3. **Register any hybrid-option `demote-paragraph` T-IDs, approve surviving
+        T-IDs, and write opt-in `IC-*` manifest:** Run `transfer_ledger.py
+        decide --run-dir "$PA_RUN" --id <T-ID> --status approved` on every
+        approved T-ID (authors may approve `cut_to_archive` for any finding—never
+        auto-cut). If the author approved opt-in `IC-*` numeric reconciliations
+        against `numbers.json`, write `"$PA_RUN/ic_resolutions.json"` (`id`,
+        `old`, `new`, `registry_key`) for Phase 4 verification.
+     4. **Lock Blueprint & update roster:** Run `passport.py set-phase --run-dir
+        "$PA_RUN" --phase gate_2_approved --blueprint-path
+        "$PA_RUN/MASTER_BLUEPRINT.md"`. `kill` read-only `supp-curator` and any
+        Wave-1 `results-*` worker whose section was absorbed by `merge-sections`
+        (and any `KEEP` sections skipped in Phase 2—checkpoint them via
+        `passport.py mark-section --agent coordinator-skip` on `>15`-section
+        runs); assign any newly created `split-section` ID to an existing or
+        newly spawned worker before waking Wave 1A.
 
 ### Phase 2 — Phased Restructuring & Integrated `scidedense`
-Coordinator owns all wave transitions and assigns every editable section per
-the §2 Ownership Map in [references/editorial_protocol.md](./references/editorial_protocol.md)
-(never use `@all` for Wave 1A; skip sections already in `completed_sections` on
-resume; enable per-worker `passport.py mark-section` only when `>15` editable
-sections):
-1. **Wave 1A (`@results` only):** Include any post-`reorder`/`merge-sections`/
-   `split-section` updates to section assignments and `owned_legend_sections`
-   in the wakeup message. For approved whole-paragraph demotions originating in
+Coordinator owns all wave transitions and assigns every non-`KEEP` editable
+section per §2 in [references/editorial_protocol.md](./references/editorial_protocol.md)
+(never use `@all` for Wave 1A; skip sections tagged `KEEP` or already in
+`completed_sections` on resume; enable per-worker `passport.py mark-section`
+only when `>15` editable sections):
+1. **Wave 1A (`@results` + any newly spawned post-Gate-2 `split-section` worker
+   by explicit `@name`):** Include post-`reorder`/`merge-sections`/`split-section`
+   updates to section assignments and `owned_legend_sections` in the wakeup. For approved whole-paragraph demotions originating in
    an owned section, workers run atomic extraction first (removes the exact
    paragraph from `source_section` and marks `sent`):
    ```bash
@@ -279,16 +289,14 @@ sections):
    python3 "<skill_dir>/scripts/assemble_manuscript.py" \
      --run-dir "$PA_RUN" --check-ledger
    ```
-2. **Single-Pass Phase-3 Legend Harmonizer (when `≥2` legend files were edited
-   or `≥4` legends exist):** Spawn `legend-harmonizer` (Brief G in
+2. **Single-Pass Phase-3 Legend Harmonizer (when separate legend section files
+   exist AND `≥2` were edited or `≥4` exist; skip when `inline_figures_in_results:
+   true` with zero legend files):** Spawn `legend-harmonizer` (Brief G in
    [editorial_protocol.md](./references/editorial_protocol.md),
    [figure_legends.md](./references/sections/figure_legends.md)) to harmonize
-   all Main and Extended Data legends in one clean pass (`200–255w` Main target,
-   `>275w` warn / `300w` cap, ban 1-use `<300w` acronyms, uniform CI/IQR/test
-   house style, visual-encoding/denominator accuracy, and title-to-panel
-   fidelity). If `legend-harmonizer` edited any legend file, re-run
-   `assemble_manuscript.py --run-dir "$PA_RUN" --check-ledger` so
-   `context/phase3_word_diff.md` and `assembled/*` stay fresh.
+   Main and Extended Data legends in one pass under the active venue
+   `--max-legend-words <N>` cap (default `300w`). If any legend file changed,
+   re-run `assemble_manuscript.py --run-dir "$PA_RUN" --check-ledger`.
 3. **Mandatory Phase-3 Word-Diff & Coherence Audit (`@chief-editor`):** Wake
    `@chief-editor` on `main` to audit **`context/phase3_word_diff.md`** FIRST
    specifically for all 8 failure modes in the Shared Semantic-Preservation &
@@ -309,7 +317,9 @@ sections):
      [--renumber-citations] [--renumber-supp-notes]
    ```
    *(Pass at least one of `--renumber-citations` or `--renumber-supp-notes`; on
-   Author–Year manuscripts omit `--renumber-citations` only. Independent-bib
+   Author–Year manuscripts omit `--renumber-citations` only. `--renumber-supp-notes`
+   supports `Supplementary Note` and `Note S` numbering and fails closed if `--supp`
+   is omitted unless `--allow-no-supp-file` is passed. Independent-bib
    Supplements are skipped automatically for Main-Text citation sync; live
    shared-bib Supplements fail closed on any unmapped citation ID while
    `--archive` warns and skips. Omit `--archive` if an archive holds cuts from
@@ -381,8 +391,10 @@ sections):
      [--sync-companion-titles --figure-spec "<fig_spec>" --cover-letter "<cover_letter>"]
    ```
    *(Pass `--write-revision-diff <custom_path>` to write next to the draft.)*
-   Apply any Gate-2-approved secondary `verify_*.py` anchor updates, re-run
-   `verify_*.py` live, `kill` task workers (never `monitor` or any
+   Apply any Gate-2-approved secondary `verify_*.py` anchor updates. If editing
+   a `*.template.md` source, remind the author to rebuild the rendered `.md` via
+   `build.py` **before** running rendered-only `verify_*.py` live (otherwise run
+   `verify_*.py` live now). `kill` task workers (never `monitor` or any
    user-requested `narrator`), post one closing `[done] <summary>` (no `@`),
    and deliver the Final Report.
 
@@ -401,13 +413,15 @@ sections):
    `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`, `[AUTHOR ADVISORY]`, any
    `ACTION NEEDED` or `REVIEW` Companion Sync items, and a clickable link to
    `CUT_FINDINGS.md` with archived `T-ID`s if created/updated.
-4. **Handoff Block for `/paper-polish`:** Companion paths (`--supp`, `--refs`,
-   `verify_*.py`), locked spelling variety, `"Structure & density locked by
-   /paper-architect — suppress Step 0 /paper-architect density re-run advisory"`,
-   explicit **`POST_ARCHITECT_RESTORE` trigger signal & cadence summary**
-   (`mean`, `% ≤20w`, `≤14w` count, choppy `≤18w` triplets, uniform runs —
-   telling `/paper-polish` to run Main-Body cadence restoration & scar repair),
-   explicit reminder that archival `SUPPLEMENTARY*.md` is **hard-banned from
+4. **Handoff Block for `/paper-polish`:** Exact edited draft source path
+   (`*.template.md` vs. rendered `.md`, plus `build.py` rebuild note if
+   templated), companion paths (`--supp`, `--refs`, `verify_*.py`), explicit
+   non-submitted `CUT_FINDINGS.md` exclusion note (if created/updated), locked
+   spelling variety, active `--max-legend-words <N>` cap, `"Structure & density
+   locked by /paper-architect — suppress Step 0 /paper-architect density re-run
+   advisory"`, explicit **`POST_ARCHITECT_RESTORE` trigger signal & cadence
+   summary** (`mean`, `% ≤20w`, `≤14w` count, choppy `≤18w` triplets, uniform
+   runs), reminder that archival `SUPPLEMENTARY*.md` is **hard-banned from
    `humanizer` Pass 2** (optional non-cell Supplement Tables footnote/heading
    Pass-1 hygiene only), list of substantively rewritten non-body sections
    (`Methods`/`Legends`/`Backmatter`), and reminder that `[AUTHOR ADVISORY]`
