@@ -2,7 +2,7 @@
 Shared stdlib-only utilities for `paper-architect` workflow scripts.
 
 Kept separate from `audit_numbers.py` and `check_integrity.py` so those two
-verification scripts remain cleanly portable as a pair into `paper-polish/scripts/`.
+verification scripts remain cleanly portable as a standalone pair (shared directly by `skills/paper-polish/`).
 """
 from __future__ import annotations
 

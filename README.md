@@ -4,9 +4,12 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 
-**Multi-agent computational biology manuscript architect** for Antigravity (and Agent Skills–compatible coding agents).
+**Two-stage computational biology manuscript suite** for Antigravity (and Agent Skills–compatible coding agents), bundling two complementary slash commands in one plugin:
 
-`paper-architect` optimizes **macro-structure, section-by-section presentation, cross-section result placement, figure–text alignment, and statistical density** for computational biology Markdown manuscripts targeting *Nature*, *Science*, *Cell*, *PNAS*, *Nature Methods*, *Nature Biotechnology*, *Nature Communications*, *PLOS Computational Biology*, *Bioinformatics*, and *bioRxiv*—while treating all empirical findings and numbers as **assumed correct** and proving **100% lossless numeric and structural conservation**.
+- **`/paper-architect`** — Multi-agent **macro-structure, section-by-section presentation, cross-section result placement, figure–text alignment, and lossless `scidedense` statistical density** for computational biology Markdown manuscripts targeting *Nature*, *Science*, *Cell*, *PNAS*, *Nature Methods*, *Nature Biotechnology*, *Nature Communications*, *PLOS Computational Biology*, *Bioinformatics*, and *bioRxiv*.
+- **`/paper-polish`** — **3-pass idempotent sentence-level phrasing and voice polish** (Pre-Flight → clarity/consistency → natural scientific voice → deterministic + fresh-context diff audit) under a **strict zero-number-mutation lock** with persistent pre-edit backups.
+
+Both skills treat all empirical findings and numbers as **assumed correct** and share one canonical pair of zero-dependency verification scripts (`audit_numbers.py` and `check_integrity.py`).
 
 ---
 
@@ -39,17 +42,20 @@ Clone directly into your Antigravity plugins directory:
 git clone https://github.com/dengrish/paper-architect.git ~/.gemini/config/plugins/paper-architect
 ```
 
-Restart or reload plugins in Antigravity, then invoke `/paper-architect` on any Markdown manuscript bundle.
+Restart or reload plugins in Antigravity, then invoke `/paper-architect` (macro-structure & density) and/or `/paper-polish` (sentence-level polish) on any manuscript bundle.
 
-### Standalone Agent Skill (Claude Code / Codex / Cursor / Gemini CLI)
-Copy or symlink `skills/paper-architect` into your agent's skills directory (for example `~/.claude/skills/paper-architect` or `~/.codex/skills/paper-architect`). When native `swarm` orchestration is unavailable, `/paper-architect` automatically falls back to its hub-and-spoke subagent protocol (`references/editorial_protocol.md` §4).
+### Standalone Agent Skills (Claude Code / Codex / Cursor / Gemini CLI)
+Copy or symlink both `skills/paper-architect` and `skills/paper-polish` into your agent's skills directory (for example `~/.claude/skills/` or `~/.codex/skills/`) so `/paper-polish` resolves its shared sibling scripts at `../paper-architect/scripts/`. When native `swarm` orchestration is unavailable, `/paper-architect` automatically falls back to its hub-and-spoke subagent protocol (`references/editorial_protocol.md` §4).
+
+### Optional Companion Skills for `/paper-polish`
+When installed, `/paper-polish` delegates Pass 1 to [`sciwrite`](https://github.com/labarba/sciwrite) and Pass 2 to `humanizer` under explicit scientific-register overrides. If either companion skill is absent, `/paper-polish` automatically applies its built-in clarity and anti-AI-tell sweeps directly.
 
 ---
 
-## Recommended 2-Stage Workflow
+## Recommended 2-Stage Workflow (Both Bundled)
 
 1. **`/paper-architect`** — Macro-structure, section presentation, cross-section result transfer, figure–text alignment, and lossless `scidedense` statistical density rebalancing.
-2. **Sentence-level phrasing polish** (e.g., `/paper-polish` running `sciwrite` → `humanizer`) — Uses `/paper-architect`'s Final Editorial Report Handoff Block to polish prose rhythm and voice under a strict zero-number-mutation lock.
+2. **`/paper-polish`** — Uses `/paper-architect`'s Final Editorial Report Handoff Block (or runs standalone on an already-structured draft) to polish sentence rhythm, consistency, and natural scientific voice under a strict zero-number-mutation lock and persistent backup (`~/.local/share/paper-polish/backups/`).
 
 ---
 
@@ -57,36 +63,39 @@ Copy or symlink `skills/paper-architect` into your agent's skills directory (for
 
 ```text
 paper-architect/
-├── plugin.json                                # Antigravity plugin manifest
+├── plugin.json                                # Antigravity plugin manifest (exposes /paper-architect + /paper-polish)
 ├── assets/logo.svg                            # Plugin icon
 ├── .github/workflows/ci.yml                   # Python 3.10–3.13 regression CI (Linux, macOS, Windows)
-└── skills/paper-architect/
-    ├── SKILL.md                               # 5-phase Coordinator runbook
-    ├── references/
-    │   ├── editorial_protocol.md              # Swarm Turn-1 checklist, Role→Rubric ownership map, briefs & fallback
-    │   ├── scidedense_rules.md                # Lossless density governance & Hard Invariants
-    │   ├── venue_profiles.md                  # Nature/Science/Cell/PLOS caps, 3 archetypes & Altitude check
-    │   └── sections/                          # Gold-standard comp-bio rubrics (Mensh & Kording,
-    │       ├── abstract.md                    #   Swales CARS, Gopen & Swan, Schimel, Rougier)
-    │       ├── introduction.md
-    │       ├── results.md
-    │       ├── discussion.md
-    │       ├── methods.md
-    │       ├── supplement.md
-    │       ├── references.md
-    │       └── tables_backmatter.md
-    ├── scripts/                               # Stdlib-only deterministic Python CLI suite
-    │   ├── _pa_shared.py                      # Shared locks, atomic I/O & BOM/YAML/fence line scanner
-    │   ├── split_manuscript.py                # Fence/YAML/blockquote-safe splitter + Reverse Outline
-    │   ├── assemble_manuscript.py             # Staged apply, persistent backups/restore, verify_shadow & REVISION_DIFF.md
-    │   ├── manifest_ops.py                    # Atomic reorder / add-section / add-source / revert-section
-    │   ├── transfer_ledger.py                 # Lock-safe cross-section transfer tracker & verifier
-    │   ├── passport.py                        # Resumable checkpoint state & external-tamper guard
-    │   ├── renumber_manuscript.py             # Bijection-verified citation & Supplementary Note renumberer
-    │   ├── audit_numbers.py                   # Numeric conservation & --strict-architect mutation blocker
-    │   └── check_integrity.py                 # Citations, xrefs, markup, tables, {{placeholders}} & hygiene
-    └── tests/
-        └── test_paper_architect_scripts.py    # Automated regression & packaging test suite
+└── skills/
+    ├── paper-architect/
+    │   ├── SKILL.md                           # 5-phase Coordinator runbook
+    │   ├── references/
+    │   │   ├── editorial_protocol.md          # Swarm Turn-1 checklist, Role→Rubric ownership map, briefs & fallback
+    │   │   ├── scidedense_rules.md            # Lossless density governance & Hard Invariants
+    │   │   ├── venue_profiles.md              # Nature/Science/Cell/PLOS caps, 3 archetypes & Altitude check
+    │   │   └── sections/                      # Gold-standard comp-bio rubrics (Mensh & Kording,
+    │   │       ├── abstract.md                #   Swales CARS, Gopen & Swan, Schimel, Rougier)
+    │   │       ├── introduction.md
+    │   │       ├── results.md
+    │   │       ├── discussion.md
+    │   │       ├── methods.md
+    │   │       ├── supplement.md
+    │   │       ├── references.md
+    │   │       └── tables_backmatter.md
+    │   ├── scripts/                           # Stdlib-only deterministic Python CLI suite
+    │   │   ├── _pa_shared.py                  # Shared locks, atomic I/O & BOM/YAML/fence line scanner
+    │   │   ├── split_manuscript.py            # Fence/YAML/blockquote-safe splitter + Reverse Outline
+    │   │   ├── assemble_manuscript.py         # Staged apply, persistent backups/restore, verify_shadow & REVISION_DIFF.md
+    │   │   ├── manifest_ops.py                # Atomic reorder / add-section / add-source / revert-section
+    │   │   ├── transfer_ledger.py             # Lock-safe cross-section transfer tracker & verifier
+    │   │   ├── passport.py                    # Resumable checkpoint state & external-tamper guard
+    │   │   ├── renumber_manuscript.py         # Bijection-verified citation & Supplementary Note renumberer
+    │   │   ├── audit_numbers.py               # Shared numeric conservation & --strict-architect / --strict-no-add blocker
+    │   │   └── check_integrity.py             # Shared citations, xrefs, markup, tables, {{placeholders}} & hygiene
+    │   └── tests/
+    │       └── test_paper_architect_scripts.py # Automated regression & packaging test suite (both skills)
+    └── paper-polish/
+        └── SKILL.md                           # 3-pass idempotent phrasing & voice orchestrator (uses shared scripts)
 ```
 
 ---

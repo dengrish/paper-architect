@@ -21,8 +21,7 @@ PA_REPO_ROOT = Path(__file__).resolve().parents[3]
 PA_SKILL_DIR = Path(__file__).resolve().parents[1]
 PA_SCRIPTS = PA_SKILL_DIR / "scripts"
 PA_REFS = PA_SKILL_DIR / "references"
-PP_SKILL_DIR = Path(os.environ.get("PAPER_POLISH_DIR") or (Path.home() / ".gemini/config/skills/paper-polish"))
-PP_SCRIPTS = PP_SKILL_DIR / "scripts"
+PP_SKILL_DIR = PA_REPO_ROOT / "skills" / "paper-polish"
 
 if str(PA_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(PA_SCRIPTS))
@@ -302,15 +301,27 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
         self.assertTrue((PA_REPO_ROOT / plugin_meta["logo"]).is_file())
         self.assertTrue((PA_REPO_ROOT / "LICENSE").is_file())
         skill_txt = (PA_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
-        self.assertTrue(skill_txt.startswith("---\n"), msg="SKILL.md must open with YAML frontmatter delimiter")
+        self.assertTrue(skill_txt.startswith("---\n"), msg="paper-architect/SKILL.md must open with YAML frontmatter delimiter")
         fm_end = skill_txt.find("\n---", 4)
-        self.assertGreater(fm_end, 4, msg="SKILL.md YAML frontmatter is unclosed")
+        self.assertGreater(fm_end, 4, msg="paper-architect/SKILL.md YAML frontmatter is unclosed")
         fm_block = skill_txt[4:fm_end]
         self.assertRegex(fm_block, r"(?m)^name:\s*paper-architect\s*$")
         self.assertRegex(fm_block, r"(?m)^description:\s*\S+")
 
-        # Every relative markdown link across README.md, SKILL.md, and references/**/*.md must resolve on disk
-        all_md_files = [PA_REPO_ROOT / "README.md", PA_SKILL_DIR / "SKILL.md", *sorted(PA_REFS.rglob("*.md"))]
+        # Validate bundled paper-polish skill frontmatter, shared script wiring, and zero duplicate scripts/
+        pp_skill_path = PP_SKILL_DIR / "SKILL.md"
+        self.assertTrue(pp_skill_path.is_file(), msg=f"Missing bundled paper-polish skill: {pp_skill_path}")
+        self.assertFalse((PP_SKILL_DIR / "scripts").exists(), msg="paper-polish must use shared ../paper-architect/scripts/ without duplicating scripts/")
+        pp_skill_txt = pp_skill_path.read_text(encoding="utf-8")
+        self.assertTrue(pp_skill_txt.startswith("---\n"), msg="paper-polish/SKILL.md must open with YAML frontmatter delimiter")
+        pp_fm_end = pp_skill_txt.find("\n---", 4)
+        self.assertGreater(pp_fm_end, 4, msg="paper-polish/SKILL.md YAML frontmatter is unclosed")
+        pp_fm_block = pp_skill_txt[4:pp_fm_end]
+        self.assertRegex(pp_fm_block, r"(?m)^name:\s*paper-polish\s*$")
+        self.assertRegex(pp_fm_block, r"(?m)^description:\s*\S+")
+
+        # Every relative markdown link across README.md, both SKILL.md files, and references/**/*.md must resolve on disk
+        all_md_files = [PA_REPO_ROOT / "README.md", PA_SKILL_DIR / "SKILL.md", pp_skill_path, *sorted(PA_REFS.rglob("*.md"))]
         for md_p in all_md_files:
             raw_md = md_p.read_text(encoding="utf-8")
             # Strip fenced code blocks and inline code so placeholder examples (`![Fig. K](...)`) aren't checked
@@ -354,16 +365,6 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
             r_cli = run_subproc(PA_SCRIPTS / cli_name, "--help")
             self.assertEqual(r_cli.returncode, 0, msg=f"CLI --help failed for {cli_name}: {r_cli.stderr}")
 
-        # Fail loud when PAPER_ARCHITECT_CHECK_POLISH_SYNC=1 is set and /paper-polish is missing
-        if os.environ.get("PAPER_ARCHITECT_CHECK_POLISH_SYNC") == "1":
-            self.assertTrue(PP_SCRIPTS.is_dir(), msg=f"PAPER_ARCHITECT_CHECK_POLISH_SYNC=1 but {PP_SCRIPTS} not found!")
-            for name in ("audit_numbers.py", "check_integrity.py"):
-                self.assertEqual(
-                    sha256(PA_SCRIPTS / name),
-                    sha256(PP_SCRIPTS / name),
-                    msg=f"Script drift detected between paper-architect and paper-polish: {name}",
-                )
-
         # New scripts & streamlined rubric wiring checks
         self.assertTrue((PA_SCRIPTS / "_pa_shared.py").is_file())
         self.assertTrue((PA_SCRIPTS / "passport.py").is_file())
@@ -391,10 +392,14 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
         self.assertIn("detected_template_source", skill_txt)
         self.assertNotIn("swarm_narrator", ep_txt)
         self.assertIn("hard-codes a repo DOCS/data path", ep_txt)
-        if os.environ.get("PAPER_ARCHITECT_CHECK_POLISH_SYNC") == "1" and (PP_SKILL_DIR / "SKILL.md").is_file():
-            pp_skill_txt = (PP_SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
-            self.assertIn("{{placeholder}}", pp_skill_txt)
-            self.assertIn("--old-supp", pp_skill_txt)
+        # Bundled paper-polish skill invariants (always verified locally and in CI)
+        self.assertIn("{{placeholder}}", pp_skill_txt)
+        self.assertIn("--old-supp", pp_skill_txt)
+        self.assertIn("--strict-no-add", pp_skill_txt)
+        self.assertIn("BACKUP_DIR=", pp_skill_txt)
+        self.assertIn("../paper-architect/scripts/check_integrity.py", pp_skill_txt)
+        self.assertIn("../paper-architect/scripts/audit_numbers.py", pp_skill_txt)
+        self.assertNotIn("<paper_polish_dir>/scripts/", pp_skill_txt)
 
 
 class TestSplitter(_BasePaperArchitectTest):

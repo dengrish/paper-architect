@@ -2,9 +2,9 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "paper-architect",
   "displayName": "Paper Architect",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "license": "MIT",
-  "description": "Multi-agent computational biology manuscript architect: splits manuscripts by section, applies gold-standard section rubrics and lossless scidedense density control, coordinates cross-section result placement via a Transfer Ledger, and verifies 100% numeric and structural conservation.",
+  "description": "Two-stage computational biology manuscript suite bundling /paper-architect (multi-agent macro-structure, section rubrics, cross-section Transfer Ledger, and lossless scidedense density control) and /paper-polish (3-pass idempotent sentence-level phrasing and voice polish under a strict zero-number-mutation lock).",
   "author": {
     "name": "Dennis Grishin",
     "url": "https://github.com/dengrish"
@@ -13,8 +13,9 @@
   "repository": "https://github.com/dengrish/paper-architect",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Restructure and optimize the presentation of my manuscript draft and supplement",
+    "Restructure and optimize the presentation of my manuscript draft and supplement with /paper-architect",
     "Audit section structure, figure alignment, and statistical density across my paper",
-    "Reorganize Results and Supplement sections so the main narrative highlights the core findings"
+    "Reorganize Results and Supplement sections so the main narrative highlights the core findings",
+    "Polish prose clarity, rhythm, and natural scientific voice with /paper-polish under a strict zero-number-mutation lock"
   ]
 }
