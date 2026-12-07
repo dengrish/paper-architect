@@ -1145,6 +1145,31 @@ def _extract_figspec_titles(text: str) -> dict[str, str]:
     return titles
 
 
+def _find_companion_file(
+    draft_dir: Path,
+    exact_name: str,
+    prefix: str,
+    exclude: set[Path] | None = None,
+) -> Path | None:
+    """Locate exact companion file (e.g. COVER_LETTER.md), falling back to a unique case-insensitive `<prefix>*.md` match."""
+    excluded = exclude or set()
+    exact = (draft_dir / exact_name).resolve()
+    if exact.is_file() and exact not in excluded:
+        return exact
+    if not draft_dir.is_dir():
+        return None
+    pfx_low = prefix.lower()
+    matches = sorted(
+        p.resolve()
+        for p in draft_dir.iterdir()
+        if p.is_file()
+        and p.name.lower().startswith(pfx_low)
+        and p.suffix.lower() == ".md"
+        and p.resolve() not in excluded
+    )
+    return matches[0] if len(matches) == 1 else None
+
+
 def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     """Deterministically check sibling COVER_LETTER.md and FIGURE_SPEC.md against assembled draft Title & Figure xrefs/titles."""
     draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
@@ -1168,16 +1193,16 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     old_figs = {x for x in ci.extract_xref_bases(base_txt) if x.startswith(("Fig. ", "Extended Data Fig. "))} if base_txt else set()
 
     notes: list[str] = []
-    # 1. COVER_LETTER.md check
-    cover_p = draft_dir / "COVER_LETTER.md"
-    if cover_p.is_file():
+    # 1. COVER_LETTER.md (or unique cover_letter*.md) check
+    cover_p = _find_companion_file(draft_dir, "COVER_LETTER.md", "cover_letter")
+    if cover_p is not None and cover_p.is_file():
         cover_txt = ps.read_utf8_exact(cover_p, errors="replace")
         issues: list[str] = []
         if new_title:
             if old_title and _has_stale_title(cover_txt, old_title, new_title):
-                issues.append(f"Title updated (`{old_title}` -> `{new_title}`) — update `COVER_LETTER.md`.")
+                issues.append(f"Title updated (`{old_title}` -> `{new_title}`) — update `{cover_p.name}`.")
             elif new_title not in cover_txt:
-                issues.append(f"Current Title (`{new_title}`) not found verbatim in `COVER_LETTER.md`.")
+                issues.append(f"Current Title (`{new_title}`) not found verbatim in `{cover_p.name}`.")
         cover_norm = ps.normalize_ed_xrefs(cover_txt)
         cover_figs = {x for x in ci.extract_xref_bases(cover_norm) if x.startswith(("Fig. ", "Extended Data Fig. "))}
         missing_in_draft = sorted(cover_figs - new_figs)
@@ -1188,9 +1213,13 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
         else:
             notes.append(f"- **`{cover_p.name}`:** Title and figure references appear synchronized.")
 
-    # 2. FIGURE_SPEC.md check (inventory + H1 title + per-figure titles)
-    figspec_p = Path(manifest["figure_spec_path"]) if manifest.get("figure_spec_path") else (draft_dir / "FIGURE_SPEC.md")
-    if figspec_p.is_file():
+    # 2. FIGURE_SPEC.md (or unique figure_spec*.md) check (inventory + H1 title + per-figure titles)
+    figspec_p = (
+        Path(manifest["figure_spec_path"])
+        if manifest.get("figure_spec_path")
+        else _find_companion_file(draft_dir, "FIGURE_SPEC.md", "figure_spec")
+    )
+    if figspec_p is not None and figspec_p.is_file():
         fs_txt = ps.read_utf8_exact(figspec_p, errors="replace")
         fs_norm = ps.normalize_ed_xrefs(fs_txt)
         fs_figs = {x for x in ci.extract_xref_bases(fs_norm) if x.startswith(("Fig. ", "Extended Data Fig. "))}
@@ -1257,11 +1286,16 @@ def _collect_unlocked_title_changes(
     new_h1 = sm._extract_h1_title(asm_txt)
     h1_change = (old_h1, new_h1) if (h1_unlocked and old_h1 and new_h1 and old_h1 != new_h1) else None
 
-    locked_fig_keys = {
-        s["figure_key"]
-        for s in secs
-        if s.get("figure_key") and not s.get("editable", True)
-    }
+    locked_fig_keys: set[str] = set()
+    for s in secs:
+        if s.get("editable", True):
+            continue
+        if s.get("figure_key"):
+            locked_fig_keys.add(s["figure_key"])
+        elif s.get("source_id") == draft_src["id"]:
+            sec_p = run_dir / s["file"]
+            if sec_p.is_file():
+                locked_fig_keys.update(_extract_draft_fig_titles(ps.read_utf8_exact(sec_p)).keys())
     old_figs = _extract_draft_fig_titles(base_txt)
     new_figs = _extract_draft_fig_titles(asm_txt)
     fig_changes: dict[str, tuple[str, str]] = {}
@@ -2071,9 +2105,12 @@ def apply_staged(
             if fs_target in managed_targets:
                 return False, [f"ABORT: --figure-spec path overlaps a managed manifest source: {fs_target}"]
         else:
-            default_fs = Path(manifest["figure_spec_path"]).resolve() if manifest.get("figure_spec_path") else (draft_dir / "FIGURE_SPEC.md").resolve()
-            if default_fs.is_file() and default_fs not in managed_targets:
-                fs_target = default_fs
+            if manifest.get("figure_spec_path"):
+                default_fs = Path(manifest["figure_spec_path"]).resolve()
+                if default_fs.is_file() and default_fs not in managed_targets:
+                    fs_target = default_fs
+            else:
+                fs_target = _find_companion_file(draft_dir, "FIGURE_SPEC.md", "figure_spec", exclude=managed_targets)
 
         cl_target: Path | None = None
         if cover_letter_path is not None:
@@ -2083,9 +2120,7 @@ def apply_staged(
             if cl_target in managed_targets:
                 return False, [f"ABORT: --cover-letter path overlaps a managed manifest source: {cl_target}"]
         else:
-            default_cl = (draft_dir / "COVER_LETTER.md").resolve()
-            if default_cl.is_file() and default_cl not in managed_targets:
-                cl_target = default_cl
+            cl_target = _find_companion_file(draft_dir, "COVER_LETTER.md", "cover_letter", exclude=managed_targets)
 
         if fs_target is not None and cl_target is not None and fs_target == cl_target:
             return False, [f"ABORT: --figure-spec and --cover-letter resolve to the same file: {fs_target}"]

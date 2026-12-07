@@ -27,9 +27,10 @@ and proving **100% lossless numeric and structural conservation**.
 2. **Lossless Conservation, 8-Point Contract & Zero Fabrication ([editorial_protocol.md](./references/editorial_protocol.md) §3, [scidedense_rules.md](./references/scidedense_rules.md)):**
    Every worker obeys the **Shared 8-Point Semantic-Preservation & Anti-Inflation
    Contract** and self-checks every edited file via `check_integrity.py --word-diff`
-   before `[done]`. Report gaps as `[AUTHOR ADVISORY]` and numeric conflicts as
-   `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` **in reports/board posts only—NEVER
-   in manuscript `.md` files** (flagged by `check_integrity.py`). Leave conflicts
+   before `[done]`. Report gaps as `[AUTHOR ADVISORY]`, numeric conflicts as
+   `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`, and rendered figure-asset errors
+   as `[AUTHOR ADVISORY: FIGURE–CAPTION MISMATCH]` **in reports/board posts
+   only—NEVER in manuscript `.md` files** (flagged by `check_integrity.py`). Leave conflicts
    untouched unless Gate-2-approved via `audit_numbers.py --ic-resolutions` +
    `--numbers-registry`; conserve 100% of numbers, `{{placeholder}}` tokens,
    controls, and caveats across the submitted bundle plus Gate-2-approved
@@ -106,6 +107,10 @@ Load references progressively per the Role → Rubric table in
    `>60w` stats across all prose roles and defaults Backmatter to editable
    **Backmatter Lock** (`lock_mode: "backmatter_lock"`; pass `--lock-backmatter`
    to hard-lock upfront, or toggle via `manifest_ops.py set-editable`).
+   `split_manuscript.py` automatically classifies Nature-style `###`
+   Backmatter/Governance H3s under `## Online Methods` (including `### Use of
+   large language models`) as `backmatter` (locked by `--lock-backmatter`) and
+   splits inline `### Table K |` blocks as read-only table sections.
 3. **Gate 1 (User Confirmation):** Summarize `context/manuscript_map.md` and
    `context/reverse_outline_baseline.md`, confirming:
    - **Layout & diagnostics:** sections, prose + whitespace word counts (noting
@@ -116,7 +121,9 @@ Load references progressively per the Role → Rubric table in
      caps, Backmatter Lock, Main legend cap (`check_integrity.py --max-legend-words <N>`,
      default `300`, `350` for *Nature Comms*, `0` advisory-only), optional
      targeted-revision locks (`manifest_ops.py set-editable --editable false --id <sec_id>`),
-     opt-in `IC-*` reconciliation against `numbers.json`, sequential renumbering
+     opt-in `IC-*` reconciliation against `numbers.json` (optionally pre-screened
+     via `audit_numbers.py --cross-doc-audit` with `--new`, `--supp`, and
+     optional `--numbers-registry`), sequential renumbering
      policy, optional `assemble_manuscript.py --sync-companion-titles`, and
      **Apply mode** (live apply with persistent backup vs. dry-run `--export-staged`
      + `--write-revision-diff`).
@@ -270,8 +277,14 @@ sections):
    were edited or `≥4` exist; skip if `inline_figures_in_results: true` with 0
    legend files):** Spawn `legend-harmonizer` (Brief G +
    [figure_legends.md](./references/sections/figure_legends.md)) under the active
-   `--max-legend-words <N>` cap (default `300w`). Re-run `assemble_manuscript.py
-   --run-dir "$PA_RUN" --check-ledger` if any legend changed.
+   `--max-legend-words <N>` cap (default `300w`; soft-warn `cap - 25`, never
+   strip plotted keys solely to clear soft-warn when `<= cap`). In **Hybrid Mode**
+   (`inline_figures_in_results: true` + separate `legend_ed_*` files),
+   `legend-harmonizer` edits ONLY `legend_ed_*` to match finalized inline Main
+   house style and emits `[LEGEND-SYNC]` advisories to `@coordinator` so owning
+   `results-*` workers apply any inline Main caption tweaks without write
+   collisions. Re-run `assemble_manuscript.py --run-dir "$PA_RUN" --check-ledger`
+   if any legend changed.
 3. **Mandatory Phase-3 Word-Diff & Coherence Audit (`@chief-editor`):** Wake
    `@chief-editor` per Brief A to audit `context/phase3_word_diff.md` (8-Point
    Contract), `context/reverse_outline_diff.md`, `assembled/*`, full-Supplement
@@ -312,11 +325,12 @@ sections):
    [references/editorial_protocol.md](./references/editorial_protocol.md)) to
    run **Layer A** deterministic gates (`transfer_ledger.py verify --assembled`,
    `audit_numbers.py --strict-architect` with `--figure-spec` / optional
-   `--ic-resolutions` + `--numbers-registry` / optional `--strict-partial-drops`,
+   `--ic-resolutions` + `--numbers-registry` / optional `--strict-partial-drops`
+   (plus optional `audit_numbers.py --cross-doc-audit` when Supplements exist),
    `check_integrity.py` cadence/`POST_ARCHITECT_RESTORE` + `--max-legend-words`,
    and local `verify_*.py` on `verify_shadow/`), **Layer B** 6-point adversarial
    diff review, and **Layer C** Before → After Anti-Churn Review (`IMPROVED` /
-   `HYGIENE-ONLY` / `NEUTRAL` / `REGRESSED` + cadence audit).
+   `HYGIENE-ONLY` / `KEEP-UNCHANGED` / `NEUTRAL` / `REGRESSED` + cadence audit).
 2. Require `AUDIT-PASS` (`0 BLOCKER`, `0 MAJOR`, `0 REGRESSED`).
    - On `AUDIT-FAIL`, record `passport.py set-phase --run-dir "$PA_RUN" --phase
      phase_3_staged_locked --audit-verdict FAIL`; Coordinator (never
@@ -361,7 +375,7 @@ sections):
 
 ## Final Editorial Report Format (Compact — Do Not Re-Print `REVISION_DIFF.md` Tables)
 1. **Before → After Improvement Summary:** Per-section verdict summary
-   (`IMPROVED` / `HYGIENE-ONLY` / `NEUTRAL` / `REGRESSED`), compression
+   (`IMPROVED` / `HYGIENE-ONLY` / `KEEP-UNCHANGED` / `NEUTRAL` / `REGRESSED`), compression
    trade-off & cadence summary, top 2–4 wins, any reverted sections, and links
    to `REVISION_DIFF.md`, `FINAL_REVIEW.md`, `context/phase3_word_diff.md`, and
    `context/reverse_outline_diff.md`.
@@ -370,8 +384,9 @@ sections):
    verdicts, and (when `--apply-staged` ran) persistent backup path & standalone
    `--restore-backup` command.
 3. **Actionable Advisories:** Figure Revision Advisories (incl. any stale titles
-   in `render_figures.py` / `Source_Data_*.xlsx`), `[AUTHOR ADVISORY: INTERNAL
-   CONTRADICTION]`, `[AUTHOR ADVISORY]`, Companion Sync items, and a clickable
+   in `render_figures.py` / `Source_Data_*.xlsx` and `[AUTHOR ADVISORY:
+   FIGURE–CAPTION MISMATCH]`), `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`,
+   `[AUTHOR ADVISORY]`, Companion Sync items, and a clickable
    link to `CUT_FINDINGS.md` with archived `T-ID`s if created/updated.
 4. **Handoff Block for `/paper-polish`:** Exact edited source path
    (`*.template.md` + `build.py` note vs. rendered `.md`), companion paths

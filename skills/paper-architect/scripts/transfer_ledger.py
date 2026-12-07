@@ -473,103 +473,23 @@ def _display_sort_key(label: str) -> tuple[str, int, str]:
 def _parse_body_paragraphs(norm_text: str) -> list[tuple[int, int, str]]:
     """
     Parse LF-normalized section text (without leading BOM) into blank-line-separated body
-    paragraphs `[(start_char, end_char, para_text), ...]`, separating leading/internal Markdown
-    ATX headings (`^#{1,6}\\s+...`), YAML frontmatter, standalone HTML comment blocks, and
-    horizontal rules while keeping fenced code blocks and tables intact.
+    paragraphs `[(start_char, end_char, para_text), ...]`, delegating to `_pa_shared.parse_section_blocks`
+    so 1-based paragraph numbering aligns 100% with `split_manuscript.py` (`reverse_outline_baseline.md`)
+    and `manifest_ops.py` while keeping fenced code blocks intact and skipping tables/table footnotes/
+    images/inline captions/blockquotes/HTML comments/HRs.
     """
-    lines = norm_text.splitlines(keepends=True)
-    if not lines:
-        return []
-
-    offsets: list[int] = []
-    pos = 0
-    for ln in lines:
-        offsets.append(pos)
-        pos += len(ln)
-
-    start_idx = ps.yaml_frontmatter_end_line(lines)
-    paragraphs: list[tuple[int, int, str]] = []
-    blk_start: int | None = None
-    blk_end: int = 0
-    fence_char: str | None = None
-    in_comment = False
-
-    def flush() -> None:
-        nonlocal blk_start, blk_end
-        if blk_start is not None:
-            raw_blk = norm_text[blk_start:blk_end].rstrip("\n")
-            s_blk = raw_blk.strip()
-            # Exclude non-prose blocks (HRs, standalone comments, bare images, structural macros, inline captions,
-            # pipe tables, blockquotes) so 1-based paragraph numbering aligns with reverse_outline_baseline.md.
-            is_non_prose = (
-                not s_blk
-                or bool(ci._HR_RE.match(s_blk))
-                or ps.is_only_html_comments(s_blk)
-                or s_blk.startswith(("![", "|", ">"))
-                or bool(ps.STRUCTURAL_PLACEHOLDER_RE.fullmatch(s_blk))
-                or bool(ps.INLINE_CAPTION_LINE_RE.match(s_blk))
-            )
-            if not is_non_prose:
-                paragraphs.append((blk_start, blk_start + len(raw_blk), raw_blk))
-            blk_start = None
-            blk_end = 0
-
-    for idx in range(start_idx, len(lines)):
-        ln = lines[idx]
-        ln_no_eol = ln.rstrip("\n")
-        ln_s = ln_no_eol.strip()
-        line_st = offsets[idx]
-        line_en = line_st + len(ln)
-
-        if in_comment:
-            end_c = ln_no_eol.find("-->")
-            if end_c != -1:
-                in_comment = False
-                tail = ln_no_eol[end_c + 3 :].strip()
-                if tail and not _HEADING_LINE_RE.match(tail) and not ci._HR_RE.match(tail):
-                    if blk_start is None:
-                        blk_start = line_st
-                    blk_end = line_en
-            continue
-
-        is_fence, next_fence = ci._fence_toggle(ln_no_eol, fence_char)
-        if fence_char is not None:
-            if blk_start is None:
-                blk_start = line_st
-            blk_end = line_en
-            fence_char = next_fence
-            continue
-        if is_fence:
-            if blk_start is None:
-                blk_start = line_st
-            blk_end = line_en
-            fence_char = next_fence
-            continue
-
-        if not ln_s:
-            flush()
-            continue
-
-        if ln_s.startswith("<!--"):
-            end_c = ln_s.find("-->", 4)
-            if end_c == -1:
-                flush()
-                in_comment = True
-                continue
-            if not ln_s[end_c + 3 :].strip():
-                flush()
-                continue
-
-        if _HEADING_LINE_RE.match(ln_no_eol) or ci._HR_RE.match(ln_s):
-            flush()
-            continue
-
-        if blk_start is None:
-            blk_start = line_st
-        blk_end = line_en
-
-    flush()
-    return paragraphs
+    return [
+        (st, en, txt)
+        for kind, st, en, txt in ps.parse_section_blocks(
+            norm_text,
+            ci._fence_toggle,
+            ci._HR_RE,
+            include_blockquotes=False,
+            include_fences=True,
+            strip_comments_from_text=False,
+        )
+        if kind == "para"
+    ]
 
 
 def _select_paragraph(

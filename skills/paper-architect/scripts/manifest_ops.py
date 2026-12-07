@@ -304,6 +304,77 @@ def _split_heading_and_blocks(
         folded.extend(pending_prefix)
     blocks = [b for b in folded if not _is_non_content_blk(b)] if any(not _is_non_content_blk(b) for b in folded) else []
 
+    # Bind adjacent indivisible display pairs BEFORE paragraph indexing:
+    #   (a) inline image / structural placeholder (`![Fig K]` / `{{compfig:...}}`) + following inline caption (`**Fig K | ...**`),
+    #   (b) Markdown pipe table + immediately following table footnote (`*... Abbreviations: ...*` / `Note: ...`).
+    def _strip_leading_comments(b: str) -> str:
+        ic = False
+        kept_l: list[str] = []
+        for rln in b.splitlines():
+            cln, ic = ps._strip_line_html_comments(rln, ic)
+            if cln.strip():
+                kept_l.append(cln.strip())
+        return "\n".join(kept_l)
+
+    def _is_img_or_macro(b: str) -> bool:
+        s_b = _strip_leading_comments(b)
+        return s_b.startswith("![") or bool(ps.STRUCTURAL_PLACEHOLDER_RE.fullmatch(s_b))
+
+    def _is_inline_caption(b: str) -> bool:
+        s_b = _strip_leading_comments(b)
+        return bool(ps.INLINE_CAPTION_LINE_RE.match(s_b))
+
+    def _is_pipe_table_blk(b: str) -> bool:
+        s_b = _strip_leading_comments(b)
+        return s_b.startswith("|")
+
+    bound: list[str] = []
+    bi = 0
+    while bi < len(blocks):
+        cur = blocks[bi]
+        if bi + 1 < len(blocks):
+            nxt = blocks[bi + 1]
+            if _is_img_or_macro(cur) and _is_inline_caption(nxt):
+                bound.append(cur + eol + eol + nxt)
+                bi += 2
+                continue
+            if _is_pipe_table_blk(cur) and ps.is_table_footnote_para(_strip_leading_comments(nxt)):
+                merged_tbl = cur + eol + eol + nxt
+                bi += 2
+                while bi < len(blocks) and ps.is_table_footnote_para(_strip_leading_comments(blocks[bi])):
+                    merged_tbl = merged_tbl + eol + eol + blocks[bi]
+                    bi += 1
+                bound.append(merged_tbl)
+                continue
+        bound.append(cur)
+        bi += 1
+
+    # Attach inline figure/caption display units (`![Fig K]` + `**Fig K | ...**`, standalone images/captions/macros)
+    # onto the preceding paragraph block (or following paragraph if leading) so `--after-paragraph N` aligns with
+    # prose paragraph numbering (`split_manuscript.py` & `transfer_ledger.py`) and NEVER splits a figure from its caption.
+    def _is_display_unit(b: str) -> bool:
+        return ps.is_inline_display_block(_strip_leading_comments(b))
+
+    if any(not _is_display_unit(b) for b in bound):
+        attached: list[str] = []
+        leading_disp: list[str] = []
+        for blk in bound:
+            if _is_display_unit(blk):
+                if attached:
+                    attached[-1] = attached[-1] + eol + eol + blk
+                else:
+                    leading_disp.append(blk)
+            else:
+                if leading_disp:
+                    blk = (eol + eol).join([*leading_disp, blk])
+                    leading_disp = []
+                attached.append(blk)
+        if leading_disp:
+            attached.extend(leading_disp)
+        blocks = attached
+    else:
+        blocks = bound
+
     return has_bom, eol, pre_heading, leading_heading_line, leading_heading_level, blocks
 
 

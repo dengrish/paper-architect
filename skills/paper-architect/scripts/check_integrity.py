@@ -274,6 +274,9 @@ _POST_METHODS_NON_NARRATIVE_BODY = (
     r"|reporting\s+summary\b"
     r"|funding\b"
     r"|(?:inclusion\s+and\s+)?ethics(?:\s+(?:statement|declarations?))?\b"
+    r"|use\s+of\s+(?:large\s+language\s+models?|llms?|generative\s+ai|ai|artificial\s+intelligence)\b"
+    r"|(?:generative\s+ai|ai(?:/llm)?|llm)\s+(?:disclosure|statement|use|usage|assistance|declaration)\b"
+    r"|declaration\s+of\s+generative\s+ai\b"
 )
 _POST_METHODS_NON_NARRATIVE_RE = re.compile(
     rf"^(?:\d+(?:\.\d+)*\.?\s+)?(?:{_POST_METHODS_NON_NARRATIVE_BODY})",
@@ -530,6 +533,12 @@ _EXACT_NON_BODY_SECTION_RE = re.compile(
 )
 
 
+_DISPLAY_HEADING_RE = re.compile(
+    r"^(?:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supporting\s+|Supp\.?\s*)?(?:Table|Fig\.?|Figure)\s+S?\d+\b",
+    re.IGNORECASE,
+)
+
+
 def _update_skip_level(ln: str, skip_level: int | None, skip_heading_re: re.Pattern[str]) -> tuple[bool, int | None]:
     """Check if `ln` is an H1–H3 heading and update non-body `skip_level`; returns (is_h1_to_h3, new_skip_level)."""
     m = re.match(r"^[ \t]{0,3}(#{1,3})\s+(.+?)\s*$", ln)
@@ -541,6 +550,8 @@ def _update_skip_level(ln: str, skip_level: int | None, skip_heading_re: re.Patt
         return True, skip_level
     matched_non_body = False
     if lvl == 2 and skip_heading_re.match(sec):
+        matched_non_body = True
+    elif lvl in (2, 3) and skip_heading_re is NON_BODY_HEADING_RE and _DISPLAY_HEADING_RE.match(sec):
         matched_non_body = True
     elif lvl in (1, 3) and skip_heading_re.match(sec) and _EXACT_NON_BODY_SECTION_RE.match(sec):
         # At H1 (Pandoc/Quarto drafts) and H3 (avoiding Results/Discussion prose subsections like
@@ -599,19 +610,36 @@ INLINE_NON_BODY_PARA_RE = re.compile(
     r"^(?:"
     r"!\[|"
     r"\{\{\s*(?:compfig|fig|figure|table)\s*:|"
-    r"\*{1,2}(?:Extended\s+Data\s+|Supplementary\s+|Supporting\s+|Supp\.?\s*)?(?:Figure|Fig\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,2}\s*[.:|—–]|\s*[.:|—–])|"
+    r"\*{1,2}(?:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supporting\s+|Supp\.?\s*)?(?:Figure|Fig\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,2}\s*[.:|—–]|\s*[.:|—–])|"
     r"\*(?:Abbreviations|Note|Notes)\s*[:.]|"
-    r"\*Dimensions\b[^\n]*Abbreviations:|"
-    r"\*[†‡]|"
+    r"(?:\\?\*)?[†‡]|"
     r"(?:Abbreviations|Note|Notes|Correspondence):|"
-    r"\*\*Correspondence:|"
-    r"[†‡]|"
-    r"\*?e-mail:|"
+    r"(?:\\?\*{1,2})?Correspondence:|"
+    r"(?:\\?\*|[†‡])?\s*e-mail:|"
     r"[¹²³⁴⁵⁶⁷⁸⁹][A-Z]|"
     r"\*\*[A-Z][a-z]+(?:\s+(?:[A-Z]\.|[A-Za-z\-]+))+\*\*[¹²³⁴⁵⁶⁷⁸⁹]"
     r")",
     re.IGNORECASE,
 )
+
+_TABLE_FOOTNOTE_CUE_RE = re.compile(
+    r"^(?:\*{1,2}|_{1,2})?(?:Abbreviations|Notes?|Footnotes?|Table\s+notes?|Legend|Source\s+Data)\s*[:.]"
+    r"|\b(?:Abbreviations|Table\s+notes?)\s*:",
+    re.IGNORECASE,
+)
+
+
+def _is_table_footnote_para(para: str) -> bool:
+    """Return True if a paragraph immediately following a pipe table is an italic/Abbreviations/Note table footnote."""
+    st = para.strip()
+    if not st:
+        return False
+    if len(st) >= 3 and (
+        (st.startswith("*") and not st.startswith(("**", "* ")) and st.endswith("*") and not st.endswith("**"))
+        or (st.startswith("_") and not st.startswith(("__", "_ ")) and st.endswith("_") and not st.endswith("__"))
+    ):
+        return True
+    return bool(_TABLE_FOOTNOTE_CUE_RE.search(st))
 
 
 _STRUCTURAL_INLINE_SKIP_RE = re.compile(
@@ -656,20 +684,28 @@ def iter_paragraphs(
     div_depth = 0
     in_blockquote = False
     in_display_math = False
+    just_after_table = False
 
-    def flush() -> None:
-        nonlocal buf, start_line, in_blockquote, in_display_math
+    def flush(reset_table: bool = False) -> None:
+        nonlocal buf, start_line, in_blockquote, in_display_math, just_after_table
         if buf:
             joined = " ".join(buf)
+            is_tbl_fn = body_only and not section_check and just_after_table and _is_table_footnote_para(joined)
             skip_inline = (
                 bool(_STRUCTURAL_INLINE_SKIP_RE.match(joined))
                 if section_check
-                else bool(INLINE_NON_BODY_PARA_RE.match(joined))
+                else (bool(INLINE_NON_BODY_PARA_RE.match(joined)) or is_tbl_fn)
             )
             if not (body_only and skip_inline):
                 paras.append((start_line, joined))
+                if body_only:
+                    just_after_table = False
+            elif body_only and not is_tbl_fn:
+                just_after_table = False
             buf = []
             start_line = 0
+        if reset_table:
+            just_after_table = False
         in_blockquote = False
         in_display_math = False
 
@@ -677,17 +713,17 @@ def iter_paragraphs(
         s = ln.strip()
         is_fence, fence_char = _fence_toggle(ln, fence_char)
         if is_fence:
-            flush()
+            flush(reset_table=True)
             continue
         if fence_char is not None:
             continue
         if body_only:
             in_div, div_depth = _fenced_div_step(s, div_depth)
             if in_div:
-                flush()
+                flush(reset_table=True)
                 continue
         elif FENCED_DIV_OPEN_RE.match(s) or FENCED_DIV_CLOSE_RE.match(s):
-            flush()
+            flush(reset_table=True)
             continue
         if not s:
             flush()
@@ -701,7 +737,7 @@ def iter_paragraphs(
             continue
         if dd_count % 2 == 1 and not s.startswith("|"):
             if body_only:
-                flush()
+                flush(reset_table=True)
             else:
                 if not buf:
                     start_line = idx
@@ -709,28 +745,32 @@ def iter_paragraphs(
             in_display_math = True
             continue
         if body_only and dd_count >= 2 and s.startswith("$$") and s.endswith("$$") and len(s) >= 4:
-            flush()
+            flush(reset_table=True)
             continue
         is_h, new_skip = _update_skip_level(ln, skip_level, eff_skip_re)
         if is_h:
-            flush()
+            flush(reset_table=True)
             if body_only:
                 skip_level = new_skip
             continue
         if s.startswith("#"):
-            flush()
+            flush(reset_table=True)
             continue
         if body_only and skip_level is not None:
             continue
-        if s.startswith("|") or _HR_RE.match(s) or MD_REF_DEF_RE.match(ln):
+        if s.startswith("|"):
             flush()
+            just_after_table = True
+            continue
+        if _HR_RE.match(s) or MD_REF_DEF_RE.match(ln):
+            flush(reset_table=True)
             continue
         if body_only and s.startswith("!["):
-            flush()
+            flush(reset_table=True)
             continue
         if s.startswith(">"):
             if not in_blockquote:
-                flush()
+                flush(reset_table=True)
                 in_blockquote = True
                 start_line = idx
             buf.append(re.sub(r"^>\s?", "", s))
@@ -1041,10 +1081,6 @@ _INLINE_NUM_RE = re.compile(
 )
 _INLINE_AUX_XREF_RE = re.compile(
     r"\b(?:(?:Supplementary|Supporting|Supp\.?)\s+Data|Sections?|Sec\.|Refs?\.|Eqs?\.)\s+S?\d+(?:\.\d+)?(?:\s*[–\-]\s*S?\d+(?:\.\d+)?)?(?![0-9A-Za-z%×]|\.\d)"
-)
-_DISPLAY_HEADING_RE = re.compile(
-    r"^(?:Extended\s+Data\s+|Supplementary\s+|Supporting\s+|Supp\.?\s*)?(?:Table|Fig\.?|Figure)\s+S?\d+\b",
-    re.IGNORECASE,
 )
 
 
@@ -1846,20 +1882,42 @@ def _normalize_supp_def_lead(lead: str) -> str:
     )
 
 
+_SUPP_TABLES_INDEX_HEADING_RE = re.compile(
+    r"^(?:Supplementary|Supporting)\s+Tables?\s+(?:Index|List|Summary|Descriptions?|Legends?|Inventory|Overview|Captions?)\b",
+    re.IGNORECASE,
+)
+
+
 def _extract_defined_supp_targets(supp_text: str) -> set[str]:
     """
-    Extract Supplement targets actually defined by section headings (`#`–`######`) or
+    Extract Supplement targets actually defined by section headings (`#`–`######`),
     emphasis caption lead-ins (`**Supplementary Table 1.**`, `***Figure S1.***`, `_Table S1._`,
-    `___Table S1.___`, `[**Table S1**](#t1).`, `> **Supplementary Table 1.**`), ignoring prose
-    overviews, `*`/`-` TOC bullets, code fences, tables, and embedded References. Falls back to
-    plain-text caption lead-ins (`Supplementary Table 1: ...`) ONLY when no `##`–`######`
-    subheadings or emphasis/heading targets exist.
+    `___Table S1.___`, `[**Table S1**](#t1).`, `> **Supplementary Table 1.**`), or itemized
+    external-workbook `Supplementary Table` entries inside a `## Supplementary Tables Index`
+    (or List/Summary/Descriptions/Legends/Inventory/Overview/Captions) section, ignoring prose
+    overviews, `*`/`-` TOC bullets outside table-index sections, code fences, tables, and embedded
+    References. Falls back to plain-text caption lead-ins (`Supplementary Table 1: ...`) ONLY when
+    no `##`–`######` subheadings or emphasis/heading targets exist.
     """
     clean = strip_references_section(strip_yaml_frontmatter(supp_text))
     defined: set[str] = set()
     plain_defined: set[str] = set()
     has_sub_heading = False
     fence_char: str | None = None
+    in_tables_index_sec = False
+    tables_index_lvl = 0
+    tables_index_itemized = False
+    tables_index_heading_fallback: set[str] = set()
+
+    def _flush_tables_index() -> None:
+        nonlocal in_tables_index_sec, tables_index_lvl, tables_index_itemized, tables_index_heading_fallback
+        if in_tables_index_sec and not tables_index_itemized and tables_index_heading_fallback:
+            defined.update(tables_index_heading_fallback)
+        in_tables_index_sec = False
+        tables_index_lvl = 0
+        tables_index_itemized = False
+        tables_index_heading_fallback = set()
+
     for ln in clean.splitlines():
         s = ln.strip()
         is_fence, fence_char = _fence_toggle(ln, fence_char)
@@ -1867,16 +1925,67 @@ def _extract_defined_supp_targets(supp_text: str) -> set[str]:
             continue
         mh = re.match(r"^(#{1,6})\s+(.+?)\s*$", s)
         if mh:
-            if len(mh.group(1)) >= 2:
+            lvl = len(mh.group(1))
+            if in_tables_index_sec and lvl <= tables_index_lvl:
+                _flush_tables_index()
+            if lvl >= 2:
                 has_sub_heading = True
             hdr = MD_LINK_TEXT_RE.sub(r"\1", mh.group(2))
             lead = re.sub(r"^[/*_\s]+", "", hdr)
             lead = re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", lead)
             lead = re.sub(r"^[*_\s]+", "", lead)
             defined.update(_extract_leading_xrefs(_normalize_supp_def_lead(lead), require_delim=False))
+            if lvl in (2, 3) and _SUPP_TABLES_INDEX_HEADING_RE.match(lead):
+                _flush_tables_index()
+                in_tables_index_sec = True
+                tables_index_lvl = lvl
+                tables_index_itemized = False
+                hdr_plain = re.sub(r"[`*_]", "", lead)
+                hdr_norm = re.sub(
+                    r"\b(?:Supplementary|Supporting|Supp\.?)\s+(Tables?)\b",
+                    lambda m: f"Supplementary {m.group(1).capitalize()}",
+                    hdr_plain,
+                    flags=re.IGNORECASE,
+                )
+                tables_index_heading_fallback = {
+                    x for x in extract_xref_bases(hdr_norm) if x.startswith("Supplementary Table ")
+                }
             continue
         s_unq = re.sub(r"^(?:>\s*)+", "", s)
-        if not s_unq or s_unq.startswith("|") or LIST_ITEM_RE.match(ln) or LIST_ITEM_RE.match(s_unq):
+        if not s_unq:
+            continue
+        if in_tables_index_sec:
+            if LIST_ITEM_RE.match(ln) or LIST_ITEM_RE.match(s_unq):
+                item_txt = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+", "", s_unq)
+                item_txt = MD_LINK_TEXT_RE.sub(r"\1", item_txt)
+                item_txt = re.sub(r"`", "", item_txt)
+                item_txt = re.sub(r"^[*_\s]+", "", item_txt)
+                tbl_hits = {
+                    x
+                    for x in _extract_leading_xrefs(_normalize_supp_def_lead(item_txt), require_delim=True)
+                    if x.startswith("Supplementary Table ")
+                }
+                if tbl_hits:
+                    defined.update(tbl_hits)
+                    tables_index_itemized = True
+                continue
+            if s_unq.startswith("|"):
+                if not _GFM_SEP_RE.match(s_unq):
+                    cells = _split_unescaped_pipes(s_unq)
+                    if cells:
+                        col1 = MD_LINK_TEXT_RE.sub(r"\1", cells[0].strip())
+                        col1 = re.sub(r"`", "", col1)
+                        col1 = re.sub(r"^[*_\s]+", "", col1).rstrip("*_ \t")
+                        tbl_hits = {
+                            x
+                            for x in _extract_leading_xrefs(_normalize_supp_def_lead(col1), require_delim=True)
+                            if x.startswith("Supplementary Table ")
+                        }
+                        if tbl_hits:
+                            defined.update(tbl_hits)
+                            tables_index_itemized = True
+                continue
+        if s_unq.startswith("|") or LIST_ITEM_RE.match(ln) or LIST_ITEM_RE.match(s_unq):
             continue
         if re.match(r"^\[(?:\*{1,3}|_{1,3})(?!\s)", s_unq):
             s_unq = MD_LINK_TEXT_RE.sub(r"\1", s_unq)
@@ -1887,6 +1996,7 @@ def _extract_defined_supp_targets(supp_text: str) -> set[str]:
             continue
         if not has_sub_heading:
             plain_defined.update(_extract_leading_xrefs(_normalize_supp_def_lead(s_unq), require_delim=True))
+    _flush_tables_index()
     return defined if (defined or has_sub_heading) else plain_defined
 
 
@@ -2177,7 +2287,7 @@ def _match_letter_seq(
                         c_inits += 1
                     wi, ci, last_wi, found = wj, 1, wj, True
                     break
-            if not found and li > 0 and not (base.isupper() and len(letters) <= 3):
+            if not found and li > 0 and not (base.isupper() and len(letters) <= 2):
                 pos = prev_words[wi].find(ch, ci)
                 if pos != -1:
                     ci, last_wi, found = pos + 1, wi, True
@@ -2189,7 +2299,12 @@ def _match_letter_seq(
     return False
 
 
-def _matches_expansion(prev_words: list[str], base: str, allow_transposition: bool = True) -> bool:
+def _matches_expansion(
+    prev_words: list[str],
+    base: str,
+    allow_transposition: bool = True,
+    raw_prev_words: list[str] | None = None,
+) -> bool:
     """Lightweight advisory check that `base` plausibly abbreviates the preceding phrase."""
     content = [w for w in prev_words if w not in _ACR_STOPWORDS]
     if not content:
@@ -2197,11 +2312,19 @@ def _matches_expansion(prev_words: list[str], base: str, allow_transposition: bo
     local = content[-6:]
     parts = [p.lower() for p in re.split(r"[-/]", base) if len(p) >= 2]
     # Allow compound sub-part matches (`Protenix-MSA` -> `protenix`) and strictly longer prefix expansions
-    # (`probabilistic (PROB)`), while rejecting verbatim exact-token echoes (`PHROG ... (PHROG)`).
+    # (`probabilistic (PROB)`, plus pure-def 3-letter prefixes like `European (EUR)`, `African (AFR)`,
+    # `alternate-allele (ALT)`), while rejecting verbatim exact-token echoes (`PHROG ... (PHROG)`).
     if len(parts) >= 2 and any(len(p) >= 4 and any(w.startswith(p) for w in local) for p in parts):
         return True
     base_low = base.lower()
     if len(base_low) >= 4 and any(w.startswith(base_low) and len(w) > len(base_low) for w in local):
+        return True
+    if (
+        allow_transposition
+        and len(base_low) == 3
+        and base_low not in _ACR_STOPWORDS
+        and any(w.startswith(base_low) and len(w) > 3 for w in local[-2:])
+    ):
         return True
     base_letters = re.sub(r"([A-Z]{2,4})/\1$", r"\1", base)
     letters = [ch.lower() for ch in base_letters if ch.isalpha()]
@@ -2209,6 +2332,25 @@ def _matches_expansion(prev_words: list[str], base: str, allow_transposition: bo
         return False
     if _match_letter_seq(prev_words, base, letters, min(len(letters), 2)):
         return True
+    # Guarded pure-def 3-letter rules for:
+    # (a) 2 consecutive content-word initials + implied 3rd suffix letter (`promoter-like (PLS)`), and
+    # (b) capitalized single-word proper-noun demonym (`Yoruba (YRI)`).
+    if allow_transposition and base.isupper() and len(letters) == 3:
+        if len(content) >= 2 and content[-2][0] == letters[0] and content[-1][0] == letters[1]:
+            return True
+        if raw_prev_words:
+            last_raw = raw_prev_words[-1]
+            last_low = last_raw.lower()
+            if (
+                len(last_raw) >= 4
+                and last_raw[0].isupper()
+                and last_raw[1:].islower()
+                and last_low not in _ACR_STOPWORDS
+                and last_low[0] == letters[0]
+                and letters[1] not in "aeiou"
+                and letters[1] in last_low[1:]
+            ):
+                return True
     # Allow 1 adjacent-letter transposition for >=4-letter pure `(ACR)` definitions
     # (e.g., `Prokaryotic Virus Remote Homologous Groups (PHROG)` via `H`/`R` swap),
     # requiring high content-word-initial coverage (>=75%, min 3) so false positives stay blocked.
@@ -2248,15 +2390,21 @@ def extract_defined_acronyms(text: str) -> dict[str, int]:
             echo_tokens.add(base + "s")
             if acr.endswith("s") and len(acr) >= 3:
                 echo_tokens.add(acr[:-1])
-        prev_words = [
-            part.lower()
+        raw_prev_words = [
+            part
             for tok in re.findall(r"[A-Za-z]+", prefix)
             if tok not in echo_tokens
             for part in re.split(r"(?<=[a-z])(?=[A-Z])", tok)
             if part
         ][-12:]
+        prev_words = [w.lower() for w in raw_prev_words]
         is_pure_def = bool(re.match(r"[\)\]]", clean[m.end() :]))
-        if prev_words and _matches_expansion(prev_words, base, allow_transposition=is_pure_def):
+        if prev_words and _matches_expansion(
+            prev_words,
+            base,
+            allow_transposition=is_pure_def,
+            raw_prev_words=raw_prev_words,
+        ):
             defs.setdefault(acr, m.start())
     return defs
 
@@ -2283,11 +2431,15 @@ _HTML_ANY_TAG_RE = re.compile(
 )
 _HTML_ENTITY_RE = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,12}|#\d{1,6}|#x[0-9A-Fa-f]{1,6});")
 _AUTHOR_ADVISORY_RE = re.compile(r"\[AUTHOR\s+ADVISORY(?:[^\[\]]|\[[^\[\]]*\])*\]", re.IGNORECASE)
+_EDITORIAL_PLACEHOLDER_RE = re.compile(
+    r"\[(?:AUTHOR(?:\s+TO\s+[A-Z]+)?|TODO|TBD|FIXME|INSERT|PLACEHOLDER)\b(?:[^\[\]]|\[[^\[\]]*\])*\]",
+    re.IGNORECASE,
+)
 
 
 def _mask_non_acronym_markup(text: str, preserve_len: bool = False) -> str:
-    """Mask template tokens, HTML tags/entities, and `[AUTHOR ADVISORY...]` spans (optionally preserving char offsets)."""
-    pats = (TEMPLATE_TOKEN_RE, _HTML_ANY_TAG_RE, _HTML_ENTITY_RE, _AUTHOR_ADVISORY_RE)
+    """Mask template tokens, HTML tags/entities, `[AUTHOR ADVISORY...]`, and editorial placeholders (optionally preserving char offsets)."""
+    pats = (TEMPLATE_TOKEN_RE, _HTML_ANY_TAG_RE, _HTML_ENTITY_RE, _AUTHOR_ADVISORY_RE, _EDITORIAL_PLACEHOLDER_RE)
     if not preserve_len:
         out = text
         for pat in pats:
@@ -2512,7 +2664,7 @@ _UNDEF_ACR_ALLOWLIST = UNIVERSAL_COMPBIO_ACRONYMS | frozenset({
     "ATP", "ADP", "AMP", "GTP", "GDP", "GMP", "NAD", "NADH", "NADP", "FAD",
     "PBS", "EDTA", "SDS", "PAGE", "DMSO", "DTT", "BSA", "HEPES", "TRIS",
     "PFU", "CFU", "MOI", "ANI", "AAI", "CDS", "UTR", "PAM", "PAE", "IPTM", "PLDDT",
-    "BWA", "MMSEQS", "TCGA", "GTEX", "EGFR", "KRAS", "PTEN", "MYC", "TNF", "IFN",
+    "BWA", "MMSEQS", "ENCODE", "TCGA", "GTEX", "EGFR", "KRAS", "PTEN", "MYC", "TNF", "IFN",
     "EMBL", "EBI", "NIH", "NSF", "ERC", "DOE", "DARPA", "WHO", "FDA", "CDC",
     "GPL", "MIT", "BSD", "HTTP", "HTTPS", "SSH", "SQL", "XML", "HTML", "YAML",
     "ANOVA", "MANOVA", "AIC", "BIC", "MSE", "RMSE", "MAE", "MAP", "MLE", "MAPK", "NLL", "ELBO",
@@ -3000,17 +3152,74 @@ def _count_unescaped_pipes(s: str) -> int:
     return len(_UNESCAPED_PIPE_RE.findall(s))
 
 
-def _split_unescaped_pipes(s: str) -> list[str]:
+def _count_row_cols_raw_and_cm(row_s: str) -> tuple[bool, int, int]:
+    """Return `(has_trailing_pipe, raw_cols, cm_cols)` where `cm_cols` ignores `|` inside balanced inline code/math."""
+    trailing = bool(_ENDS_UNESCAPED_PIPE_RE.search(row_s))
+    raw_cols = _count_unescaped_pipes(row_s) - (1 if trailing else 0)
+    cm_s = _mask_code_and_math(row_s, chars="|")
+    cm_trailing = bool(_ENDS_UNESCAPED_PIPE_RE.search(cm_s))
+    cm_cols = _count_unescaped_pipes(cm_s) - (1 if cm_trailing else 0)
+    return trailing, raw_cols, cm_cols
+
+
+def _split_unescaped_pipes(s: str, code_math_aware: bool = False) -> list[str]:
     """Split a Markdown table row into cell strings on unescaped `|` delimiters (preserving truncated trailing cells)."""
-    positions = [m.end() - 1 for m in _UNESCAPED_PIPE_RE.finditer(s)]
+    scan_s = _mask_code_and_math(s, chars="|") if code_math_aware else s
+    positions = [m.end() - 1 for m in _UNESCAPED_PIPE_RE.finditer(scan_s)]
     if not positions:
         return []
     cells = [s[positions[i] + 1:positions[i + 1]] for i in range(len(positions) - 1)]
-    if not _ENDS_UNESCAPED_PIPE_RE.search(s):
+    if not _ENDS_UNESCAPED_PIPE_RE.search(scan_s):
         tail = s[positions[-1] + 1:]
         if tail.strip():
             cells.append(tail)
     return cells
+
+
+def _resolve_gfm_table_exp_cols(
+    hdr_s: str,
+    sep_s: str,
+    body_rows: list[tuple[int, str]],
+) -> tuple[bool, bool, int, int, int, str]:
+    """
+    Determine `(hdr_trailing, sep_trailing, hdr_eff, sep_cols, exp_cols, mismatch_target)` for a
+    confirmed GFM pipe table, accounting for `|` inside balanced inline code/math spans when
+    `raw_cols > sep_cols and cm_cols == sep_cols` and comparing majority body-row column counts
+    whenever header and separator widths still disagree (`mismatch_target` is `'none'|'sep'|'hdr'`).
+    """
+    hdr_trailing, hdr_raw, hdr_cm = _count_row_cols_raw_and_cm(hdr_s)
+    sep_trailing = bool(_ENDS_UNESCAPED_PIPE_RE.search(sep_s))
+    sep_cols = _count_unescaped_pipes(sep_s) - (1 if sep_trailing else 0)
+    hdr_eff = hdr_cm if (hdr_trailing and sep_trailing and hdr_raw > sep_cols and hdr_cm == sep_cols) else hdr_raw
+
+    mismatch_target = "none"
+    if hdr_trailing and sep_trailing:
+        if hdr_eff == sep_cols:
+            exp_cols = hdr_eff
+        else:
+            body_sep = 0
+            body_hdr = 0
+            for _, row_s in body_rows:
+                r_tr, r_raw, r_cm = _count_row_cols_raw_and_cm(row_s)
+                if not r_tr:
+                    continue
+                if r_raw == sep_cols or (r_raw > sep_cols and r_cm == sep_cols):
+                    body_sep += 1
+                if r_raw == hdr_eff or (r_raw > hdr_eff and r_cm == hdr_eff):
+                    body_hdr += 1
+            if body_sep > body_hdr:
+                exp_cols = sep_cols
+                mismatch_target = "hdr"
+            else:
+                exp_cols = hdr_eff
+                mismatch_target = "sep"
+    elif not hdr_trailing and sep_trailing:
+        exp_cols = sep_cols
+    elif hdr_trailing and not sep_trailing:
+        exp_cols = hdr_eff
+    else:
+        exp_cols = max(hdr_eff, sep_cols)
+    return hdr_trailing, sep_trailing, hdr_eff, sep_cols, exp_cols, mismatch_target
 
 
 def _iter_gfm_tables(text: str) -> list[tuple[tuple[int, str], tuple[int, str], list[tuple[int, str]]]]:
@@ -3095,11 +3304,14 @@ def _find_unbalanced_markup_with_fp(
             else _find_malformed_md_tables_with_fp(text, file_label=file_label)
         )
         malformed_rows = {item["line"] for item, _ in tbl_pairs}
-        for (hdr_idx, hdr_s), _sep, body_rows in _iter_gfm_tables(text):
+        for (hdr_idx, hdr_s), (_sep_idx, sep_s), body_rows in _iter_gfm_tables(text):
+            _, _, _, _, exp_cols, _ = _resolve_gfm_table_exp_cols(hdr_s, sep_s, body_rows)
             for idx, row_s in [(hdr_idx, hdr_s), *body_rows]:
                 if idx in malformed_rows:
                     continue
-                for cell in _split_unescaped_pipes(row_s):
+                r_tr, r_raw, r_cm = _count_row_cols_raw_and_cm(row_s)
+                use_cm = r_tr and r_raw > exp_cols and r_cm == exp_cols
+                for cell in _split_unescaped_pipes(row_s, code_math_aware=use_cm):
                     c_s = cell.strip()
                     if not c_s:
                         continue
@@ -3125,29 +3337,23 @@ def _find_malformed_md_tables_with_fp(
         issues.append((item, (msg, row_s[:60])))
 
     for (hdr_idx, hdr_s), (sep_idx, sep_s), body_rows in _iter_gfm_tables(text):
-        hdr_trailing = bool(_ENDS_UNESCAPED_PIPE_RE.search(hdr_s))
-        sep_trailing = bool(_ENDS_UNESCAPED_PIPE_RE.search(sep_s))
-        hdr_cols = _count_unescaped_pipes(hdr_s) - (1 if hdr_trailing else 0)
-        sep_cols = _count_unescaped_pipes(sep_s) - (1 if sep_trailing else 0)
+        hdr_trailing, sep_trailing, hdr_eff, sep_cols, exp_cols, mismatch_target = _resolve_gfm_table_exp_cols(
+            hdr_s, sep_s, body_rows
+        )
         if not hdr_trailing:
             add_tbl_issue(hdr_idx, "malformed_md_table (missing trailing |)", hdr_s)
         if not sep_trailing:
             add_tbl_issue(sep_idx, "malformed_md_table (missing trailing |)", sep_s)
-        if hdr_trailing and sep_trailing:
-            exp_cols = hdr_cols
-            if sep_cols != exp_cols:
-                add_tbl_issue(sep_idx, f"malformed_md_table ({sep_cols} cols vs {exp_cols})", sep_s)
-        elif not hdr_trailing and sep_trailing:
-            exp_cols = sep_cols
-        elif hdr_trailing and not sep_trailing:
-            exp_cols = hdr_cols
-        else:
-            exp_cols = max(hdr_cols, sep_cols)
+        if mismatch_target == "sep":
+            add_tbl_issue(sep_idx, f"malformed_md_table ({sep_cols} cols vs {exp_cols})", sep_s)
+        elif mismatch_target == "hdr":
+            add_tbl_issue(hdr_idx, f"malformed_md_table ({hdr_eff} cols vs {exp_cols})", hdr_s)
         for idx, row_s in body_rows:
-            if not _ENDS_UNESCAPED_PIPE_RE.search(row_s):
+            r_tr, r_raw, r_cm = _count_row_cols_raw_and_cm(row_s)
+            if not r_tr:
                 add_tbl_issue(idx, "malformed_md_table (missing trailing |)", row_s)
             else:
-                cols = _count_unescaped_pipes(row_s) - 1
+                cols = r_cm if (r_raw > exp_cols and r_cm == exp_cols) else r_raw
                 if cols != exp_cols:
                     add_tbl_issue(idx, f"malformed_md_table ({cols} cols vs {exp_cols})", row_s)
     return issues
@@ -3259,6 +3465,7 @@ def _iter_prose_lines(
     in_para = False
     in_blockquote = False
     in_display_math = False
+    just_after_table = False
     eff_skip_re = REFERENCES_HEADING_RE if (body_only and section_check) else NON_BODY_HEADING_RE
 
     def reset_para() -> None:
@@ -3267,22 +3474,26 @@ def _iter_prose_lines(
         in_para = False
         in_blockquote = False
 
-    for i, ln in enumerate(text.splitlines(), 1):
+    raw_lines = text.splitlines()
+    for i, ln in enumerate(raw_lines, 1):
         s_strip = ln.strip()
         is_fence, fence_char = _fence_toggle(ln, fence_char)
         if is_fence or fence_char is not None:
             in_display_math = False
+            just_after_table = False
             reset_para()
             continue
         if body_only:
             in_div, div_depth = _fenced_div_step(s_strip, div_depth)
             if in_div:
                 in_display_math = False
+                just_after_table = False
                 reset_para()
                 continue
         elif FENCED_DIV_OPEN_RE.match(s_strip) or FENCED_DIV_CLOSE_RE.match(s_strip):
             # Even when body_only=False, fenced-div boundaries reset any unclosed `$$` inside the div
             in_display_math = False
+            just_after_table = False
             reset_para()
             continue
         if not s_strip:
@@ -3296,31 +3507,38 @@ def _iter_prose_lines(
             continue
         if dd_count % 2 == 1 and not s_strip.startswith("|"):
             in_display_math = True
+            just_after_table = False
             reset_para()
             continue
         if body_only and dd_count >= 2 and s_strip.startswith("$$") and s_strip.endswith("$$") and len(s_strip) >= 4:
+            just_after_table = False
             reset_para()
             continue
         if ln.lstrip().startswith("|"):
             reset_para()
+            just_after_table = True
             continue
         if body_only:
             if skip_non_body_headings:
                 is_h, skip_level = _update_skip_level(ln, skip_level, eff_skip_re)
                 if is_h or s_strip.startswith("#"):
                     reset_para()
+                    just_after_table = False
                     continue
                 if skip_level is not None:
                     continue
             elif s_strip.startswith("#"):
                 reset_para()
+                just_after_table = False
                 continue
             if not s_strip or _HR_RE.match(s_strip) or MD_REF_DEF_RE.match(ln) or s_strip.startswith("!["):
                 reset_para()
+                just_after_table = False
                 continue
             if s_strip.startswith(">"):
                 if not in_blockquote:
                     reset_para()
+                    just_after_table = False
                     in_blockquote = True
             elif in_blockquote:
                 reset_para()
@@ -3328,10 +3546,34 @@ def _iter_prose_lines(
                 in_inline_non_body = False
                 in_para = False
             s_unquoted = re.sub(r"^>\s?", "", s_strip)
-            if not section_check and not in_para and INLINE_NON_BODY_PARA_RE.match(s_unquoted):
-                in_inline_non_body = True
-                in_para = True
-                continue
+            if not section_check and not in_para:
+                if INLINE_NON_BODY_PARA_RE.match(s_unquoted):
+                    in_inline_non_body = True
+                    in_para = True
+                    just_after_table = False
+                    continue
+                if just_after_table:
+                    para_parts = [s_unquoted]
+                    for j in range(i, len(raw_lines)):
+                        nxt = raw_lines[j]
+                        ns = nxt.strip()
+                        if (
+                            not ns
+                            or ns.startswith(("#", "|", "![", ">"))
+                            or _HR_RE.match(ns)
+                            or MD_REF_DEF_RE.match(nxt)
+                            or LIST_ITEM_RE.match(nxt)
+                            or FENCED_DIV_OPEN_RE.match(ns)
+                            or FENCED_DIV_CLOSE_RE.match(ns)
+                            or _fence_toggle(nxt, None)[0]
+                        ):
+                            break
+                        para_parts.append(ns)
+                    if _is_table_footnote_para(" ".join(para_parts)):
+                        in_inline_non_body = True
+                        in_para = True
+                        continue
+                    just_after_table = False
             if in_inline_non_body:
                 continue
             in_para = True
@@ -3376,10 +3618,36 @@ _OTHER_DISPLAY_LEGEND_RE = re.compile(
     r"|^(?:\*{1,3}|_{1,3})?(?:Table)\s+S?\d+(?:\*{1,3}|_{1,3})?(?:\s*[.:|—–]|\s+-\s+)",
     re.IGNORECASE,
 )
+_ED_FIG_LEGEND_HEADING_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:extended\s+data|ed)(?:\s+(?:(?:figure\s+)?legends?|figures?)\b|\s*$)",
+    re.IGNORECASE,
+)
+_NON_ED_LEGEND_HEADING_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:extended\s+data\s+tables?|ed\s+tables?|supplementary|supporting|references|bibliography)\b",
+    re.IGNORECASE,
+)
+_ED_FIG_LEGEND_SUBHEAD_RE = re.compile(
+    r"^(?:Extended\s+Data|ED)\s+(?:Figure|Fig\.?)\s+(\d+)(?:\s*[.:|—–]|\s+-\s+|\s*$)",
+    re.IGNORECASE,
+)
+_ED_FIG_LEGEND_EMPH_RE = re.compile(
+    r"^(?:\*{1,3}|_{1,3})(?:Extended\s+Data|ED)\s+(?:Figure|Fig\.?)\s+(\d+)(?:\*{1,3}|_{1,3})?(?:\s*[.:|—–]|\s+-\s+)",
+    re.IGNORECASE,
+)
+_ED_FIG_LEGEND_PLAIN_RE = re.compile(
+    r"^(?:Extended\s+Data|ED)\s+(?:Figure|Fig\.?)\s+(\d+)(?:\s*[.:|—–]|\s+-\s+)",
+    re.IGNORECASE,
+)
+_OTHER_DISPLAY_FOR_ED_LEGEND_RE = re.compile(
+    r"^(?:\*{1,3}|_{1,3})?(?:Extended\s+Data|ED)\s+Table\s+S?\d+"
+    r"|^(?:\*{1,3}|_{1,3})?(?:Supplementary|Supporting|Supp\.?)\s+(?:Figure|Fig\.?|Table|Note)\s+S?\d+"
+    r"|^(?:\*{1,3}|_{1,3})?(?:Figure|Fig\.?|Table)\s+S?\d+(?:\*{1,3}|_{1,3})?(?:\s*[.:|—–]|\s+-\s+)",
+    re.IGNORECASE,
+)
 
 
 def _is_bold_only_legend_title(para: str) -> bool:
-    """Return True if an inline Main figure legend paragraph is solely an emphasis-wrapped title line with no trailing body prose."""
+    """Return True if an inline Main/ED figure legend paragraph is solely an emphasis-wrapped title line with no trailing body prose."""
     s = para.strip()
     for delim in ("***", "___", "**", "__", "*", "_"):
         dlen = len(delim)
@@ -3390,19 +3658,30 @@ def _is_bold_only_legend_title(para: str) -> bool:
     return False
 
 
-def check_main_figure_legends(
+def _check_figure_legends_impl(
     text: str,
     max_legend_words: int = 300,
     section_check: bool = False,
+    *,
+    kind: str = "main",
 ) -> dict:
-    """Audit Main figure legend word counts (whitespace-delimited) against `max_legend_words` (0 = advisory-only >300w)."""
+    """Shared Main / Extended Data figure-legend word-count auditor (whitespace-delimited; 0 = advisory-only >300w)."""
+    is_ed = kind == "ed"
+    heading_re = _ED_FIG_LEGEND_HEADING_RE if is_ed else _MAIN_FIG_LEGEND_HEADING_RE
+    excluded_re = _NON_ED_LEGEND_HEADING_RE if is_ed else _NON_MAIN_LEGEND_HEADING_RE
+    subhead_re = _ED_FIG_LEGEND_SUBHEAD_RE if is_ed else _MAIN_FIG_LEGEND_SUBHEAD_RE
+    emph_re = _ED_FIG_LEGEND_EMPH_RE if is_ed else _MAIN_FIG_LEGEND_EMPH_RE
+    plain_re = _ED_FIG_LEGEND_PLAIN_RE if is_ed else _MAIN_FIG_LEGEND_PLAIN_RE
+    other_re = _OTHER_DISPLAY_FOR_ED_LEGEND_RE if is_ed else _OTHER_DISPLAY_LEGEND_RE
+    label_prefix = "Extended Data Fig." if is_ed else "Fig."
+
     clean = strip_yaml_frontmatter(text)
     soft_warn = max(1, max_legend_words - 25) if max_legend_words > 0 else 300
     legends: list[dict] = []
     crowded: list[dict] = []
     over_cap: list[dict] = []
     fence_char: str | None = None
-    in_main_legend_sec = False
+    in_legend_sec = False
     in_excluded_sec = False
     seen_non_legend_content = False
     buf: list[str] = []
@@ -3418,7 +3697,7 @@ def check_main_figure_legends(
         active = None
         full_text = " ".join(parts)
         ws_words = len(HTML_INLINE_TAG_RE.sub("", full_text).split())
-        entry = {"figure": f"Fig. {fig_num}", "line": ln_no, "words": ws_words}
+        entry = {"figure": f"{label_prefix} {fig_num}", "line": ln_no, "words": ws_words}
         legends.append(entry)
         if max_legend_words > 0:
             if ws_words > max_legend_words:
@@ -3429,7 +3708,7 @@ def check_main_figure_legends(
             crowded.append(entry)
 
     def flush_para() -> None:
-        nonlocal buf, start_line, active, in_main_legend_sec, seen_non_legend_content
+        nonlocal buf, start_line, active, in_legend_sec, seen_non_legend_content
         if not buf:
             return
         para = " ".join(buf)
@@ -3439,19 +3718,19 @@ def check_main_figure_legends(
         if in_excluded_sec:
             commit_active()
             return
-        if _OTHER_DISPLAY_LEGEND_RE.match(para):
+        if other_re.match(para):
             commit_active()
             seen_non_legend_content = True
             return
-        m = _MAIN_FIG_LEGEND_EMPH_RE.match(para)
-        if not m and (in_main_legend_sec or (section_check and not seen_non_legend_content)):
-            m = _MAIN_FIG_LEGEND_PLAIN_RE.match(para)
+        m = emph_re.match(para)
+        if not m and (in_legend_sec or (section_check and not seen_non_legend_content)):
+            m = plain_re.match(para)
         if m:
             if section_check and not seen_non_legend_content:
-                in_main_legend_sec = True
+                in_legend_sec = True
             commit_active()
             fig_num = int(m.group(1))
-            if in_main_legend_sec:
+            if in_legend_sec:
                 active = [fig_num, ln_no, [para], True, False]
             elif _is_bold_only_legend_title(para):
                 active = [fig_num, ln_no, [para], False, True]
@@ -3460,7 +3739,7 @@ def check_main_figure_legends(
                 commit_active()
             return
         if active is not None:
-            if active[3]:  # Inside Main Figure Legends section or ### Fig. K heading
+            if active[3]:  # Inside dedicated legend section or ### Fig. K heading
                 active[2].append(para)
                 return
             if active[4]:  # Bold-only inline title followed by its immediate body paragraph
@@ -3486,12 +3765,12 @@ def check_main_figure_legends(
             lvl = len(mh.group(1))
             sec = _clean_heading_text(mh.group(2))
             if lvl <= 2:
-                in_main_legend_sec = bool(_MAIN_FIG_LEGEND_HEADING_RE.match(sec))
-                in_excluded_sec = bool(_NON_MAIN_LEGEND_HEADING_RE.match(sec))
-                if not in_main_legend_sec:
+                in_excluded_sec = bool(excluded_re.match(sec))
+                in_legend_sec = (not in_excluded_sec) and bool(heading_re.match(sec))
+                if not in_legend_sec:
                     seen_non_legend_content = True
             elif not in_excluded_sec:
-                m_sub = _MAIN_FIG_LEGEND_SUBHEAD_RE.match(sec)
+                m_sub = subhead_re.match(sec)
                 if m_sub:
                     active = [int(m_sub.group(1)), idx, [sec], True, False]
                 else:
@@ -3499,7 +3778,7 @@ def check_main_figure_legends(
             continue
         if FENCED_DIV_OPEN_RE.match(s) or FENCED_DIV_CLOSE_RE.match(s):
             flush_para()
-            if FENCED_DIV_CLOSE_RE.match(s) and not in_main_legend_sec:
+            if FENCED_DIV_CLOSE_RE.match(s) and not in_legend_sec:
                 commit_active()
             continue
         if s.startswith("#") or s.startswith("|") or _HR_RE.match(s) or MD_REF_DEF_RE.match(ln) or s.startswith("!["):
@@ -3521,9 +3800,31 @@ def check_main_figure_legends(
         "legends": legends,
         "crowded_276_300w": crowded,
         "over_300w": over_cap,
+        "crowded": crowded,
+        "over_cap": over_cap,
         "max_legend_words": max_legend_words,
         "soft_warn_words": soft_warn,
+        "hard_cap": max_legend_words,
+        "soft_warn_threshold": soft_warn,
     }
+
+
+def check_main_figure_legends(
+    text: str,
+    max_legend_words: int = 300,
+    section_check: bool = False,
+) -> dict:
+    """Audit Main figure legend word counts (whitespace-delimited) against `max_legend_words` (0 = advisory-only >300w)."""
+    return _check_figure_legends_impl(text, max_legend_words=max_legend_words, section_check=section_check, kind="main")
+
+
+def check_extended_data_figure_legends(
+    text: str,
+    max_legend_words: int = 0,
+    section_check: bool = False,
+) -> dict:
+    """Audit Extended Data figure legend word counts (whitespace-delimited) against `max_legend_words` (0 = advisory-only >300w)."""
+    return _check_figure_legends_impl(text, max_legend_words=max_legend_words, section_check=section_check, kind="ed")
 
 
 def _find_author_advisory_leaks(text: str) -> list[dict]:
@@ -3546,6 +3847,7 @@ def check_hygiene(
     is_preflight: bool = False,
     section_check: bool = False,
     max_legend_words: int = 300,
+    max_ed_legend_words: int | None = None,
 ) -> dict:
     old_em, _ = count_em_dashes_prose(old_text, body_only=False)
     new_em, new_em_lines = count_em_dashes_prose(new_text, body_only=False)
@@ -3594,25 +3896,49 @@ def check_hygiene(
     new_tbl = [item for item, _ in new_tbl_pairs]
     newly_tbl = _diff_new_by_fp(old_tbl_pairs, new_tbl_pairs)
 
+    def _build_legend_summary(
+        new_l: dict,
+        old_l: dict,
+    ) -> dict:
+        old_over_map = {x["figure"]: x["words"] for x in old_l["over_300w"]}
+        new_over = [
+            x for x in new_l["over_300w"]
+            if x["figure"] not in old_over_map or x["words"] > old_over_map[x["figure"]]
+        ]
+        return {
+            "legends": new_l["legends"],
+            "crowded_276_300w": new_l["crowded_276_300w"],
+            "over_300w": new_l["over_300w"],
+            "new_over_300w": new_over,
+            "crowded": new_l["crowded_276_300w"],
+            "over_cap": new_l["over_300w"],
+            "new_over_cap": new_over,
+            "max_legend_words": new_l["max_legend_words"],
+            "soft_warn_words": new_l["soft_warn_words"],
+            "hard_cap": new_l["max_legend_words"],
+            "soft_warn_threshold": new_l["soft_warn_words"],
+        }
+
     new_leg = check_main_figure_legends(new_text, max_legend_words=max_legend_words, section_check=section_check)
     old_leg = (
         new_leg
         if is_preflight
         else check_main_figure_legends(old_text, max_legend_words=max_legend_words, section_check=section_check)
     )
-    old_over_map = {x["figure"]: x["words"] for x in old_leg["over_300w"]}
-    new_over_300w = [
-        x for x in new_leg["over_300w"]
-        if x["figure"] not in old_over_map or x["words"] > old_over_map[x["figure"]]
-    ]
-    main_legends = {
-        "legends": new_leg["legends"],
-        "crowded_276_300w": new_leg["crowded_276_300w"],
-        "over_300w": new_leg["over_300w"],
-        "new_over_300w": new_over_300w,
-        "max_legend_words": new_leg["max_legend_words"],
-        "soft_warn_words": new_leg["soft_warn_words"],
-    }
+    main_legends = _build_legend_summary(new_leg, old_leg)
+
+    eff_ed_cap = (
+        max_ed_legend_words
+        if max_ed_legend_words is not None
+        else 0
+    )
+    new_ed_leg = check_extended_data_figure_legends(new_text, max_legend_words=eff_ed_cap, section_check=section_check)
+    old_ed_leg = (
+        new_ed_leg
+        if is_preflight
+        else check_extended_data_figure_legends(old_text, max_legend_words=eff_ed_cap, section_check=section_check)
+    )
+    ed_legends = _build_legend_summary(new_ed_leg, old_ed_leg)
     advisory_leaks = _find_author_advisory_leaks(new_text)
 
     return {
@@ -3636,6 +3962,7 @@ def check_hygiene(
         "malformed_tables": new_tbl,
         "new_malformed_tables": newly_tbl,
         "main_figure_legends": main_legends,
+        "extended_data_figure_legends": ed_legends,
         "author_advisory_leaks": advisory_leaks,
     }
 
@@ -3803,13 +4130,33 @@ def main() -> int:
     ap.add_argument("--old-archive", action="append", default=[], help="Optional baseline archive file(s) if CUT_FINDINGS.md existed before this run")
     ap.add_argument("--refs", default=None, help="Optional REFERENCES.md file")
     ap.add_argument("--old-refs", default=None, help="Optional baseline REFERENCES.md file (enables bijection-aware citation checks after approved renumbering)")
-    ap.add_argument("--max-legend-words", type=int, default=300, help="Hard word-count cap for Main figure legends (default: 300; set 0 for advisory-only >300w)")
+    ap.add_argument(
+        "--max-legend-words",
+        type=int,
+        default=None,
+        help="Hard word-count cap for Main figure legends (default: 300, soft warn >275w; set 0 for advisory-only >300w). Soft warning triggers above cap - 25. When passed explicitly with --section-check (and --max-ed-legend-words is omitted), also caps standalone Extended Data legend files",
+    )
+    ap.add_argument(
+        "--max-ed-legend-words",
+        type=int,
+        default=None,
+        help="Optional hard word-count cap for Extended Data figure legends (default: advisory-only >300w, or inherits explicit --max-legend-words on standalone ED legend files under --section-check; soft warning triggers above cap - 25; set 0 for advisory-only >300w)",
+    )
     ap.add_argument("--show-all", action="store_true", help="Print all dense trigger sentences and warnings without truncation")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args()
 
-    if args.max_legend_words < 0:
+    max_legend_explicit = args.max_legend_words is not None
+    eff_main_legend_words = args.max_legend_words if max_legend_explicit else 300
+    if eff_main_legend_words < 0:
         ap.error("--max-legend-words must be >= 0")
+    if args.max_ed_legend_words is not None and args.max_ed_legend_words < 0:
+        ap.error("--max-ed-legend-words must be >= 0")
+    eff_ed_legend_words = (
+        args.max_ed_legend_words
+        if args.max_ed_legend_words is not None
+        else (eff_main_legend_words if (args.section_check and max_legend_explicit) else 0)
+    )
 
     if args.word_diff:
         if not args.old:
@@ -3894,7 +4241,8 @@ def main() -> int:
         new_text,
         is_preflight=is_single_file_mode,
         section_check=args.section_check,
-        max_legend_words=args.max_legend_words,
+        max_legend_words=eff_main_legend_words,
+        max_ed_legend_words=eff_ed_legend_words,
     )
     _hmap = _heading_map(new_text)
     first_heading = _hmap[0][1] if (len(_hmap) == 1) else ""
@@ -4068,25 +4416,40 @@ def main() -> int:
             f"{adv_locs if args.show_all else adv_locs[:5]}"
         )
 
-    mleg = hyg.get("main_figure_legends", {})
-    cap_w = mleg.get("max_legend_words", args.max_legend_words)
-    soft_w = mleg.get("soft_warn_words", 275)
-    if mleg.get("over_300w") and cap_w > 0:
-        over_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in mleg["over_300w"])
-        new_over = mleg.get("new_over_300w", [])
-        if args.section_check or args.preflight:
-            blockers.append(f"Main figure legend(s) exceed {cap_w}w hard cap: {over_fmt}")
-        elif new_over:
-            new_over_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in new_over)
-            blockers.append(f"Main figure legend(s) exceed {cap_w}w hard cap: {new_over_fmt}")
-        else:
-            preexisting.append(f"Main figure legend(s) exceed {cap_w}w hard cap (pre-existing): {over_fmt}")
-    if mleg.get("crowded_276_300w"):
-        crowd_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in mleg["crowded_276_300w"])
-        if cap_w == 0:
-            warnings.append(f"Main figure legend(s) >300w (advisory only; --max-legend-words 0): {crowd_fmt}")
-        else:
-            warnings.append(f"Main figure legend(s) crowded ({soft_w + 1}–{cap_w}w; >{soft_w}w warning, {cap_w}w hard cap): {crowd_fmt}")
+    def _report_legend_limits(leg_dict: dict, label: str, default_cap: int, adv_flag: str) -> None:
+        cap_w = leg_dict.get("hard_cap", leg_dict.get("max_legend_words", default_cap))
+        soft_w = leg_dict.get("soft_warn_threshold", leg_dict.get("soft_warn_words", 275))
+        over_items = leg_dict.get("over_cap", leg_dict.get("over_300w", []))
+        new_over = leg_dict.get("new_over_cap", leg_dict.get("new_over_300w", []))
+        crowded_items = leg_dict.get("crowded", leg_dict.get("crowded_276_300w", []))
+        if over_items and cap_w > 0:
+            over_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in over_items)
+            if args.section_check or args.preflight:
+                blockers.append(f"{label} exceed {cap_w}w hard cap: {over_fmt}")
+            elif new_over:
+                new_over_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in new_over)
+                blockers.append(f"{label} exceed {cap_w}w hard cap: {new_over_fmt}")
+            else:
+                preexisting.append(f"{label} exceed {cap_w}w hard cap (pre-existing): {over_fmt}")
+        if crowded_items:
+            crowd_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in crowded_items)
+            if cap_w == 0:
+                warnings.append(f"{label} >300w (advisory only; {adv_flag} 0): {crowd_fmt}")
+            else:
+                warnings.append(f"{label} crowded ({soft_w + 1}–{cap_w}w; >{soft_w}w warning, {cap_w}w hard cap): {crowd_fmt}")
+
+    _report_legend_limits(
+        hyg.get("main_figure_legends", {}),
+        "Main figure legend(s)",
+        eff_main_legend_words,
+        "--max-legend-words",
+    )
+    _report_legend_limits(
+        hyg.get("extended_data_figure_legends", {}),
+        "Extended Data figure legend(s)",
+        eff_ed_legend_words,
+        "--max-ed-legend-words",
+    )
 
     verdict = "FAIL" if blockers else ("PASS_WITH_WARNINGS" if (warnings or preexisting) else "PASS")
     report = {

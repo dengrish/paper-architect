@@ -7956,6 +7956,659 @@ class TestMultiComponentRegressions(_BasePaperArchitectTest):
         self.assertIn("[-Importantly,", r_wd.stdout)
         self.assertIn("{+leakage-free+}", r_wd.stdout)
 
+    def test_p0_1_backmatter_h3_under_methods_and_llm_regex(self) -> None:
+        import check_integrity as ci
+        import split_manuscript as sm
+
+        # 1. All aligned Nature backmatter + AI/LLM disclosure headers classify as backmatter
+        for bm_h in (
+            "Ethics and human-data governance",
+            "Data availability",
+            "Code availability",
+            "Use of large language models",
+            "Use of AI",
+            "Generative AI disclosure",
+            "AI/LLM disclosure",
+            "Reporting summary",
+            "Acknowledgements",
+            "Funding",
+            "Author contributions",
+            "Competing interests",
+            "Peer review information",
+            "Reprints and permissions",
+            "Open access",
+            "Materials and correspondence",
+            "Publisher's note",
+        ):
+            self.assertEqual(sm.classify_h2(bm_h), "backmatter", msg=f"Failed to classify {bm_h!r} as backmatter")
+
+        draft_p = self.tmp / "p01_nature_methods.md"
+        draft_p.write_text(
+            "# Governance Lock Study\n\n"
+            "## Results\n\n"
+            "### Data availability bottlenecks in cohorts\n\n"
+            "Results prose stays editable and in body (84.2%).\n\n"
+            "## Online Methods\n\n"
+            "### Cohort processing\n\n"
+            "Processed 1,000 samples.\n\n"
+            "### Statistical modeling\n\n"
+            "Block bootstrap with B = 4,000.\n\n"
+            "### Ethics and human-data governance\n\n"
+            "Secondary analysis only.\n\n"
+            "### Data availability\n\n"
+            "Archived at Zenodo.\n\n"
+            "### Code availability\n\n"
+            "MIT license.\n\n"
+            "### Use of large language models\n\n"
+            "LLM assistants were used—with author review.\n\n"
+            "### Reporting summary\n\n"
+            "Linked to article.\n\n"
+            "### Acknowledgements\n\n"
+            "We thank collaborators.\n\n"
+            "### Funding\n\n"
+            "Grant 12345.\n\n"
+            "### Author contributions\n\n"
+            "D.G. and A.G. wrote the manuscript.\n\n"
+            "### Competing interests\n\n"
+            "None declared.\n\n"
+            "## Use of large language models\n\n"
+            "Standalone H2 AI disclosure—must be skipped from body.\n",
+            encoding="utf-8",
+        )
+
+        # Default split: all 9 Methods-nested backmatter H3s become backmatter with backmatter_lock;
+        # methods_sub_counter stays 2; Results H3 stays results_01
+        run_def = self.tmp / "p01_run_def"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--out", str(run_def))
+        m_def = self.load_manifest(run_def)
+        res_secs = [s for s in m_def["sections"] if s["role"] == "results"]
+        meth_secs = [s for s in m_def["sections"] if s["role"] == "methods"]
+        bm_secs = [s for s in m_def["sections"] if s["role"] == "backmatter"]
+        self.assertEqual([s["id"] for s in res_secs], ["results_01"])
+        self.assertEqual([s["id"] for s in meth_secs], ["methods_01", "methods_02"])
+        self.assertEqual(len(bm_secs), 10)  # 9 nested H3s + 1 standalone H2
+        for bm in bm_secs:
+            self.assertTrue(bm["editable"])
+            self.assertEqual(bm.get("lock_mode"), "backmatter_lock")
+            self.assertIn("06_backmatter_", bm["file"])
+
+        # --lock-backmatter locks all 10 backmatter sections while keeping methods_01..02 editable
+        run_lck = self.tmp / "p01_run_lck"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--lock-backmatter", "--out", str(run_lck))
+        m_lck = self.load_manifest(run_lck)
+        for s in m_lck["sections"]:
+            if s["role"] == "backmatter":
+                self.assertFalse(s["editable"], msg=f"Backmatter {s['id']} should be locked")
+                self.assertEqual(s.get("lock_mode"), "locked")
+            elif s["role"] == "methods":
+                self.assertTrue(s["editable"], msg=f"Methods {s['id']} should stay editable")
+
+        # check_integrity.py skips ## Use of large language models and ### Use of large language models as non-body
+        llm_doc = (
+            "# Study\n\n## Results\n\nClean body prose.\n\n"
+            "## Use of large language models\n\nSkipped H2—dash.\n\n"
+            "## Discussion\n\nMore clean body prose.\n\n"
+            "### Generative AI disclosure\n\nSkipped H3—dash.\n"
+        )
+        self.assertEqual(ci.count_em_dashes_prose(llm_doc, body_only=True)[0], 0)
+
+    def test_p0_2_inline_table_h3_split_and_footnote_exclusion(self) -> None:
+        import check_integrity as ci
+
+        long_fn_words = " ".join(f"term{i}" for i in range(1, 66))
+        draft_p = self.tmp / "p02_inline_tables.md"
+        draft_p.write_text(
+            "# Inline Tables Study\n\n"
+            "## Introduction\n\n"
+            "Intro paragraph one introduces the study (Table 1).\n\n"
+            "Intro paragraph two outlines findings.\n\n"
+            "### Table 1 | Audit dimensions\n\n"
+            "| Dim | Check |\n|---|---|\n| 1 | Ascertainment |\n\n"
+            "*Dimensions 1–3 audit label artifacts; Abbreviations: AP, average precision; CI, confidence interval.*\n\n"
+            "## Results\n\n"
+            "### Primary benchmark\n\n"
+            "Model A achieved 0.84 AUROC on cohort one (Table 2).\n\n"
+            "### Table 2 | Summary of results\n\n"
+            "| Cohort | Score |\n|---|---:|\n| EUR | 0.84 |\n\n"
+            f"*ChromBPNet uses out-of-fold splits with 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 and {long_fn_words}. "
+            "Abbreviations: AUROC, area under ROC curve; CBP, ChromBPNet.*\n\n"
+            "## Discussion\n\n"
+            "Discussion paragraph one.\n\n"
+            "| ColA | ColB |\n|---|---|\n| x | 1 |\n\n"
+            "*Unheaded table footnote—with em dash and 1 2 3 4 5 6 7 8 9 10 numbers.*\n\n"
+            "*E. coli* strains achieved 91.2% accuracy—retained as body prose.\n\n"
+            "## Online Methods\n\n"
+            "### Core pipeline\n\n"
+            "Pipeline details.\n\n"
+            "### Extended Data Table 1 | Cohort roster\n\n"
+            "| Study | N |\n|---|---:|\n| Kumasaka | 91 |\n",
+            encoding="utf-8",
+        )
+        run_d = self.tmp / "p02_run"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--out", str(run_d))
+        m = self.load_manifest(run_d)
+        by_id = {s["id"]: s for s in m["sections"]}
+
+        # Inline tables split cleanly without inflating results_sub_counter or methods_sub_counter
+        self.assertEqual([s["id"] for s in m["sections"] if s["role"] == "results"], ["results_01"])
+        self.assertEqual([s["id"] for s in m["sections"] if s["role"] == "methods"], ["methods_01"])
+        for tid, role, tkey in (
+            ("table_main_01", "tables", "Table 1"),
+            ("table_main_02", "tables", "Table 2"),
+            ("table_ed_01", "tables_ed", "Extended Data Table 1"),
+        ):
+            self.assertIn(tid, by_id, msg=f"Missing split table {tid}")
+            self.assertEqual(by_id[tid]["role"], role)
+            self.assertFalse(by_id[tid]["editable"])
+            self.assertEqual(by_id[tid].get("table_key"), tkey)
+        self.assertEqual(m["figure_pairing"]["results_01"]["readonly_table_sections"], ["table_main_02"])
+
+        # Reverse outline excludes Table 1 & Table 2 footnotes and unheaded table footnote, while keeping *E. coli* prose
+        ro = (run_d / "context/reverse_outline_baseline.md").read_text(encoding="utf-8")
+        self.assertIn("## `intro` — Introduction (2 ¶)", ro)
+        for leaked in ("Dimensions 1–3", "ChromBPNet uses out-of-fold", "Unheaded table footnote"):
+            self.assertNotIn(leaked, ro)
+        self.assertIn("*E. coli* strains achieved", ro)
+
+        # check_integrity.py excludes Table 1/2 sections & unheaded table footnote from body density/em-dashes/>60w
+        # while keeping real prose `*E. coli* strains...` after the unheaded table
+        d_txt = draft_p.read_text(encoding="utf-8")
+        hyg = ci.check_hygiene(d_txt, d_txt, is_preflight=True)
+        self.assertEqual(hyg["body_sentences_gt_60w"], [])
+        self.assertEqual(hyg["density"]["crowded_sections"], [])
+        self.assertEqual(hyg["em_dashes_body_new"], 1)  # ONLY the `*E. coli*` body line, NOT the table footnote!
+        body_joined = " ".join(p for _, p in ci.iter_paragraphs(d_txt, body_only=True))
+        self.assertNotIn("ChromBPNet uses out-of-fold", body_joined)
+        self.assertNotIn("Dimensions 1–3", body_joined)
+        self.assertNotIn("Unheaded table footnote", body_joined)
+        self.assertIn("*E. coli* strains achieved", body_joined)
+
+    def test_p0_3_audit_numbers_fraction_and_unary_pm_guards(self) -> None:
+        import audit_numbers as an
+
+        # Blocked phantom propagation on fraction denominators & unary ±N% / +/-N%
+        bad_cases = (
+            ("Asterisk marks 1/26 ±25% shift.", {"1", "26", "25%"}, {"26%"}),
+            ("Marks 10/37 ±25% external flips.", {"10", "37", "25%"}, {"37%"}),
+            ("Invariant across all 56 ±25% moves.", {"56", "25%"}, {"56%"}),
+            ("Ratio 1/2 ± 0.1% on test set.", {"1", "2", "0.1%"}, {"2%"}),
+            ("Scale 1/26 ±2.5 × 10^-3 residual.", {"1", "26", "2.5e-3"}, {"26e-3"}),
+            ("Ratio 1/26 ±2-fold sensitivity.", {"1", "26", "2x"}, {"26x"}),
+            ("Invariant across all 56 +/-25% moves.", {"56", "25%"}, {"56%"}),
+        )
+        for text, must_have, must_not_have in bad_cases:
+            toks = set(an.extract_numbers_with_context(text).keys())
+            for exp in must_have:
+                self.assertIn(exp, toks, msg=f"Missing {exp!r} in {toks} for {text!r}")
+            for bad in must_not_have:
+                self.assertNotIn(bad, toks, msg=f"Phantom token {bad!r} leaked in {toks} for {text!r}")
+
+        # Preserved valid binary ± / +/- propagation
+        good_cases = (
+            ("Mean 84.2 ± 1.3% accuracy.", {"84.2%", "1.3%"}),
+            ("Mean 84.2±1.3% accuracy.", {"84.2%", "1.3%"}),
+            ("Mean 84.2 +/- 1.3% accuracy.", {"84.2%", "1.3%"}),
+            ("Rate 1.2 ± 0.3 × 10^-5 per site.", {"1.2e-5", "0.3e-5"}),
+            ("Gain 3.4 ± 0.5-fold enrichment.", {"3.4x", "0.5x"}),
+            ("Tolerance delta +/-0.05 threshold.", {"0.05"}),
+        )
+        for text, must_have in good_cases:
+            toks = set(an.extract_numbers_with_context(text).keys())
+            for exp in must_have:
+                self.assertIn(exp, toks, msg=f"Missing valid propagated {exp!r} in {toks} for {text!r}")
+
+    def test_p0_4_gfm_table_code_math_pipes_and_majority_cols(self) -> None:
+        import check_integrity as ci
+
+        # 1. si_v20.md L445-462 pattern: `|` inside balanced backticks & inline math produces 0 false positives
+        clean_tbl = (
+            "# SI\n\n## Note 14\n\n"
+            "| Cohort | BEFORE (`B0+|s| − B0`, *P*) | AFTER | Stand. `model − B0` | Incr. `B0+|s| − B0` |\n"
+            "|---|---|---|---|---|\n"
+            "| Hepatocyte | +0.02 | 0.63 | +0.12 | +0.20 |\n"
+            "| PBMC | +0.06 | 0.74 | $|s| > 0$ | `a|b` |\n"
+        )
+        hyg_ok = ci.check_hygiene(clean_tbl, clean_tbl, is_preflight=True)
+        self.assertEqual(hyg_ok["malformed_tables"], [])
+        self.assertEqual(hyg_ok["markup_unbalanced"], [])
+
+        # 2. Cross-cell unclosed backtick (`raw_cols == exp_cols`) MUST still be caught!
+        cross_bt = "# T\n\n| A | B |\n|---|---|\n| a `b | c `d |\n"
+        hyg_bt = ci.check_hygiene(cross_bt, cross_bt, is_preflight=True)
+        self.assertEqual(hyg_bt["malformed_tables"], [])
+        self.assertTrue(any("odd_backticks" in x["issue"] for x in hyg_bt["markup_unbalanced"]))
+
+        # 3. Genuine broken header with valid sep & majority 2-col body rows flags ONLY the header line!
+        bad_hdr = "# T\n\n| A | B | C |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n"
+        mal_hdr = ci._find_malformed_md_tables_with_fp(bad_hdr)
+        self.assertEqual(len(mal_hdr), 1)
+        self.assertEqual(mal_hdr[0][0]["line"], 3)
+        self.assertIn("3 cols vs 2", mal_hdr[0][0]["issue"])
+
+        # 4. Existing broken sep (`3 cols vs 2`) with matching 2-col header & body still flags ONLY sep!
+        bad_sep = "# T\n\n| A | B |\n|---|---|---|\n| 1 | 2 |\n"
+        mal_sep = ci._find_malformed_md_tables_with_fp(bad_sep)
+        self.assertEqual(len(mal_sep), 1)
+        self.assertEqual(mal_sep[0][0]["line"], 4)
+        self.assertIn("3 cols vs 2", mal_sep[0][0]["issue"])
+
+    def test_p1_5_acronyms_placeholders_and_escaped_email(self) -> None:
+        import check_integrity as ci
+
+        doc = (
+            "# Study Title\n\n"
+            "**Author A**¹\\*\n\n"
+            "¹Institute Name.\n\n"
+            "\\*e-mail: [AUTHOR TO INSERT: corresponding author email]\n\n"
+            "## Results\n\n"
+            "Across European (EUR), African (AFR), and Yoruba (YRI) ENCODE cohorts, "
+            "alternate-allele (ALT) ChromBPNet (CBP) importance scores (IPS) evaluated "
+            "promoter-like (PLS) probabilistic (PROB) models. "
+            "EUR, AFR, YRI, ALT, CBP, IPS, PLS, and PROB agreed with ENCODE [AUTHOR TO CONFIRM: cohort count] "
+            "[TODO: add URL] [PLACEHOLDER: grant].\n"
+        )
+        # Escaped \*e-mail: excluded from body prose; editorial placeholders masked from undefined acronyms
+        body_paras = [p for _, p in ci.iter_paragraphs(doc, body_only=True)]
+        self.assertFalse(any("e-mail" in p for p in body_paras))
+        defs = ci.extract_defined_acronyms(doc)
+        for acr in ("EUR", "AFR", "YRI", "ALT", "CBP", "IPS", "PLS", "PROB"):
+            self.assertIn(acr, defs, msg=f"Expected {acr!r} in defined acronyms {sorted(defs)}")
+        undef = [x["acronym"] for x in ci.extract_undefined_acronyms(doc, defs)]
+        self.assertEqual(undef, [], msg=f"Unexpected undefined acronyms: {undef}")
+        # Editorial placeholders must NOT trigger [AUTHOR ADVISORY] leak detector
+        self.assertEqual(ci._find_author_advisory_leaks(doc), [])
+        self.assertEqual(len(ci._find_author_advisory_leaks(doc + "\n[AUTHOR ADVISORY: verify N].\n")), 1)
+
+        # Negative guards: non-definitions must NOT register
+        neg_cases = (
+            ("Cluster hits (PHROG 37889) appeared.", "PHROG"),
+            ("Single longword (SLDW) appeared.", "SLDW"),
+            ("Collected in Boston, MA (USA) cohorts.", "USA"),
+            ("Evaluated cancer genomics (TCGA) cohorts.", "TCGA"),
+            ("Deep neural network (CNN) baseline.", "CNN"),
+            ("Funded by the agency (NIH) grant.", "NIH"),
+            ("Crystal structure (PDB) entry.", "PDB"),
+        )
+        for sent, bad_acr in neg_cases:
+            got = ci.extract_defined_acronyms(f"# T\n\n## Results\n\n{sent}\n")
+            self.assertNotIn(bad_acr, got, msg=f"False acronym definition {bad_acr!r} for {sent!r}")
+
+    def test_p1_6_supp_tables_index_recognition_and_toc_guard(self) -> None:
+        import check_integrity as ci
+
+        # 1. Bullet-list Supplementary Tables Index (single + en-dash ranges + backticks) + TOC-leak guard
+        supp_bullets = (
+            "# Supplementary Information\n\n"
+            "## Contents\n\n"
+            "- Supplementary Note 99: TOC-only entry must never register\n"
+            "- Supplementary Table 99: TOC-only table must never register\n\n"
+            "## Supplementary Note 1: Study overview\n\nDetails.\n\n"
+            "## Supplementary Tables Index (`Supplementary Tables 1–23`)\n\n"
+            "All tables are archived externally:\n"
+            "- **`Supplementary Table 1`** (`Table_1`, 23 rows): Master index mapping Supplementary Notes 1–16 and Supplementary Note 88.\n"
+            "- **`Supplementary Tables 2–4`** (`Table_2`–`Table_4`, 1,400 rows): Discovery audits.\n"
+            "- **`Supplementary Tables 5–23`** (`Table_5`–`Table_23`): Remaining audits.\n"
+        )
+        defs_b = ci._extract_defined_supp_targets(supp_bullets)
+        for n in range(1, 24):
+            self.assertIn(f"Supplementary Table {n}", defs_b)
+        self.assertNotIn("Supplementary Table 24", defs_b)
+        self.assertNotIn("Supplementary Table 99", defs_b)
+        self.assertNotIn("Supplementary Note 99", defs_b)
+        self.assertNotIn("Supplementary Note 88", defs_b)
+        missing = ci.find_missing_supp_targets(
+            {"Supplementary Table 1", "Supplementary Table 23", "Supplementary Table 24", "Supplementary Note 1", "Supplementary Note 99"},
+            supp_bullets,
+        )
+        self.assertEqual(missing, ["Supplementary Note 99", "Supplementary Table 24"])
+
+        # 2. GFM-table Supplementary Table Descriptions col-1 parsing
+        supp_tbl = (
+            "# SI\n\n## Supplementary Table Descriptions\n\n"
+            "| Table | Description |\n|---|---|\n"
+            "| **Supplementary Table 1** | Cohorts |\n"
+            "| `Supplementary Tables 2–3` | Controls |\n"
+            "| Supplementary Note 77 | Ignored non-table row |\n"
+        )
+        defs_t = ci._extract_defined_supp_targets(supp_tbl)
+        self.assertEqual(defs_t, {"Supplementary Table 1", "Supplementary Table 2", "Supplementary Table 3"})
+
+        # 3. Heading-range fallback when no itemized bullets/rows exist
+        supp_fb = (
+            "# SI\n\n## Supporting Tables Overview (Supplementary Tables 1–5)\n\n"
+            "All five tables are provided in the companion Excel workbook.\n"
+        )
+        defs_fb = ci._extract_defined_supp_targets(supp_fb)
+        self.assertEqual(defs_fb, {f"Supplementary Table {i}" for i in range(1, 6)})
+
+    def test_p1_7_unified_paragraph_indexing_and_indivisible_inline_figure(self) -> None:
+        import manifest_ops as mo
+        import split_manuscript as sm
+        import transfer_ledger as tl
+
+        sec_body = (
+            "### Unified indexing section\n\n"
+            "Opening prose paragraph introduces metric 84.2% (Fig. 1a).\n\n"
+            "- Bullet point one reports 71.5%.\n"
+            "- Bullet point two reports 68.3%.\n\n"
+            "![Figure 1](../figures/Fig1.png)\n\n"
+            "**Figure 1 | Inline caption title.** Panel a details 84.2%.\n\n"
+            "| Metric | Value |\n|---|---:|\n| AUROC | 0.84 |\n\n"
+            "*Abbreviations: AUROC, area under ROC curve.*\n\n"
+            "Closing prose paragraph confirms replication at 91.0%.\n"
+        )
+        # 1. Exact parity between split_manuscript and transfer_ledger (3 prose paragraphs; table footnote skipped!)
+        sm_paras = sm._extract_prose_paragraphs(sec_body)
+        tl_paras = tl._parse_body_paragraphs(sec_body)
+        self.assertEqual(len(sm_paras), 3, msg=f"split_manuscript paras: {sm_paras!r}")
+        self.assertEqual(len(tl_paras), 3, msg=f"transfer_ledger paras: {tl_paras!r}")
+        self.assertIn("Opening prose paragraph", sm_paras[0])
+        self.assertIn("Opening prose paragraph", tl_paras[0][2])
+        self.assertIn("Bullet point one", sm_paras[1])
+        self.assertIn("Bullet point two", sm_paras[1])
+        self.assertIn("Bullet point one", tl_paras[1][2])
+        self.assertIn("Bullet point two", tl_paras[1][2])
+        self.assertIn("Closing prose paragraph", sm_paras[2])
+        self.assertIn("Closing prose paragraph", tl_paras[2][2])
+
+        # 2. Exact 3-way parity on prose + 2-bullet list + inline ![Figure 1] + **Figure 1 | ...** + closing prose
+        sec_fig_only = (
+            "### Inline figure section\n\n"
+            "Opening prose paragraph introduces metric 84.2% (Fig. 1a).\n\n"
+            "- Bullet point one reports 71.5%.\n"
+            "- Bullet point two reports 68.3%.\n\n"
+            "![Figure 1](../figures/Fig1.png)\n\n"
+            "**Figure 1 | Inline caption title.** Panel a details 84.2%.\n\n"
+            "Closing prose paragraph confirms replication at 91.0%.\n"
+        )
+        self.assertEqual(len(sm._extract_prose_paragraphs(sec_fig_only)), 3)
+        self.assertEqual(len(tl._parse_body_paragraphs(sec_fig_only)), 3)
+        _, _, _, _, _, mo_blocks = mo._split_heading_and_blocks(sec_fig_only)
+        self.assertEqual(len(mo_blocks), 3, msg=f"manifest_ops blocks drifted: {mo_blocks!r}")
+
+        # 3. End-to-end split-section NEVER separates ![Figure 1] from **Figure 1 | ...**
+        draft_p = self.tmp / "p17_draft.md"
+        draft_p.write_text(f"# Study\n\n## Results\n\n{sec_fig_only}", encoding="utf-8")
+        for split_after in ("1", "2"):
+            run_d = self.tmp / f"p17_run_{split_after}"
+            self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--out", str(run_d))
+            self.run_ok(
+                PA_SCRIPTS / "manifest_ops.py", "split-section",
+                "--run-dir", str(run_d), "--id", "results_01", "--new-id", "results_02",
+                "--heading", "Split tail", "--after-paragraph", split_after,
+            )
+            r1 = self.section_path(run_d, "results_01").read_text(encoding="utf-8")
+            r2 = self.section_path(run_d, "results_02").read_text(encoding="utf-8")
+            # Whichever half owns ![Figure 1] MUST also own **Figure 1 | Inline caption title.**!
+            self.assertEqual("![Figure 1]" in r1, "**Figure 1 |" in r1)
+            self.assertEqual("![Figure 1]" in r2, "**Figure 1 |" in r2)
+            if split_after == "2":
+                self.assertIn("![Figure 1]", r1)
+                self.assertIn("**Figure 1 |", r1)
+                self.assertIn("Closing prose paragraph", r2)
+                self.assertNotIn("Closing prose paragraph", r1)
+
+    def test_p1_8_extended_data_legends_and_cap_agnostic_keys(self) -> None:
+        # 1. Standalone Extended Data legend files under --section-check --max-legend-words 250
+        ed_240 = self.tmp / "07_legend_ed_03_240.md"
+        ed_280 = self.tmp / "07_legend_ed_03_280.md"
+        ed_240.write_text(
+            "![Extended Data Figure 3](../figures/ED_Fig3.png)\n\n"
+            + self._make_legend("**Extended Data Fig. 3 | Near-indel bias.**", 240),
+            encoding="utf-8",
+        )
+        ed_280.write_text(
+            "![Extended Data Figure 3](../figures/ED_Fig3.png)\n\n"
+            + self._make_legend("**Extended Data Fig. 3 | Near-indel bias.**", 280),
+            encoding="utf-8",
+        )
+        rep_240 = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--section-check", "--max-legend-words", "250", "--json",
+            "--new", str(ed_240),
+        )
+        self.assertEqual(rep_240["verdict"], "PASS_WITH_WARNINGS")
+        ed_l240 = rep_240["hygiene"]["extended_data_figure_legends"]
+        self.assertEqual(ed_l240["hard_cap"], 250)
+        self.assertEqual(ed_l240["soft_warn_threshold"], 225)
+        self.assertEqual(ed_l240["max_legend_words"], 250)
+        self.assertEqual(ed_l240["soft_warn_words"], 225)
+        self.assertEqual(len(ed_l240["crowded"]), 1)
+        self.assertEqual(ed_l240["over_cap"], [])
+        self.assertTrue(any("Extended Data figure legend(s) crowded (226–250w" in w for w in rep_240["warnings"]))
+
+        r_280 = self.run_fail(
+            PA_SCRIPTS / "check_integrity.py", "--section-check", "--max-legend-words", "250", "--json",
+            "--new", str(ed_280),
+            expect_in="Extended Data figure legend(s) exceed 250w hard cap",
+        )
+        rep_280 = json.loads(r_280.stdout)
+        self.assertEqual(len(rep_280["hygiene"]["extended_data_figure_legends"]["over_cap"]), 1)
+
+        # Explicit --max-ed-legend-words 300 overrides --max-legend-words 250 on standalone ED legend
+        rep_ovr = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--section-check",
+            "--max-legend-words", "250", "--max-ed-legend-words", "300", "--json",
+            "--new", str(ed_280),
+        )
+        self.assertEqual(rep_ovr["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(rep_ovr["hygiene"]["extended_data_figure_legends"]["hard_cap"], 300)
+        self.assertEqual(rep_ovr["hygiene"]["extended_data_figure_legends"]["soft_warn_threshold"], 275)
+        self.assertEqual(len(rep_ovr["hygiene"]["extended_data_figure_legends"]["crowded"]), 1)
+
+        # 2. Full manuscript reports Main vs ED legends separately
+        full_ms = self.tmp / "p18_full.md"
+        full_ms.write_text(
+            "# Study\n\n## Results\n\nSee Fig. 1 and Extended Data Fig. 1.\n\n"
+            "## Figure Legends\n\n"
+            + self._make_legend("**Fig. 1 | Main title.**", 240) + "\n"
+            "## Extended Data Figure Legends\n\n"
+            + self._make_legend("**Extended Data Fig. 1 | ED title.**", 280),
+            encoding="utf-8",
+        )
+        rep_full_def = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--preflight", "--max-legend-words", "250", "--json",
+            "--new", str(full_ms),
+        )
+        self.assertEqual(rep_full_def["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(len(rep_full_def["hygiene"]["main_figure_legends"]["crowded"]), 1)
+        self.assertEqual(len(rep_full_def["hygiene"]["extended_data_figure_legends"]["legends"]), 1)
+        self.assertEqual(rep_full_def["hygiene"]["extended_data_figure_legends"]["hard_cap"], 0)
+        self.assertEqual(rep_full_def["hygiene"]["extended_data_figure_legends"]["over_cap"], [])
+
+        rep_full_cap = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--preflight",
+            "--max-legend-words", "250", "--max-ed-legend-words", "250", "--json",
+            "--new", str(full_ms),
+        )
+        self.assertEqual(rep_full_cap["verdict"], "FAIL")
+        self.assertEqual(len(rep_full_cap["hygiene"]["extended_data_figure_legends"]["over_cap"]), 1)
+
+    def test_p2_9_and_p1_10_companions_inline_lock_ic_arrays_and_cross_doc_audit(self) -> None:
+        import assemble_manuscript as am
+
+        # 1. assemble_manuscript.py: unique case-insensitive glob fallback + locked inline Results figure guard
+        comp_dir = self.tmp / "p29_comp"
+        comp_dir.mkdir()
+        draft_p = comp_dir / "ms_v20.md"
+        cover_p = comp_dir / "cover_letter_nm_v20.md"
+        figspec_p = comp_dir / "figure_spec_nm_v20.md"
+        draft_p.write_text(
+            "# Original Study Title\n\n"
+            "## Results\n\n"
+            "### First analysis\n\n"
+            "Findings for Fig. 1.\n\n"
+            "![Figure 1](Fig1.png)\n\n"
+            "**Figure 1 | Original locked inline title.** Panel a.\n\n"
+            "### Second analysis\n\n"
+            "Findings for Fig. 2.\n\n"
+            "![Figure 2](Fig2.png)\n\n"
+            "**Figure 2 | Original unlocked inline title.** Panel a.\n",
+            encoding="utf-8",
+        )
+        cover_p.write_text(
+            "Dear Editors,\n\nWe submit Original Study Title featuring Fig. 1 and Fig. 2.\n",
+            encoding="utf-8",
+        )
+        figspec_p.write_text(
+            "# Figure Spec for Original Study Title\n\n"
+            "## Figure 1 | Original locked inline title\nDetails.\n\n"
+            "## Figure 2 | Original unlocked inline title\nDetails.\n",
+            encoding="utf-8",
+        )
+        run_d = self.tmp / "p29_run"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--out", str(run_d))
+        # Lock results_01 (which hosts inline Figure 1), keep results_02 unlocked, edit H1 + Fig 2 title
+        self.run_ok(PA_SCRIPTS / "manifest_ops.py", "set-editable", "--run-dir", str(run_d), "--id", "results_01", "--editable", "false")
+        fm_p = self.section_path(run_d, "frontmatter")
+        fm_p.write_text(fm_p.read_text(encoding="utf-8").replace("Original Study Title", "Updated Study Title"), encoding="utf-8")
+        r2_p = self.section_path(run_d, "results_02")
+        r2_p.write_text(r2_p.read_text(encoding="utf-8").replace("Original unlocked inline title", "Updated unlocked inline title"), encoding="utf-8")
+
+        # Verify _find_companion_file resolves unique globs and rejects ambiguous duplicates
+        self.assertEqual(am._find_companion_file(comp_dir, "COVER_LETTER.md", "cover_letter"), cover_p.resolve())
+        self.assertEqual(am._find_companion_file(comp_dir, "FIGURE_SPEC.md", "figure_spec"), figspec_p.resolve())
+        ambig_dir = self.tmp / "p29_ambig"
+        ambig_dir.mkdir()
+        (ambig_dir / "cover_letter_v1.md").write_text("v1", encoding="utf-8")
+        (ambig_dir / "cover_letter_v2.md").write_text("v2", encoding="utf-8")
+        self.assertIsNone(am._find_companion_file(ambig_dir, "COVER_LETTER.md", "cover_letter"))
+
+        # Assemble + check companion sync report + apply --sync-companion-titles
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_d))
+        # Also verify locked results_01 inline Figure 1 is excluded if forged in assembled draft
+        m_p29 = self.load_manifest(run_d)
+        draft_src_p29 = next(s for s in m_p29["sources"] if s.get("kind") == "draft")
+        asm_p = run_d / draft_src_p29["assembled_file"]
+        asm_orig = asm_p.read_text(encoding="utf-8")
+        asm_p.write_text(asm_orig.replace("Original locked inline title", "Forged locked inline title"), encoding="utf-8")
+        h1_chg, fig_chgs = am._collect_unlocked_title_changes(run_d, m_p29)
+        self.assertEqual(h1_chg, ("Original Study Title", "Updated Study Title"))
+        self.assertNotIn("Fig. 1", fig_chgs)
+        self.assertEqual(fig_chgs.get("Fig. 2"), ("Original unlocked inline title", "Updated unlocked inline title"))
+        asm_p.write_text(asm_orig, encoding="utf-8")
+
+        self.run_ok(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_d),
+            "--apply", "--sync-companion-titles",
+        )
+        self.assertIn("Updated Study Title", cover_p.read_text(encoding="utf-8"))
+        self.assertIn("Updated Study Title", figspec_p.read_text(encoding="utf-8"))
+        self.assertIn("Updated unlocked inline title", figspec_p.read_text(encoding="utf-8"))
+        self.assertIn("Original locked inline title", figspec_p.read_text(encoding="utf-8"))
+
+        # 2. audit_numbers.py: IC resolutions with `old: null` (IC-3) and list-valued `old`/`new` (IC-4)
+        reg_p = self.tmp / "p29_reg.json"
+        reg_p.write_text(
+            json.dumps({
+                "treg_enrich": {"pls_pels": 3.8, "pls_only": 6.5},
+                "blind_pruning_seeds": {"min": 1, "max": 59},
+                "multi_fix": [0.82, 0.83],
+            }),
+            encoding="utf-8",
+        )
+        ic_old = self.tmp / "p29_ic_old.md"
+        ic_new = self.tmp / "p29_ic_new.md"
+        ic_new_drop = self.tmp / "p29_ic_new_drop.md"
+        ic_old.write_text(
+            "# T\n\n## Results\n\n"
+            "PLS enrichment was 6.5-fold. Blind pruning succeeded in 22/100 seeds. Legacy scores 0.81 and 0.80.\n",
+            encoding="utf-8",
+        )
+        ic_new.write_text(
+            "# T\n\n## Results\n\n"
+            "PLS+pELS enrichment was 3.8-fold (PLS alone 6.5-fold). Blind pruning succeeded in 1–59/100 seeds. Updated scores 0.82 and 0.83.\n",
+            encoding="utf-8",
+        )
+        ic_new_drop.write_text(
+            "# T\n\n## Results\n\n"
+            "PLS+pELS enrichment was 3.8-fold (PLS alone 6.5-fold). Blind pruning succeeded in 1/100 seeds. Updated scores 0.82 and 0.83.\n",
+            encoding="utf-8",
+        )
+        ic_json = self.tmp / "p29_ic.json"
+        ic_json.write_text(
+            json.dumps([
+                {"id": "IC-3", "old": None, "new": "3.8-fold", "registry_key": "treg_enrich/pls_pels"},
+                {"id": "IC-4", "old": "22", "new": ["1", "59"], "registry_key": "blind_pruning_seeds"},
+                {"id": "IC-5", "old": ["0.81", "0.80"], "new": ["0.82", "0.83"], "registry_key": "multi_fix"},
+            ]),
+            encoding="utf-8",
+        )
+        # Passes --strict-architect AND --strict-no-add when verified against --numbers-registry
+        self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(ic_old), "--new", str(ic_new),
+            "--ic-resolutions", str(ic_json), "--numbers-registry", str(reg_p),
+        )
+        self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-no-add",
+            "--old", str(ic_old), "--new", str(ic_new),
+            "--ic-resolutions", str(ic_json), "--numbers-registry", str(reg_p),
+        )
+        # Fails strict if `old: null` is passed WITHOUT --numbers-registry (fail-closed!)
+        self.run_fail(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(ic_old), "--new", str(ic_new),
+            "--ic-resolutions", str(ic_json),
+            expect_in="requires --numbers-registry",
+        )
+        # Fails strict if 1-to-many replacement silently drops one target (`59` absent -> `22` stays unaccounted!)
+        self.run_fail(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect",
+            "--old", str(ic_old), "--new", str(ic_new_drop),
+            "--ic-resolutions", str(ic_json), "--numbers-registry", str(reg_p),
+            expect_in="22",
+        )
+
+        # 3. audit_numbers.py --cross-doc-audit (opt-in non-blocking pre-flight [CROSS-DOC-IC] advisories)
+        cd_draft = self.tmp / "p29_cd_draft.md"
+        cd_supp = self.tmp / "p29_cd_supp.md"
+        cd_reg = self.tmp / "p29_cd_reg.json"
+        cd_draft.write_text(
+            "# Study\n\n## Results\n\n"
+            "In TenK10K naive B cells, fixed baseline shift reached -0.096 AUROC. "
+            "A TCGA forced-sign high-LD control recovered 0.936 AUROC. "
+            "AlphaGenome DNase reached 0.723 AUROC, while stock CLI retained 0.151% of pairs.\n",
+            encoding="utf-8",
+        )
+        cd_supp.write_text(
+            "# SI\n\n## Supplementary Note 5\n\n"
+            "In TenK10K naive B cells, fixed baseline shift reached +0.0759 AUROC.\n\n"
+            "## Supplementary Note 6\n\n"
+            "A TCGA forced-sign high-LD control recovered 0.9301 AUROC. "
+            "AlphaGenome DNase reached 0.7232 AUROC.\n",
+            encoding="utf-8",
+        )
+        cd_reg.write_text(json.dumps({"tcga_forced_sign": 0.9301, "cli_retained_pct": 0.151}), encoding="utf-8")
+
+        cd_rep = self.run_json(
+            PA_SCRIPTS / "audit_numbers.py", "--cross-doc-audit", "--json",
+            "--new", str(cd_draft), "--supp", str(cd_supp),
+        )
+        self.assertEqual(cd_rep["mode"], "cross_doc_audit")
+        self.assertTrue(
+            any(x["draft_token"] == "-0.096" and x["supp_token"] == "0.0759" for x in cd_rep["sign_flips"]),
+            msg=f"Missing sign-flip candidate in {cd_rep['sign_flips']}",
+        )
+        self.assertTrue(
+            any(x["draft_token"] == "0.936" and x["supp_token"] == "0.9301" for x in cd_rep["near_miss_decimals"]),
+            msg=f"Missing near-miss decimal in {cd_rep['near_miss_decimals']}",
+        )
+        # Valid rounding (`0.723` vs `0.7232`) must NOT be flagged!
+        self.assertFalse(any(x["draft_token"] == "0.723" for x in cd_rep["near_miss_decimals"]))
+        self.assertTrue(any(x["token"] == "0.151%" for x in cd_rep["draft_only_stats"]))
+
+        # With --numbers-registry, 0.151% matches registry and is cleared from draft_only_stats; text mode emits [CROSS-DOC-IC]
+        cd_rep_reg = self.run_json(
+            PA_SCRIPTS / "audit_numbers.py", "--cross-doc-audit", "--json",
+            "--new", str(cd_draft), "--supp", str(cd_supp), "--numbers-registry", str(cd_reg),
+        )
+        self.assertFalse(any(x["token"] == "0.151%" for x in cd_rep_reg["draft_only_stats"]))
+        cd_txt = self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py", "--cross-doc-audit",
+            "--new", str(cd_draft), "--supp", str(cd_supp), "--numbers-registry", str(cd_reg),
+        )
+        self.assertIn("[CROSS-DOC-IC]", cd_txt.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

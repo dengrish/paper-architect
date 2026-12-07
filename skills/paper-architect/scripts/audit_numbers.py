@@ -162,19 +162,20 @@ _HYPHEN_SAFE_UNIT_ALT = rf"(?:{_HYPHEN_SAFE_SIMPLE_UNIT}(?:/{_DENOM_UNIT})?|{_SI
 
 # Distribute ONLY explicit `× 10^k` scientific tails (`1.2–3.4 × 10^-5`, `1.2 ± 0.3 × 10^-5`);
 # NEVER distribute `e`-notation (`0.842 ± 1e-3`, `0.05–1e-5`, `1.0 - 1e-5`), which binds tightly to its own mantissa.
+# Require symmetric spacing around `±` (`(?:[ \t]+±[ \t]+|±)`) so unary `56 ±25%` and `1/26 ±25%` never propagate `%` onto the left integer.
 _SCI_EXP_TAIL = rf"\s*[×xX]\s*10\^[-+]?\d+{_UNIT_ALT}?"
 _RANGE_OR_PM_SCI_EXP_RE = re.compile(
     rf"{_NUM_LB}((?:[-+])?{_UNSIGNED_NUM})"
-    rf"(?:(?:\s*([–])\s*|\s+(\bto\b)\s+)((?:[-+])?{_UNSIGNED_NUM})|(?:(-)|\s*(±)\s*)({_UNSIGNED_NUM}))"
+    rf"(?:(?:\s*([–])\s*|\s+(\bto\b)\s+)((?:[-+])?{_UNSIGNED_NUM})|(?:(-)|([ \t]+±[ \t]+|±))({_UNSIGNED_NUM}))"
     rf"({_SCI_EXP_TAIL})"
     r"(?!(?:[A-Za-z0-9µ]|\.\d|\^[-+]?\d|_{1,2}[A-Za-z0-9]))"
 )
 _PM_FOLD_RE = re.compile(
-    rf"{_NUM_LB}({_SCI_NUM_SIGNED})\s*±\s*({_SCI_NUM_UNSIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
+    rf"{_NUM_LB}({_SCI_NUM_SIGNED})(?:[ \t]+±[ \t]+|±)({_SCI_NUM_UNSIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _PM_UNIT_RE = re.compile(
-    rf"{_NUM_LB}({_SCI_NUM_SIGNED})\s*±\s*({_SCI_NUM_UNSIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
+    rf"{_NUM_LB}({_SCI_NUM_SIGNED})(?:[ \t]+±[ \t]+|±)({_SCI_NUM_UNSIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _RANGE_FOLD_ENDASH_RE = re.compile(
     rf"{_NUM_LB}({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
@@ -198,6 +199,7 @@ _RANGE_UNIT_HYPHEN_RE = re.compile(
     rf"{_NUM_LB}({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})({_HYPHEN_SAFE_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _HYPHEN_ID_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
+_FRAC_DENOM_PREFIX_RE = re.compile(r"\d/$")
 _NON_RANGE_TO_PREFIX_RE = re.compile(
     r"(?:\b(?:compar(?:e|ed|ing)|map(?:ped|ping)?|align(?:ed|ing)?|appl(?:y|ied|ying)|assign(?:ed|ing)?|match(?:ed|ing)?|link(?:ed|ing)?|add(?:ed|ing)?|relat(?:e|ed|ive)|ratios?\s+of|versus)\s+)$",
     re.IGNORECASE,
@@ -239,11 +241,14 @@ def _propagate_range_units(text: str) -> str:
     def _has_hyphen_id_prefix(m: re.Match) -> bool:
         return bool(_HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]))
 
+    def _has_frac_denom_prefix(m: re.Match) -> bool:
+        return bool(_FRAC_DENOM_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]))
+
     def _has_non_range_to_prefix(m: re.Match) -> bool:
         return bool(_NON_RANGE_TO_PREFIX_RE.search(m.string[max(0, m.start() - 32):m.start()]))
 
     def _sub_sci_exp(m: re.Match) -> str:
-        if _has_hyphen_id_prefix(m) or (m.group(3) and _has_non_range_to_prefix(m)):
+        if _has_hyphen_id_prefix(m) or _has_frac_denom_prefix(m) or (m.group(3) and _has_non_range_to_prefix(m)):
             return m.group(0)
         rhs = m.group(4) if m.group(4) is not None else m.group(7)
         tail = m.group(8)
@@ -251,14 +256,14 @@ def _propagate_range_units(text: str) -> str:
         return f"{m.group(1)}{tail}{sep}{rhs}{tail}"
 
     def _sub_fold(m: re.Match, check_to: bool = False, split_non_mult: bool = False) -> str:
-        if _has_hyphen_id_prefix(m) or (check_to and _has_non_range_to_prefix(m)):
+        if _has_hyphen_id_prefix(m) or _has_frac_denom_prefix(m) or (check_to and _has_non_range_to_prefix(m)):
             return m.group(0)
         if _is_non_mult_fold_context(m.string, m.end()):
             return f"{m.group(1)} {m.group(2)}-fold" if split_non_mult else m.group(0)
         return f"{m.group(1)}× {m.group(2)}×"
 
     def _sub_unit(m: re.Match, check_to: bool = False) -> str:
-        if _has_hyphen_id_prefix(m) or (check_to and _has_non_range_to_prefix(m)):
+        if _has_hyphen_id_prefix(m) or _has_frac_denom_prefix(m) or (check_to and _has_non_range_to_prefix(m)):
             return m.group(0)
         return f"{m.group(1)}{m.group(3)} {m.group(2)}{m.group(3)}"
 
@@ -295,8 +300,9 @@ def preprocess_for_numbers(text: str) -> str:
     t = t.replace(r"\%", "%")
     t = LATEX_TIMES_RE.sub("×", t)
     t = LATEX_PM_RE.sub("±", t)
-    # Normalize ASCII `+/-` before numbers to `± ` so `+/-0.05` extracts `0.05` rather than `-0.05`
-    t = re.sub(r"(?<![A-Za-z0-9])\+/-\s*(?=\d|\.\d)", "± ", t)
+    # Normalize ASCII `+/-` before numbers to `±` preserving whitespace so `+/-0.05` extracts `0.05`
+    # rather than `-0.05` without turning unary `56 +/-25%` into symmetric binary `56 ± 25%`
+    t = re.sub(r"(?<![A-Za-z0-9])\+/-([ \t]*)(?=\d|\.\d)", r"±\1", t)
     # Normalize middle-dot scientific multiplication (`5.4 · 10⁻³`, `5.4 ⋅ 10^-3`) to `×`
     t = re.sub(r"(?<=\d)[ \t]*[·⋅][ \t]*(?=10(?:\^|\{|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]))", "×", t)
     # Normalize Unicode minus, Greek micro, exponent en-dashes, and HTML sub/sup BEFORE symbol-superscript
@@ -706,14 +712,49 @@ def _registry_value_matches_token(reg_val: object, new_tok: str) -> bool:
     return False
 
 
+def _parse_ic_token_field(
+    raw_val: object,
+    *,
+    allow_null: bool,
+    rid: str,
+    field_name: str,
+) -> tuple[str | list[str] | None, list[str]]:
+    """Parse an IC resolution `old` or `new` field (scalar, non-empty list, or `None` when `allow_null=True`)."""
+    if raw_val is None:
+        if allow_null:
+            return None, []
+        raise ValueError(f"IC resolution '{rid}' must provide a non-empty '{field_name}'.")
+    if isinstance(raw_val, bool):
+        raise ValueError(f"IC resolution '{rid}' has invalid boolean '{field_name}' value ({raw_val!r}).")
+    if isinstance(raw_val, list):
+        if not raw_val:
+            raise ValueError(f"IC resolution '{rid}' has empty list for '{field_name}'.")
+        toks: list[str] = []
+        for elem in raw_val:
+            if isinstance(elem, bool) or elem is None or not str(elem).strip():
+                raise ValueError(f"IC resolution '{rid}' has invalid element in '{field_name}': {elem!r}.")
+            tok = _normalize_ic_scalar(elem)
+            if not tok:
+                raise ValueError(f"IC resolution '{rid}' has unparseable numeric token in '{field_name}': {elem!r}.")
+            toks.append(tok)
+        return toks, toks
+    if not str(raw_val).strip():
+        raise ValueError(f"IC resolution '{rid}' must provide a non-empty '{field_name}'.")
+    tok = _normalize_ic_scalar(raw_val)
+    if not tok:
+        raise ValueError(f"IC resolution '{rid}' has unparseable numeric token ({field_name}={raw_val!r}).")
+    return tok, [tok]
+
+
 def load_and_verify_ic_resolutions(
     resolutions_path: str,
     registry_path: str | None = None,
 ) -> tuple[list[dict], list[dict]]:
     """
     Load `--ic-resolutions` JSON entries (`id`, `old`, `new`, `registry_key`) and verify each `new`
-    against `--numbers-registry` if supplied. Returns `(accepted, rejected)`.
-    Raises `ValueError` or `OSError` on missing/malformed files.
+    against `--numbers-registry` if supplied. Supports `old: null` (clarifying additions; requires
+    `--numbers-registry` verification) and list-valued `old`/`new` arrays (e.g. 1-to-many splits).
+    Returns `(accepted, rejected)`. Raises `ValueError` or `OSError` on missing/malformed files.
     """
     raw_res = json.loads(load_text(resolutions_path))
     if isinstance(raw_res, dict) and isinstance(raw_res.get("resolutions"), list):
@@ -734,33 +775,41 @@ def load_and_verify_ic_resolutions(
             raise ValueError(f"IC resolution entry #{idx} must be a JSON object.")
         rid = str(entry.get("id", "")).strip()
         rkey = str(entry.get("registry_key", "")).strip()
-        old_raw = entry.get("old")
-        new_raw = entry.get("new")
-        if not rid or not rkey or old_raw is None or new_raw is None or not str(old_raw).strip() or not str(new_raw).strip():
+        if not rid or not rkey or "old" not in entry or "new" not in entry:
             raise ValueError(
-                f"IC resolution entry #{idx} must provide non-empty 'id', 'old', 'new', and 'registry_key'."
+                f"IC resolution entry #{idx} must provide non-empty 'id', 'registry_key', 'old' (scalar, list, or null), and 'new' (scalar or list)."
             )
-        old_tok = _normalize_ic_scalar(old_raw)
-        new_tok = _normalize_ic_scalar(new_raw)
-        if not old_tok or not new_tok:
-            raise ValueError(f"IC resolution '{rid}' has unparseable numeric token (old={old_raw!r}, new={new_raw!r}).")
-        rec = {
+        old_disp, old_toks = _parse_ic_token_field(entry.get("old"), allow_null=True, rid=rid, field_name="old")
+        new_disp, new_toks = _parse_ic_token_field(entry.get("new"), allow_null=False, rid=rid, field_name="new")
+        old_rks = [relaxed_key(t) for t in old_toks]
+        new_rks = [relaxed_key(t) for t in new_toks]
+        rec: dict = {
             "id": rid,
-            "old": old_tok,
-            "new": new_tok,
-            "old_rk": relaxed_key(old_tok),
-            "new_rk": relaxed_key(new_tok),
+            "old": old_disp,
+            "new": new_disp,
+            "old_tokens": old_toks,
+            "new_tokens": new_toks,
+            "old_rk": old_rks[0] if old_rks else None,
+            "new_rk": new_rks[0],
+            "old_rks": old_rks,
+            "new_rks": new_rks,
             "registry_key": rkey,
             "registry_verified": False,
         }
+        if not old_toks and registry_obj is None:
+            rec["reason"] = "old: null (addition-only IC resolution) requires --numbers-registry verification"
+            rejected.append(rec)
+            continue
         if registry_obj is not None:
             found_key, reg_val = _lookup_registry_key(registry_obj, rkey)
             if not found_key:
                 rec["reason"] = f"registry_key '{rkey}' not found in --numbers-registry"
                 rejected.append(rec)
                 continue
-            if not _registry_value_matches_token(reg_val, new_tok):
-                rec["reason"] = f"new value '{new_tok}' does not match registry['{rkey}'] = {reg_val!r}"
+            mismatched = [nt for nt in new_toks if not _registry_value_matches_token(reg_val, nt)]
+            if mismatched:
+                m_lbl = ", ".join(repr(x) for x in mismatched)
+                rec["reason"] = f"new value(s) {m_lbl} do not match registry['{rkey}'] = {reg_val!r}"
                 rejected.append(rec)
                 continue
             rec["registry_verified"] = True
@@ -794,7 +843,7 @@ def _pick_ic_for_old(
     rk: str,
     present_new_rks: set[str],
 ) -> dict | None:
-    """Return a matching IC resolution for removed `rk` ONLY when its replacement `new_rk` actually exists."""
+    """Return a matching IC resolution for removed `rk` ONLY when its replacement `new_rk`(s) actually exist."""
     if not ic_by_old_rk:
         return None
     val = ic_by_old_rk.get(rk)
@@ -802,7 +851,8 @@ def _pick_ic_for_old(
         return None
     recs = [val] if isinstance(val, dict) else val
     for rec in recs:
-        if rec["new_rk"] in present_new_rks:
+        req_rks = rec.get("new_rks") or ([rec["new_rk"]] if rec.get("new_rk") else [])
+        if req_rks and all(nrk in present_new_rks for nrk in req_rks):
             return rec
     return None
 
@@ -1076,10 +1126,223 @@ def prose_metrics(text: str, body_only: bool = False) -> dict:
     }
 
 
+def _are_rounding_compatible(
+    a_dec: Decimal,
+    a_exp: int,
+    b_dec: Decimal,
+    b_exp: int,
+) -> bool:
+    """Return True if two same-sign decimals are equal or one is a valid HALF_UP/HALF_EVEN rounding of the other."""
+    if a_dec == b_dec:
+        return True
+    if a_exp == b_exp:
+        return False
+    if a_exp > b_exp:
+        lo_dec, lo_exp, hi_dec = a_dec, a_exp, b_dec
+    else:
+        lo_dec, lo_exp, hi_dec = b_dec, b_exp, a_dec
+    try:
+        quant = Decimal(1).scaleb(lo_exp)
+        return (
+            hi_dec.quantize(quant, rounding=ROUND_HALF_UP) == lo_dec
+            or hi_dec.quantize(quant, rounding=ROUND_HALF_EVEN) == lo_dec
+        )
+    except DecimalException:
+        return False
+
+
+def _token_matches_registry_pool(
+    tok: str,
+    reg_toks: set[str],
+    reg_rks: set[str],
+    reg_round_idx: dict[tuple[bool, str], list[tuple[str, Decimal, int]]],
+) -> bool:
+    """Return True if `tok` matches any value in a pre-indexed numbers registry."""
+    if not reg_toks:
+        return False
+    rk = relaxed_key(tok)
+    if tok in reg_toks or rk in reg_rks:
+        return True
+    num_s, unit = split_unit(tok)
+    if unit and num_s and relaxed_key(num_s) in reg_rks:
+        return True
+    if find_higher_precision_supp_matches(tok, reg_round_idx):
+        return True
+    if unit and num_s and find_higher_precision_supp_matches(num_s, reg_round_idx):
+        return True
+    return False
+
+
+def run_cross_doc_audit(
+    draft_text: str,
+    supp_texts: list[str],
+    registry_obj: object | None = None,
+) -> dict:
+    """
+    Pre-flight cross-document IC scanner comparing a draft (`--new`) against companion Supplement(s)
+    (`--supp`) and optional `--numbers-registry`. Surfaces non-blocking `[CROSS-DOC-IC]` advisories:
+      - `sign_flips`: unmatched draft decimal vs opposite-sign Supplement decimal of comparable
+        magnitude (<=35% relative magnitude gap) sharing >=2 content lexical tokens.
+      - `near_miss_decimals`: unmatched draft decimal vs same-sign Supplement decimal (same unit,
+        not rounding-compatible, <=5% relative difference) sharing >=2 content lexical tokens.
+      - `draft_only_stats`: non-trivial decimal/unit-bearing draft tokens absent from both
+        `--supp` and `--numbers-registry`.
+    """
+    draft_nums, draft_wins, _ = _extract_numbers_and_windows(draft_text, word_radius=12)
+    supp_nums, supp_wins = _extract_files_numbers_and_windows(supp_texts, word_radius=12)
+
+    draft_rks = {relaxed_key(t) for t in draft_nums}
+    supp_rks = {relaxed_key(t) for t in supp_nums}
+    supp_round_idx = build_supp_rounding_index(set(supp_nums))
+    draft_round_idx = build_supp_rounding_index(set(draft_nums))
+
+    reg_toks = _collect_registry_tokens(registry_obj) if registry_obj is not None else set()
+    reg_rks = {relaxed_key(t) for t in reg_toks}
+    reg_round_idx = build_supp_rounding_index(reg_toks) if reg_toks else {}
+
+    def _norm_lex(window: str) -> set[str]:
+        return {t.lower() for t in _lexical_tokens(window)}
+
+    # Pre-index Supplement decimals by unit for fast pairwise comparison.
+    supp_by_unit: dict[str, list[tuple[str, str, bool, Decimal, int, list[tuple[str, set[str]]]]]] = {}
+    for s_tok in sorted(supp_nums):
+        s_parsed = parse_decimal_for_rounding(s_tok)
+        if not s_parsed:
+            continue
+        s_neg, s_unit, s_dec, s_exp, s_has_dp = s_parsed
+        if not s_has_dp or s_dec == 0 or len(s_dec.as_tuple().digits) < 2:
+            continue
+        s_rk = relaxed_key(s_tok)
+        s_wlex = [(w, _norm_lex(w)) for w in supp_wins.get(s_tok, supp_nums[s_tok])]
+        supp_by_unit.setdefault(s_unit, []).append((s_tok, s_rk, s_neg, s_dec, s_exp, s_wlex))
+
+    sign_flips: list[dict] = []
+    near_miss_decimals: list[dict] = []
+    draft_only_stats: list[dict] = []
+
+    for d_tok in sorted(draft_nums):
+        d_rk = relaxed_key(d_tok)
+        in_supp = (
+            d_tok in supp_nums
+            or d_rk in supp_rks
+            or bool(find_higher_precision_supp_matches(d_tok, supp_round_idx))
+        )
+        if in_supp:
+            continue
+
+        d_parsed = parse_decimal_for_rounding(d_tok)
+        in_reg = (
+            _token_matches_registry_pool(d_tok, reg_toks, reg_rks, reg_round_idx)
+            if registry_obj is not None
+            else False
+        )
+        if d_parsed and _is_nontrivial_stat_token(d_tok) and (d_parsed[4] or d_parsed[1]):
+            if not in_reg:
+                draft_only_stats.append({
+                    "token": d_tok,
+                    "context": draft_nums[d_tok][0],
+                })
+
+        if not d_parsed or not supp_by_unit:
+            continue
+        d_neg, d_unit, d_dec, d_exp, d_has_dp = d_parsed
+        if not d_has_dp or d_dec == 0 or len(d_dec.as_tuple().digits) < 2:
+            continue
+
+        d_wlex = [(w, _norm_lex(w)) for w in draft_wins.get(d_tok, draft_nums[d_tok])]
+        abs_d = abs(d_dec)
+        best_flip: tuple[int, Decimal, dict] | None = None
+        best_near: tuple[int, Decimal, dict] | None = None
+
+        for s_tok, s_rk, s_neg, s_dec, s_exp, s_wlex in supp_by_unit.get(d_unit, ()):
+            # Skip Supplement tokens that already appear in the draft (prevents range-endpoint false matches)
+            if s_rk in draft_rks:
+                continue
+            # Skip valid rounding in the reverse direction (draft higher precision than Supplement)
+            if d_neg == s_neg and _are_rounding_compatible(d_dec, d_exp, s_dec, s_exp):
+                continue
+            abs_s = abs(s_dec)
+            denom = max(abs_d, abs_s)
+            if denom == 0:
+                continue
+            is_flip = (d_neg != s_neg) and (abs(abs_d - abs_s) / denom <= Decimal("0.35"))
+            rel_diff = abs(d_dec - s_dec) / denom
+            is_near = (d_neg == s_neg) and (Decimal(0) < rel_diff <= Decimal("0.05"))
+            if not (is_flip or is_near):
+                continue
+            # Also ignore Supplement token if it validly rounds to some OTHER draft token
+            if is_near and find_higher_precision_supp_matches(s_tok, draft_round_idx):
+                continue
+
+            best_ov = 0
+            best_shared: list[str] = []
+            best_dw = ""
+            best_sw = ""
+            for dw, dt in d_wlex:
+                if not dt:
+                    continue
+                for sw, st in s_wlex:
+                    if not st:
+                        continue
+                    shared = dt & st
+                    if len(shared) > best_ov:
+                        best_ov = len(shared)
+                        best_shared = sorted(shared)
+                        best_dw = dw
+                        best_sw = sw
+            if best_ov < 2:
+                continue
+
+            mag_gap = abs(abs_d - abs_s) / denom
+            cand_rec = {
+                "tag": "CROSS-DOC-IC",
+                "kind": "sign_flip" if is_flip else "near_miss_decimal",
+                "draft_token": d_tok,
+                "supp_token": s_tok,
+                "shared_tokens": best_shared,
+                "overlap_count": best_ov,
+                "relative_diff": round(float(mag_gap if is_flip else rel_diff), 4),
+                "draft_context": draft_nums[d_tok][0],
+                "supp_context": supp_nums[s_tok][0],
+                "draft_window": best_dw,
+                "supp_window": best_sw,
+            }
+            if registry_obj is not None:
+                cand_rec["draft_in_registry"] = in_reg
+                cand_rec["supp_in_registry"] = _token_matches_registry_pool(s_tok, reg_toks, reg_rks, reg_round_idx)
+
+            if is_flip:
+                if best_flip is None or (-best_ov, mag_gap) < (-best_flip[0], best_flip[1]):
+                    best_flip = (best_ov, mag_gap, cand_rec)
+            elif is_near:
+                if best_near is None or (-best_ov, rel_diff) < (-best_near[0], best_near[1]):
+                    best_near = (best_ov, rel_diff, cand_rec)
+
+        if best_flip is not None:
+            sign_flips.append(best_flip[2])
+        if best_near is not None:
+            near_miss_decimals.append(best_near[2])
+
+    sign_flips.sort(key=lambda r: (-r["overlap_count"], r["relative_diff"], r["draft_token"]))
+    near_miss_decimals.sort(key=lambda r: (-r["overlap_count"], r["relative_diff"], r["draft_token"]))
+    return {
+        "mode": "cross_doc_audit",
+        "draft_unique_numeric_tokens": len(draft_nums),
+        "supp_unique_numeric_tokens": len(supp_nums),
+        "registry_enabled": registry_obj is not None,
+        "sign_flips_count": len(sign_flips),
+        "sign_flips": sign_flips,
+        "near_miss_decimals_count": len(near_miss_decimals),
+        "near_miss_decimals": near_miss_decimals,
+        "draft_only_stats_count": len(draft_only_stats),
+        "draft_only_stats": draft_only_stats,
+    }
+
+
 def main() -> int:
     ci._configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Audit prose density and numeric conservation.")
-    ap.add_argument("--old", required=True, help="Before file path or git:<rev>:<path>")
+    ap.add_argument("--old", default=None, help="Before file path or git:<rev>:<path> (required unless --cross-doc-audit is set)")
     ap.add_argument("--new", required=True, help="After file path or git:<rev>:<path>")
     ap.add_argument("--supp", action="append", default=[], help="Companion supplementary file(s) (valid archive target for Main/Methods retention)")
     ap.add_argument("--old-supp", action="append", default=[], help="Optional baseline supplementary file(s) for multiset diffing")
@@ -1094,12 +1357,17 @@ def main() -> int:
     ap.add_argument(
         "--ic-resolutions",
         default=None,
-        help="Optional JSON path of audited intentional reconciliations ({id, old, new, registry_key} entries)",
+        help="Optional JSON path of audited intentional reconciliations ({id, old, new, registry_key} entries; old may be null with --numbers-registry, old/new may be scalar or list)",
     )
     ap.add_argument(
         "--numbers-registry",
         default=None,
-        help="Optional verified numeric registry JSON (e.g. numbers.json) used to verify `new` values in --ic-resolutions before whitelisting",
+        help="Optional verified numeric registry JSON (e.g. numbers.json) used to verify `new` values in --ic-resolutions or cross-check --cross-doc-audit",
+    )
+    ap.add_argument(
+        "--cross-doc-audit",
+        action="store_true",
+        help="Opt-in pre-flight cross-document IC scanner comparing --new against --supp (and optional --numbers-registry) for sign-flipped matches, near-miss decimals in shared lexical context, and draft-only stats (non-blocking [CROSS-DOC-IC] advisories; --old not required)",
     )
     ap.add_argument(
         "--old-is-archive",
@@ -1130,6 +1398,59 @@ def main() -> int:
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args()
 
+    if args.cross_doc_audit:
+        if not args.supp and not args.numbers_registry:
+            ap.error("--cross-doc-audit requires at least one --supp file (or --numbers-registry)")
+        reg_obj: object | None = None
+        if args.numbers_registry:
+            try:
+                reg_obj = json.loads(load_text(args.numbers_registry))
+            except Exception as exc:
+                print(f"ERROR: failed to load --numbers-registry: {exc}", file=sys.stderr)
+                return 2
+        draft_text = load_text(args.new)
+        supp_texts = [load_text(p) for p in args.supp]
+        cd_report = run_cross_doc_audit(draft_text, supp_texts, registry_obj=reg_obj)
+        if args.json:
+            print(json.dumps(cd_report, indent=2))
+        else:
+            print("=== Cross-Document IC Pre-Flight Audit (non-blocking advisories) ===")
+            print(
+                f"Scanned: {cd_report['draft_unique_numeric_tokens']} draft tokens vs "
+                f"{cd_report['supp_unique_numeric_tokens']} supplement tokens"
+                + (" (+ numbers registry)" if cd_report["registry_enabled"] else "")
+            )
+            limit = None if args.show_all else 20
+            for hdr, key in (
+                ("[CROSS-DOC-IC] Sign-flip candidates", "sign_flips"),
+                ("[CROSS-DOC-IC] Near-miss decimal candidates", "near_miss_decimals"),
+            ):
+                rows = cd_report[key]
+                print(f"\n{hdr}: {len(rows)}")
+                for item in rows[:limit]:
+                    sh = ", ".join(item["shared_tokens"][:6])
+                    reg_tag = ""
+                    if cd_report["registry_enabled"]:
+                        reg_tag = f" [in_reg: draft={item['draft_in_registry']}, supp={item['supp_in_registry']}]"
+                    print(
+                        f"  [CROSS-DOC-IC] {item['draft_token']} <-> {item['supp_token']} "
+                        f"(shared: {sh}; rel={item['relative_diff']:.4f}){reg_tag}"
+                    )
+                    print(f"      draft: ...{item['draft_context']}...")
+                    print(f"      supp:  ...{item['supp_context']}...")
+                if limit is not None and len(rows) > limit:
+                    print(f"  (+{len(rows) - limit} more; pass --show-all for all)")
+            d_only = cd_report["draft_only_stats"]
+            print(f"\n[CROSS-DOC-IC] Draft-only stats absent from --supp{'/registry' if cd_report['registry_enabled'] else ''}: {len(d_only)}")
+            for item in d_only[: (None if args.show_all else 15)]:
+                print(f"  - {item['token']:14s} | ...{item['context']}...")
+            if not args.show_all and len(d_only) > 15:
+                print(f"  (+{len(d_only) - 15} more; pass --show-all for all)")
+        return 0
+
+    if not args.old:
+        ap.error("--old is required unless --cross-doc-audit is set")
+
     ic_accepted: list[dict] = []
     ic_rejected: list[dict] = []
     if args.ic_resolutions:
@@ -1147,10 +1468,15 @@ def main() -> int:
 
     ic_by_old_rk: dict[str, list[dict]] = {}
     ic_by_new_rk: dict[str, list[dict]] = {}
+    ic_exact_pairs: set[tuple[str, str]] = set()
     for rec in ic_accepted:
-        ic_by_old_rk.setdefault(rec["old_rk"], []).append(rec)
-        ic_by_new_rk.setdefault(rec["new_rk"], []).append(rec)
-    ic_exact_pairs: set[tuple[str, str]] = {(r["old"], r["new"]) for r in ic_accepted}
+        for ork in rec["old_rks"]:
+            ic_by_old_rk.setdefault(ork, []).append(rec)
+        for nrk in rec["new_rks"]:
+            ic_by_new_rk.setdefault(nrk, []).append(rec)
+        for ot in rec["old_tokens"]:
+            for nt in rec["new_tokens"]:
+                ic_exact_pairs.add((ot, nt))
 
     old_text = load_text(args.old)
     new_text = load_text(args.new)
@@ -1457,7 +1783,10 @@ def main() -> int:
                 )
 
         ic_cands = ic_by_new_rk.get(rk, [])
-        ic_rec = next((r for r in ic_cands if r["old_rk"] in old_relaxed), ic_cands[0] if ic_cands else None)
+        ic_rec = next(
+            (r for r in ic_cands if not r["old_rks"] or any(ork in old_relaxed for ork in r["old_rks"])),
+            ic_cands[0] if ic_cands else None,
+        )
         if ic_rec is not None:
             item["ic_resolved"] = True
             item["ic_resolution_id"] = ic_rec["id"]
@@ -1635,11 +1964,14 @@ def main() -> int:
             print(f"  Resolved by IC ledger:     {c['ic_resolved_removed_count']}")
             for item in c["ic_resolved_removed"]:
                 vtag = "verified" if item["registry_verified"] else "unverified-no-registry"
-                print(f"    * {item['token']:14s} -> {item['new']} [{item['id']}, key={item['registry_key']}, {vtag}]")
+                new_disp = ", ".join(item["new"]) if isinstance(item["new"], list) else item["new"]
+                print(f"    * {item['token']:14s} -> {new_disp} [{item['id']}, key={item['registry_key']}, {vtag}]")
         if c["ic_resolutions_rejected_count"]:
             print(f"  REJECTED IC resolutions:   {c['ic_resolutions_rejected_count']}")
             for item in c["ic_resolutions_rejected"]:
-                print(f"    ! {item['id']} ({item['old']} -> {item['new']}, key={item['registry_key']}): {item['reason']}")
+                old_disp = "null" if item["old"] is None else (", ".join(item["old"]) if isinstance(item["old"], list) else item["old"])
+                new_disp = ", ".join(item["new"]) if isinstance(item["new"], list) else item["new"]
+                print(f"    ! {item['id']} ({old_disp} -> {new_disp}, key={item['registry_key']}): {item['reason']}")
         print(f"  Unaccounted (review!):     {c['unaccounted_count']}")
         for item in c["unaccounted"]:
             print(f"    - {item['token']:14s} | ...{item['context']}...")

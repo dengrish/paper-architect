@@ -70,6 +70,22 @@ FIGSPEC_ED_LINE_RE = re.compile(
     r"^(?:[-*+]\s+(?:\*{1,2})?|#{2,4}\s+(?:\*{1,3}|_{1,2})?|\*{2})(?:Extended\s+Data|ED)\s+(?:Fig(?:ure)?\.?)\s+(\d+)\b",
     re.IGNORECASE,
 )
+INLINE_TABLE_H3_RE = re.compile(
+    r"^(?:(Extended\s+Data|ED)\s+)?Table\s+(\d+)\b",
+    re.IGNORECASE,
+)
+
+
+def _match_inline_table_h3(h3_title: str) -> tuple[bool, int, str] | None:
+    """Match an inline `### Table K | ...` or `### Extended Data Table K | ...` heading -> `(is_ed, num, table_key)`."""
+    clean = ci._clean_heading_text(ps.strip_closing_atx(h3_title))
+    m = INLINE_TABLE_H3_RE.match(clean)
+    if not m:
+        return None
+    is_ed = bool(m.group(1))
+    num = int(m.group(2))
+    table_key = f"Extended Data Table {num}" if is_ed else f"Table {num}"
+    return is_ed, num, table_key
 
 
 def slugify(text: str, max_len: int = 36) -> str:
@@ -116,6 +132,14 @@ def classify_h2(heading: str) -> str:
         r"|^additional\s+information\b"
         r"|^supplementary\s+(?:information|materials?)\b"
         r"|^supporting\s+information\b"
+        r"|^peer\s+review\s+information\b"
+        r"|^reprints\s+and\s+permissions\b"
+        r"|^open\s+access\b"
+        r"|^materials\s+and\s+correspondence\b"
+        r"|^publisher['’]?s?\s+note\b"
+        r"|^use\s+of\s+(?:large\s+language\s+models?|llms?|generative\s+ai|ai|artificial\s+intelligence)\b"
+        r"|^(?:generative\s+ai|ai(?:/llm)?|llm)\s+(?:disclosure|statement|use|usage|assistance|declaration)\b"
+        r"|^declaration\s+of\s+generative\s+ai\b"
         r"|^funding\b"
         r"|^(?:inclusion\s+and\s+)?ethics\b"
         r"|^reporting\s+summary\b"
@@ -620,6 +644,87 @@ def split_draft_file(
     results_sub_counter = 0
     methods_sub_counter = 0
 
+    def _emit_inline_table_sec(
+        h3_title: str,
+        start_idx: int,
+        end_idx: int,
+        tbl_info: tuple[bool, int, str],
+    ) -> None:
+        is_ed_tbl, t_num, t_key = tbl_info
+        tag = f"{t_num:02d}"
+        t_sec_id = f"table_ed_{tag}" if is_ed_tbl else f"table_main_{tag}"
+        t_fname = f"07_table_ed_{tag}.md" if is_ed_tbl else f"07_table_main_{tag}.md"
+        t_role = "tables_ed" if is_ed_tbl else "tables"
+        add_sec(
+            t_sec_id,
+            t_fname,
+            t_role,
+            h3_title,
+            start_idx,
+            end_idx,
+            editable=False,
+            extra={"table_key": t_key},
+        )
+
+    def _split_narrative_with_inline_tables(
+        base_id: str,
+        base_file: str,
+        sec_role: str,
+        h2_title: str,
+        h2_idx: int,
+        block_end: int,
+        block_lines: list[str],
+    ) -> None:
+        h3s = scan_headings(block_lines, level=3)
+        tbl_h3_indices: list[tuple[int, int, str, tuple[bool, int, str]]] = []
+        for idx_i, (h3_rel, h3_title) in enumerate(h3s):
+            tbl_info = _match_inline_table_h3(h3_title)
+            if tbl_info is not None:
+                tbl_h3_indices.append((idx_i, h3_rel, h3_title, tbl_info))
+        if not tbl_h3_indices:
+            add_sec(base_id, base_file, sec_role, h2_title, h2_idx, block_end, True)
+            return
+
+        cursor = 0
+        cont_num = 1
+        first_chunk = True
+        stem = Path(base_file).stem
+        for idx_i, h3_rel, h3_title, tbl_info in tbl_h3_indices:
+            if h3_rel > cursor:
+                if first_chunk:
+                    add_sec(base_id, base_file, sec_role, h2_title, h2_idx + cursor, h2_idx + h3_rel, True)
+                    first_chunk = False
+                else:
+                    cont_num += 1
+                    cont_h = next((t for r, t in h3s if r == cursor), h2_title)
+                    add_sec(
+                        f"{base_id}_{cont_num:02d}",
+                        f"{stem}_{cont_num:02d}_{slugify(cont_h)}.md",
+                        sec_role,
+                        cont_h,
+                        h2_idx + cursor,
+                        h2_idx + h3_rel,
+                        True,
+                    )
+            t_end_rel = h3s[idx_i + 1][0] if idx_i + 1 < len(h3s) else len(block_lines)
+            _emit_inline_table_sec(h3_title, h2_idx + h3_rel, h2_idx + t_end_rel, tbl_info)
+            cursor = t_end_rel
+        if cursor < len(block_lines):
+            if first_chunk:
+                add_sec(base_id, base_file, sec_role, h2_title, h2_idx + cursor, block_end, True)
+            else:
+                cont_num += 1
+                cont_h = next((t for r, t in h3s if r == cursor), h2_title)
+                add_sec(
+                    f"{base_id}_{cont_num:02d}",
+                    f"{stem}_{cont_num:02d}_{slugify(cont_h)}.md",
+                    sec_role,
+                    cont_h,
+                    h2_idx + cursor,
+                    block_end,
+                    True,
+                )
+
     for i, (h2_idx, h2_title) in enumerate(h2s):
         block_end = h2s[i + 1][0] if i + 1 < len(h2s) else len(lines)
         role = classify_h2(h2_title)
@@ -628,7 +733,7 @@ def split_draft_file(
         if role == "abstract":
             add_sec("abstract", "01_abstract.md", "abstract", h2_title, h2_idx, block_end, True)
         elif role == "intro":
-            add_sec("intro", "02_introduction.md", "intro", h2_title, h2_idx, block_end, True)
+            _split_narrative_with_inline_tables("intro", "02_introduction.md", "intro", h2_title, h2_idx, block_end, block_lines)
         elif role in ("results", "methods"):
             is_results = role == "results"
             is_combined = is_results and bool(re.search(r"results\s+(?:and|&)\s+discussion", h2_title, re.IGNORECASE))
@@ -665,13 +770,31 @@ def split_draft_file(
                     editable=has_pre_prose,
                 )
                 for k, (h3_rel, h3_title) in enumerate(h3s, start=1):
+                    h3_end_rel = h3s[k][0] if k < len(h3s) else len(block_lines)
+                    tbl_info = _match_inline_table_h3(h3_title)
+                    if tbl_info is not None:
+                        _emit_inline_table_sec(h3_title, h2_idx + h3_rel, h2_idx + h3_end_rel, tbl_info)
+                        continue
+                    if not is_results and classify_h2(h3_title) == "backmatter":
+                        bm_cnt = role_counters.get("backmatter", 0) + 1
+                        role_counters["backmatter"] = bm_cnt
+                        add_sec(
+                            f"backmatter_{bm_cnt:02d}",
+                            f"06_backmatter_{bm_cnt:02d}_{slugify(h3_title)}.md",
+                            "backmatter",
+                            h3_title,
+                            h2_idx + h3_rel,
+                            h2_idx + h3_end_rel,
+                            editable=(not lock_backmatter),
+                            extra={"lock_mode": "locked" if lock_backmatter else "backmatter_lock"},
+                        )
+                        continue
                     if is_results:
                         results_sub_counter += 1
                         sub_n = results_sub_counter
                     else:
                         methods_sub_counter += 1
                         sub_n = methods_sub_counter
-                    h3_end_rel = h3s[k][0] if k < len(h3s) else len(block_lines)
                     add_sec(
                         f"{role}_{sub_n:02d}",
                         f"{file_pfx}_{sub_n:02d}_{slugify(h3_title)}.md",
@@ -683,7 +806,7 @@ def split_draft_file(
                         extra=extra_flag,
                     )
         elif role == "discussion":
-            add_sec("discussion", "04_discussion.md", "discussion", h2_title, h2_idx, block_end, True)
+            _split_narrative_with_inline_tables("discussion", "04_discussion.md", "discussion", h2_title, h2_idx, block_end, block_lines)
         elif role in ("figure_legends_main", "figure_legends_ed"):
             default_ed = role == "figure_legends_ed"
             chunks = split_legend_block(block_lines, default_ed=default_ed)
@@ -1129,62 +1252,34 @@ def render_manuscript_map(manifest: dict) -> str:
 def _extract_outline_blocks(text: str) -> list[tuple[str, str]]:
     """
     Extract ordered `(kind, text)` blocks where `kind` is `'para'` or `'blockquote'`,
-    skipping YAML, code fences, HTML comments, headings, tables, images, `{{compfig:...}}`, and inline captions.
+    delegating to `_pa_shared.parse_section_blocks` so paragraph numbering matches
+    `transfer_ledger.py` and `manifest_ops.py` 100% (skipping YAML, code fences, HTML comments,
+    headings, tables, table footnotes, images, `{{compfig:...}}`, and inline captions).
     """
-    lines = text.splitlines()
-    blocks: list[tuple[str, str]] = []
-    buf: list[str] = []
-    cur_kind: str | None = None
-
-    def flush() -> None:
-        nonlocal cur_kind
-        if not buf or cur_kind is None:
-            buf.clear()
-            cur_kind = None
-            return
-        joined = re.sub(r"\s+", " ", " ".join(buf)).strip()
-        kind = cur_kind
-        buf.clear()
-        cur_kind = None
-        if not joined:
-            return
-        if kind == "para" and (ps.INLINE_CAPTION_LINE_RE.match(joined) or ps.STRUCTURAL_PLACEHOLDER_RE.fullmatch(joined)):
-            return
-        blocks.append((kind, joined))
-
-    prev_idx: int | None = None
-    for idx, _raw, s_clean in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=True):
-        if prev_idx is not None and idx != prev_idx + 1:
-            flush()
-        prev_idx = idx
-        s = s_clean.strip()
-        if (
-            not s
-            or s.startswith("#")
-            or ci._HR_RE.match(s)
-            or s.startswith("|")
-            or s.startswith("![")
-            or ps.STRUCTURAL_PLACEHOLDER_RE.fullmatch(s)
-        ):
-            flush()
-            continue
-        if s.startswith(">"):
-            if cur_kind != "blockquote":
-                flush()
-                cur_kind = "blockquote"
-            buf.append(re.sub(r"^>\s?", "", s))
-            continue
-        if ci.LIST_ITEM_RE.match(s_clean):
-            flush()
-            cur_kind = "para"
-            buf.append(s)
-            continue
-        if cur_kind != "para":
-            flush()
-            cur_kind = "para"
-        buf.append(s)
-    flush()
-    return blocks
+    body = text[1:] if text.startswith("\ufeff") else text
+    norm = body.replace("\r\n", "\n")
+    raw_blocks = ps.parse_section_blocks(
+        norm,
+        ci._fence_toggle,
+        ci._HR_RE,
+        include_blockquotes=True,
+        include_fences=False,
+        strip_comments_from_text=True,
+    )
+    out: list[tuple[str, str]] = []
+    for kind, _st, _en, blk_txt in raw_blocks:
+        if kind == "blockquote":
+            out.append((kind, re.sub(r"\s+", " ", blk_txt).strip()))
+        else:
+            blk_lines = [ln.strip() for ln in blk_txt.splitlines() if ln.strip()]
+            list_line_cnt = sum(1 for ln in blk_lines if ci.LIST_ITEM_RE.match(ln))
+            if list_line_cnt >= 2:
+                joined = "\n".join(re.sub(r"\s+", " ", ln).strip() for ln in blk_lines)
+            else:
+                joined = re.sub(r"\s+", " ", " ".join(blk_lines)).strip()
+            if joined:
+                out.append((kind, joined))
+    return out
 
 
 def _extract_prose_paragraphs(text: str) -> list[str]:
@@ -1258,13 +1353,23 @@ def extract_reverse_outline(sections: list[dict], run_dir: Path) -> str:
                     continue
                 p_idx += 1
                 cleaned_for_sents = ci.BARE_URL_RE.sub(" ", ci.MD_LINK_TEXT_RE.sub(r"\1", body))
-                list_prefix_m = re.match(r"^((?:[-*+]|\d+\.)\s+)", cleaned_for_sents)
-                list_prefix = list_prefix_m.group(1) if list_prefix_m else ""
-                body_for_sents = cleaned_for_sents[len(list_prefix):]
-                sents = [x.strip() for x in ci.split_sentences(body_for_sents) if ci.count_words(x) > 0]
-                n_s = len(sents)
-                opening = (list_prefix + sents[0]) if sents else body
-                opening = re.sub(r"\s+", " ", opening).strip()
+                body_lines = [ln.strip() for ln in cleaned_for_sents.splitlines() if ln.strip()]
+                if len(body_lines) >= 2 and sum(1 for ln in body_lines if ci.LIST_ITEM_RE.match(ln)) >= 2:
+                    sents = []
+                    for bln in body_lines:
+                        lm = re.match(r"^((?:[-*+]|\d+\.)\s+)", bln)
+                        sub_b = bln[len(lm.group(1)):] if lm else bln
+                        sents.extend(x.strip() for x in ci.split_sentences(sub_b) if ci.count_words(x) > 0)
+                    n_s = len(sents)
+                    opening = re.sub(r"\s+", " ", " ".join(body_lines)).strip()
+                else:
+                    list_prefix_m = re.match(r"^((?:[-*+]|\d+\.)\s+)", cleaned_for_sents)
+                    list_prefix = list_prefix_m.group(1) if list_prefix_m else ""
+                    body_for_sents = cleaned_for_sents[len(list_prefix):]
+                    sents = [x.strip() for x in ci.split_sentences(body_for_sents) if ci.count_words(x) > 0]
+                    n_s = len(sents)
+                    opening = (list_prefix + sents[0]) if sents else body
+                    opening = re.sub(r"\s+", " ", opening).strip()
                 if len(opening) > 220:
                     opening = opening[:217].rstrip() + "..."
                 flags: list[str] = []

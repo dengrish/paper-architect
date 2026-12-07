@@ -45,12 +45,19 @@ approved; on dry-run/report-only, return Pre-Flight findings without editing.
    Pass 3 checks.
 2. **Surgical body-only edits & archival Supplement protection.** Edit
    `Abstract`, `Introduction`, `Results`, and `Discussion` via surgical
-   `edit_file` calls (never full-file `write_file`). Leave `Methods`, `Figure
-   Legends` (including inline `![Fig. K](...)` and `**Fig. K | ...**` captions
-   inside `## Results`), `Tables`, `References`, and `Supplement(s)` untouched
-   unless explicitly added at Step 0 or fixing a user-approved Pass-5 factual
-   bug. Never relocate statistics or results between sections or into Supplement
-   (use `/paper-architect`).
+   `edit_file` calls (never full-file `write_file`). Leave `Methods` (including
+   Nature-style `###` Backmatter/Governance H3s under `## Online Methods`, such
+   as `### Use of large language models`), `Figure Legends` (including inline
+   `![Fig. K](...)` and `**Fig. K | ...**` captions inside `## Results`),
+   `Tables` (including read-only inline `### Table K |` blocks), `References`,
+   and `Supplement(s)` untouched unless explicitly added at Step 0 or fixing a
+   user-approved Pass-5 factual bug. Never relocate statistics or results
+   between sections or into Supplement (use `/paper-architect`).
+   - *(Note for two-stage `/paper-architect` → `/paper-polish` runs:
+     `split_manuscript.py --lock-backmatter` automatically classifies & locks
+     Nature-style `###` Backmatter/Governance H3s under `## Online Methods`,
+     including `### Use of large language models`, and read-only inline
+     `### Table K |` blocks.)*
    - **Archival `SUPPLEMENTARY*.md` Pass-2 hard ban:** Never run Pass 2
      (`humanizer`) on archival `SUPPLEMENTARY*.md` (smoothing risks re-binding
      `*P*`-values or provenance across estimators). Only if requested at Step 0,
@@ -97,7 +104,9 @@ python3 "<paper_polish_dir>/../paper-architect/scripts/check_integrity.py" --pre
 Summarize Pre-Flight metrics (sentence lengths, `>60w`, cadence: `% ≤20w`,
 `≤14w` count, choppy `≤18w` triplets, uniform runs, `≥3`-paren sentences,
 em/spaced-en dashes, mixed UK/US spelling, regex AI tells, citation/cross-ref/acronym
-health, Main legend cap flags), recommended Pass 1 & 2 scopes, and `verify_*.py` locks:
+health, Main/ED legend cap flags), recommended Pass 1 & 2 scopes, and `verify_*.py`
+locks (explicitly noting venue/verifier **word-cap headroom**, e.g., `<50w`
+remaining under a `3,000w` cap):
 - **Prior `/paper-architect` Handoff:** Whenever handed a `/paper-architect`
   Handoff Block, suppress the `Structure / density` `/paper-architect` re-run
   advisory and honor its locked source path (`*.template.md` vs. rendered `.md`),
@@ -118,9 +127,12 @@ Confirm mode & scope (skip only if already specified upfront):
 - **Dry-run / report-only** (no edits)
 
 **Only after edits are approved**, save persistent baseline backup(s) (`0700`/`0600`
-on POSIX; cross-platform) plus a workspace `scratch/` `<run_tmp>` directory
-(back up every in-scope Supplement and any companion file before a user-approved
-Pass-5 fix):
+on POSIX; cross-platform) plus a workspace-local `<run_tmp>` directory
+(`scratch/` if present, otherwise `<workspace>/.paper_polish_tmp/<run_id>`—never
+inside the target manuscript directory or archive, and avoiding OS temp dirs
+such as `/var/folders/...` so sandboxed read-only Layer B subagents can always
+read `draft.diff`; back up every in-scope Supplement and any companion file
+before a user-approved Pass-5 fix):
 ```bash
 python3 - "<draft_path>" <<'PY'
 import datetime, os, shutil, sys, tempfile
@@ -139,7 +151,10 @@ dst = bk_dir / f"baseline_draft{draft.suffix}"
 shutil.copy2(draft, dst)
 if os.name != "nt":
     os.chmod(dst, 0o600)
-tmp_root = Path(os.environ.get("PAPER_POLISH_TMP_DIR") or (Path.cwd() / "scratch" if (Path.cwd() / "scratch").is_dir() else Path(tempfile.gettempdir())))
+ws_root = Path.cwd().resolve()
+fallback_base = ws_root.parent if ws_root == draft.parent else ws_root
+default_tmp = (ws_root / "scratch") if (ws_root / "scratch").is_dir() else (fallback_base / ".paper_polish_tmp")
+tmp_root = Path(os.environ.get("PAPER_POLISH_TMP_DIR") or default_tmp)
 tmp_root.mkdir(parents=True, exist_ok=True)
 run_tmp = Path(tempfile.mkdtemp(prefix="paper_polish.", dir=tmp_root))
 print(f"BACKUP_DIR={bk_dir}")
@@ -174,6 +189,18 @@ Apply whenever companion defaults conflict:
     provenance in a way that re-binds a `*P*`-value or estimate; still rewrite
     uncited draft-archaeology tells (`"earlier model gains"`, `"our honest
     estimate"`) into self-contained comparisons.
+    - *No compound-subject provenance re-binding:* Never merge `A verb B
+      (qualifier)` into `A and B ... (qualifier)` unless EVERY trailing
+      qualifier/clause (`NS`, `*P*`, follow-on assay) holds for BOTH `A` and
+      `B` (e.g., merging `Model A DNase ... (incremental gain NS), while ATAC
+      ...` into `Model A and Model B DNase ...` falsely binds `NS` and `ATAC`
+      onto Model B).
+    - *Actor-bound scalar rule:* In any 2-entity comparative clause (`A
+      outperformed B`, `A was inconclusive vs B`), an unlabeled trailing scalar
+      (`at 0.664`) binds grammatically to subject `A`; if it belongs to `B`,
+      name `B` explicitly (`(Model B 0.664)` or `(0.760 vs 0.664)`), and verify
+      grammatical subject equals empirical actor (`Cohort X confirmed Model Y
+      picks`, never `Model Y confirmed`).
   - **Stress-Position & Closer Shield (`humanizer` §2, §5, §13, §24):** Keep
     grounded Results/Discussion takeaways, caveats, and negative-control
     falsifications with sharp end-of-sentence payoffs; rewrite generic brochure
@@ -183,7 +210,10 @@ Apply whenever companion defaults conflict:
     exclusive claims, association/variance into causal verbs, inconclusive/wide-CI
     contrasts into equivalence (`"parity"`, `"matched"`, `"identical"`),
     shared-reference contrasts into `"independent replications"`, or drop
-    threshold polarity/units.
+    threshold polarity/units. Never delete bounded demonstratives/scope anchors
+    (`those`, `these`, `the three`, `the tested`) turning `none of those X`
+    into universal `any X`/`no X`, and never rewrite rounded display matches
+    (`0.6446` vs `0.6447` → `0.645`) as exact equality (`"had the same 0.645"`).
 - **Formatting, acronyms, spelling & structure:** Preserve functional bold
   (`humanizer` §19), dual `Abstract` + Main-Text acronym definitions, heading
   casing, `---` rules, and quotes (§20–21). Never strip a Body `(ACR)` definition
@@ -202,6 +232,15 @@ Apply whenever companion defaults conflict:
    / `summary-paragraph.md` unless flagged, keeping Abstract exemptions).
 2. Apply `sciwrite` Passes 1–5 (plus Pass 6 if loaded) under Core Scope #3 and
    Overrides (`SURGICAL` = concrete defects only, zero lateral rewrites).
+   - **Venue word-cap headroom guard:** When body words sit within `<50w` of a
+     hard/house venue or `verify_*.py` cap, keep phrasing fixes **word-neutral
+     or net-negative** so clarity edits never trip the cap.
+   - **Local verb-variety guard:** When upgrading informal tightening verbs
+     (`hit`, `beat`, `held`, `stayed`), do **not** mechanically convert every
+     occurrence into repetitive `reached`/`outperformed`/`remained` echoes
+     within a paragraph or adjacent sentences—rotate precise scientific verbs
+     naturally (`reached`/`achieved`/`attained`, `outperformed`/`exceeded`/`surpassed`,
+     `remained`/`held`/`persisted`/`retained`).
 3. **`POST_ARCHITECT_RESTORE` Checklist (Main Body ONLY):** When active, run all
    six sweeps without mutating numbers, signs, tests, or claim ceilings:
    - Re-rhythm staccato runs (`≤14w` stubs, `≤18w` triplets, uniform 4-sentence
@@ -210,17 +249,23 @@ Apply whenever companion defaults conflict:
      participles, broken parallelism, orphaned antecedents, pronoun echoes).
    - Deduplicate repeated framing phrases and break mechanical parallel-opener
      triads across `Abstract`, `Introduction`, and `Discussion`.
-   - Upgrade informal tightening verbs (`beat`, `hit`, `held`) to precise
-     scientific verbs (`exceeded`, `reached`, `remained`, `retained`).
+   - Upgrade informal tightening verbs (`beat`, `hit`, `held`, `stayed`) to
+     precise scientific verbs while honoring the local verb-variety guard above
+     (avoid clustering repeated `reached`/`outperformed`/`remained` echoes).
    - Rewrite generic brochure closers into sharp evidence-bounded takeaways.
    - Cross-check Main-Body subset labels, denominators, and estimator names
      against untouched sections; log distorted `###` subheadings as `[AUTHOR ADVISORY]`.
 4. **Optional Supplement Table Hygiene (Pass 1 ONLY, if requested):** Clean
    titles/footnotes per Core Scope #2.
-5. **Pass-5 numeric discrepancies:** Log `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`
-   and ask before changing any number; if the user approves reconciling from raw
-   JSON, back up any newly touched companion first and record `{id, old, new,
-   registry_key}` in `<run_tmp>/ic_resolutions.json`.
+5. **Pass-5 numeric & Results ↔ cited-SI `IC-*` cross-check:** Cross-check
+   shared headline numbers, signs, sample sizes, and `*P*`-value definitions
+   between Main Results/Legends and cited Supplementary Notes/Tables (optionally
+   pre-screening via `audit_numbers.py --cross-doc-audit` with `--new`, `--supp`,
+   and optional `--numbers-registry`). Log
+   `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` and ask before changing any
+   number; if the user approves reconciling from raw JSON, back up any newly
+   touched companion first and record `{id, old, new, registry_key}` in
+   `<run_tmp>/ic_resolutions.json`.
 
 ### Pass 2 — Natural Voice (`humanizer`)
 1. Run ONLY on in-scope Main Body sections (plus explicitly requested
@@ -292,15 +337,22 @@ python3 "<paper_polish_dir>/../paper-architect/scripts/check_integrity.py" --wor
 ```
 Supply workspace paths to draft, Supplement(s), refs, provenance files,
 word-diff(s), verbatim Layer A output, and `verify_*.py` output (inline if
-`<= 40 KB`, else point to `<run_tmp>/` inside workspace `scratch/`).
+`<= 40 KB`, else point to workspace-local `<run_tmp>/` inside `scratch/` or
+`.paper_polish_tmp/` so read-only subagents can read every diff).
 
 Audit every changed sentence/paragraph on 6 points:
 1. **Claim strength & anti-inflation:** Obeys Editorial Inflation Lock (no
-   strengthening/weakening, dropped caveats, causal/equivalence upgrades, or
-   dropped polarity/units).
+   strengthening/weakening, dropped caveats, causal/equivalence upgrades,
+   demonstrative scope-anchor deletion turning `none of those X` into `any X`/`no X`,
+   rounded-equality overstatement like `"had the same 0.645"`, or dropped
+   polarity/units).
 2. **Number, sign, provenance & math/code binding:** Values, CIs, signs, units,
    *P*-values, statistical provenance (`humanizer` §25), math spans, and
-   backticked identifiers stay identical and bound to exact cohorts/estimands.
+   backticked identifiers stay identical and bound to exact cohorts/estimands—zero
+   compound-subject provenance re-binding (`A and B ... (NS)`), zero misbound
+   actor-bound trailing scalars (`at 0.664` bound to subject `A` instead of `B`),
+   and zero grammatical-subject / empirical-actor inversions (`Model Y confirmed`
+   vs `Cohort X confirmed`).
 3. **Controls & qualifiers:** Negative controls, `NS` flags, exclusions,
    limitations, and protocol tags stay intact.
 4. **Citations, cross-refs, visual cues & panel anchors:** Baseline citations,
@@ -330,9 +382,10 @@ spelling, term distortion, churn, or skill regression), or **`MINOR`**.
    `verifier.txt`), and invoke a fresh read-only Layer B subagent (max **2 iterations**).
 3. **Escalation & cleanup:** If Iteration 2 still returns `FAIL`, revert remaining
    failing hunks (or halt and escalate keeping `<run_tmp>` and `<backup_dir>`).
-   Draft the Final Report before scratch cleanup; delete `<run_tmp>` ONLY when
-   Layer A, Layer B, and `verify_*.py` are green, and **never delete `<backup_dir>`**
-   when files were edited.
+   Draft the Final Report before scratch cleanup; delete `<run_tmp>` (and an
+   empty `.paper_polish_tmp` parent if created) ONLY when Layer A, Layer B, and
+   `verify_*.py` are green, and **never delete `<backup_dir>`** when files were
+   edited.
 
 ## Final Report Format
 
