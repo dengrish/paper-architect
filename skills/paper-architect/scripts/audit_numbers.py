@@ -181,7 +181,7 @@ _PM_UNIT_RE = re.compile(
     rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*±\s*({_SCI_NUM_UNSIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _RANGE_FOLD_ENDASH_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*(?:–|\bto\b)\s*({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _RANGE_FOLD_HYPHEN_RE = re.compile(
@@ -190,6 +190,9 @@ _RANGE_FOLD_HYPHEN_RE = re.compile(
 )
 _RANGE_UNIT_ENDASH_RE = re.compile(
     rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{1,2}[A-Za-z0-9]))"
+)
+_RANGE_UNIT_TO_RE = re.compile(
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s+\bto\b\s+({_SCI_NUM_SIGNED})({_HYPHEN_SAFE_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _RANGE_UNIT_HYPHEN_RE = re.compile(
     rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})({_HYPHEN_SAFE_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{1,2}[A-Za-z0-9]))"
@@ -228,6 +231,7 @@ def _propagate_range_units(text: str) -> str:
     t = _RANGE_FOLD_ENDASH_RE.sub(_sub_fold, t)
     t = _RANGE_FOLD_HYPHEN_RE.sub(_sub_fold, t)
     t = _RANGE_UNIT_ENDASH_RE.sub(_sub_unit, t)
+    t = _RANGE_UNIT_TO_RE.sub(_sub_unit, t)
     t = _RANGE_UNIT_HYPHEN_RE.sub(_sub_unit, t)
     return t
 
@@ -568,6 +572,20 @@ def relaxed_key(tok: str) -> str:
         return f"{t}{unit}"
 
 
+def _precision_sig(tok: str) -> tuple[int, int] | None:
+    """Return `(significant_digit_count, exponent)` for exact decimal precision checks (`0.50` != `0.5`, `1e-5` == `0.00001`)."""
+    num_str, _ = split_unit(tok)
+    if not num_str:
+        return None
+    try:
+        dt = Decimal(num_str).as_tuple()
+    except InvalidOperation:
+        return None
+    if not isinstance(dt.exponent, int):
+        return None
+    return len(dt.digits), dt.exponent
+
+
 def extract_numbers_with_context(text: str) -> dict[str, list[str]]:
     clean = preprocess_for_numbers(text)
     found: dict[str, list[str]] = {}
@@ -720,6 +738,10 @@ def main() -> int:
 
     removed_exact = sorted(set(old_nums) - set(new_nums))
     equivalent_in_new = []
+    sigfig_changes = []
+    new_by_rk: dict[str, list[str]] = {}
+    for nt in new_nums:
+        new_by_rk.setdefault(relaxed_key(nt), []).append(nt)
     archived_in_supp = []
     archived_in_supp_details = []
     archived_in_supp_rounded = []
@@ -731,6 +753,14 @@ def main() -> int:
         rk = relaxed_key(tok)
         if rk in new_relaxed:
             equivalent_in_new.append(tok)
+            old_psig = _precision_sig(tok)
+            matched_new = sorted(new_by_rk.get(rk, ()))
+            if old_psig is not None and matched_new and not any(_precision_sig(nt) == old_psig for nt in matched_new):
+                sigfig_changes.append({
+                    "old_token": tok,
+                    "new_tokens": matched_new,
+                    "context": old_nums[tok][0],
+                })
         elif tok in supp_nums or rk in supp_relaxed:
             archived_in_supp.append(tok)
             s_delta = (supp_rk_counts[rk] - old_supp_rk_counts[rk]) if old_supp_rk_counts is not None else None
@@ -877,6 +907,8 @@ def main() -> int:
         "conservation": {
             "removed_from_main_exact": len(removed_exact),
             "present_in_main_relaxed": len(equivalent_in_new),
+            "sigfig_changes_count": len(sigfig_changes),
+            "sigfig_changes": sigfig_changes,
             "archived_in_supp": len(archived_in_supp),
             "archived_in_supp_details": archived_in_supp_details,
             "archived_in_supp_rounded_count": len(archived_in_supp_rounded),
@@ -912,6 +944,10 @@ def main() -> int:
         print("\n=== Numeric Conservation ===")
         print(f"Removed from main (exact):   {c['removed_from_main_exact']}")
         print(f"  Format/rounding in main:   {c['present_in_main_relaxed']}")
+        if c.get("sigfig_changes"):
+            print(f"  Sig-fig changes (review!): {c['sigfig_changes_count']}")
+            for item in c["sigfig_changes"]:
+                print(f"    ~ {item['old_token']:14s} -> {', '.join(item['new_tokens'])} | ...{item['context']}...")
         print(f"  Archived in supplement:    {c['archived_in_supp']}")
         if args.show_all and c["archived_in_supp_details"]:
             preex = [
@@ -1039,7 +1075,12 @@ def main() -> int:
         )
     ):
         return 1
-    if args.strict_no_add and (unaccounted or added_novel or any(not (d["in_supp"] or d.get("in_archive")) for d in partial_drops)):
+    if args.strict_no_add and (
+        unaccounted
+        or added_novel
+        or sigfig_changes
+        or any(not (d["in_supp"] or d.get("in_archive")) for d in partial_drops)
+    ):
         return 1
     return 0
 

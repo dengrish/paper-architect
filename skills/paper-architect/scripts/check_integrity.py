@@ -512,6 +512,12 @@ def _fence_toggle(s: str, fence_char: str | None) -> tuple[bool, str | None]:
     return (False, fence_char)
 
 
+_H3_METHODS_EXACT_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:online\s+|star\s*[★*]?\s*|materials\s+and\s+|experimental\s+)?methods(?:\s*[:(\[—–\-]|$)",
+    re.IGNORECASE,
+)
+
+
 def _update_skip_level(ln: str, skip_level: int | None, skip_heading_re: re.Pattern[str]) -> tuple[bool, int | None]:
     """Check if `ln` is an H1–H3 heading and update non-body `skip_level`; returns (is_h1_to_h3, new_skip_level)."""
     m = re.match(r"^[ \t]{0,3}(#{1,3})\s+(.+?)\s*$", ln)
@@ -521,7 +527,18 @@ def _update_skip_level(ln: str, skip_level: int | None, skip_heading_re: re.Patt
     sec = _clean_heading_text(m.group(2))
     if skip_level is not None and lvl > skip_level:
         return True, skip_level
-    if (lvl >= 2 and skip_heading_re.match(sec)) or (lvl == 1 and REFERENCES_HEADING_RE.match(sec)):
+    matched_non_body = False
+    if lvl == 2 and skip_heading_re.match(sec):
+        matched_non_body = True
+    elif lvl == 3 and skip_heading_re.match(sec):
+        # Do not skip Results subsections like `### Methods comparison of classifiers` as non-body Methods.
+        if re.match(r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:online\s+|star\s*[★*]?\s*|materials\s+and\s+|experimental\s+)?methods\b", sec, re.IGNORECASE):
+            matched_non_body = bool(_H3_METHODS_EXACT_RE.match(sec))
+        else:
+            matched_non_body = True
+    elif lvl == 1 and REFERENCES_HEADING_RE.match(sec):
+        matched_non_body = True
+    if matched_non_body:
         return True, lvl
     if skip_level is not None and lvl <= skip_level:
         return True, None
@@ -1701,17 +1718,23 @@ def find_missing_supp_targets(
     bases: set[str],
     supp_text: list[tuple[str, str]] | str | None,
     require_figs: bool = False,
+    require_ed_figs: bool = False,
+    require_ed_tables: bool = False,
 ) -> list[str]:
     if supp_text is None:
         return []
     defined = _extract_defined_supp_targets_from_source(supp_text)
     supp_has_figs = require_figs or any(lbl.startswith("Supplementary Fig.") for lbl in defined)
+    supp_has_ed_figs = require_ed_figs or any(lbl.startswith("Extended Data Fig.") for lbl in defined)
+    supp_has_ed_tables = require_ed_tables or any(lbl.startswith("Extended Data Table") for lbl in defined)
     missing = []
     for lbl in sorted(bases):
         is_supp_target = (
             lbl.startswith("Supplementary Table")
             or lbl.startswith("Supplementary Note")
             or (supp_has_figs and lbl.startswith("Supplementary Fig."))
+            or (supp_has_ed_figs and lbl.startswith("Extended Data Fig."))
+            or (supp_has_ed_tables and lbl.startswith("Extended Data Table"))
         )
         if is_supp_target and lbl not in defined:
             missing.append(lbl)
@@ -1887,15 +1910,22 @@ def check_xrefs(
     if old_supp_is_new:
         old_missing = find_missing_supp_targets(old_bases, supp_text)
         old_had_figs = False
+        old_had_ed_figs = False
+        old_had_ed_tables = False
     else:
         old_supp_ref = old_supp_text if old_supp_text is not None else supp_text
         old_missing = find_missing_supp_targets(old_bases, old_supp_ref)
-        old_had_figs = (
-            any(lbl.startswith("Supplementary Fig.") for lbl in _extract_defined_supp_targets_from_source(old_supp_ref))
-            if old_supp_ref is not None
-            else False
-        )
-    new_missing = find_missing_supp_targets(new_bases, supp_text, require_figs=old_had_figs)
+        old_def = _extract_defined_supp_targets_from_source(old_supp_ref) if old_supp_ref is not None else set()
+        old_had_figs = any(lbl.startswith("Supplementary Fig.") for lbl in old_def)
+        old_had_ed_figs = any(lbl.startswith("Extended Data Fig.") for lbl in old_def)
+        old_had_ed_tables = any(lbl.startswith("Extended Data Table") for lbl in old_def)
+    new_missing = find_missing_supp_targets(
+        new_bases,
+        supp_text,
+        require_figs=old_had_figs,
+        require_ed_figs=old_had_ed_figs,
+        require_ed_tables=old_had_ed_tables,
+    )
     old_ooo_xrefs = find_out_of_order_xrefs(old_text)
     new_ooo_xrefs = find_out_of_order_xrefs(new_text)
 
@@ -2156,17 +2186,16 @@ def extract_one_off_acronyms(text: str, defs: dict[str, int] | None = None) -> l
     return one_offs
 
 
+_LATEX_DOUBLE_BRACE_RE = re.compile(
+    r"(?:\\[A-Za-z]+(?:\[[^\]\n]*\])?|[_^])\s*\{\{[^{}\n]*\}\}"
+)
+
+
 def extract_template_tokens(text: str) -> Counter[str]:
-    """Extract all `{{placeholder}}` template tokens outside YAML, HTML comments, fenced/inline code, and math."""
+    """Extract all `{{placeholder}}` template tokens outside YAML, HTML comments, and fenced/inline code (keeping math-embedded placeholders like `$n = {{n_total}}$` while ignoring LaTeX `\\hat{{y}}`)."""
     cleaned = CODE_FENCE_RE.sub(" ", strip_yaml_frontmatter(text))
-    cm_spans = _code_and_math_spans(cleaned)
-    if cm_spans:
-        buf = list(cleaned)
-        for cs, ce in cm_spans:
-            for k in range(cs, ce):
-                if buf[k] in "{}":
-                    buf[k] = " "
-        cleaned = "".join(buf)
+    cleaned = _mask_inline_code(cleaned, " ")
+    cleaned = _LATEX_DOUBLE_BRACE_RE.sub(" ", cleaned)
     return Counter(m.group(0) for m in TEMPLATE_TOKEN_RE.finditer(cleaned))
 
 
@@ -2182,10 +2211,10 @@ def check_template_tokens(
     """
     Verify zero dropped, mutated, or fabricated `{{placeholder}}` tokens.
     When `old_supp_files` is omitted (read-only `--supp`, e.g. paper-polish), compare draft tokens
-    directly so deletions from `draft.template.md` cannot be masked by identical tokens in `--supp`.
-    When `--old-supp` is provided (or `old_supp_is_new=True`), verify bundle-wide conservation AND
-    ensure no structural figure/table macro (`{{compfig:...}}`) is dropped from the draft itself
-    unless explicitly archived in `--archive` (`CUT_FINDINGS.md`).
+    directly (including repeated occurrence counts) so deletions from `draft.template.md` cannot be
+    masked by identical tokens in `--supp`. When `--old-supp` is provided (or `old_supp_is_new=True`),
+    verify bundle-wide conservation, track partial occurrence drops, and ensure no structural macro
+    (`{{compfig:...}}`) is dropped from the draft itself unless archived in `--archive`.
     """
     old_draft = extract_template_tokens(old_text)
     new_draft = extract_template_tokens(new_text)
@@ -2196,10 +2225,21 @@ def check_template_tokens(
     for _, txt in (old_archive_files or []):
         old_arch_toks.update(extract_template_tokens(txt))
 
+    partial_dropped: list[dict] = []
     if old_supp_files is None and not old_supp_is_new:
         old_all = old_draft
         new_all = new_draft
         dropped = sorted(set(old_all.keys()) - set(new_all.keys()))
+        for tok in sorted(old_all.keys()):
+            if 0 < new_all[tok] < old_all[tok]:
+                arch_gain = max(0, arch_toks[tok] - old_arch_toks[tok])
+                if new_all[tok] + arch_gain < old_all[tok]:
+                    partial_dropped.append({
+                        "token": tok,
+                        "old_count": old_all[tok],
+                        "new_count": new_all[tok],
+                        "draft_zeroed": False,
+                    })
     else:
         old_all = Counter(old_draft)
         for _, txt in (old_supp_files or []):
@@ -2212,6 +2252,18 @@ def check_template_tokens(
         old_draft_struct = {t for t in old_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
         new_draft_struct = {t for t in new_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
         dropped = sorted(dropped_set | (old_draft_struct - new_draft_struct))
+        for tok in sorted(old_all.keys()):
+            if tok in dropped_set:
+                continue
+            if new_all[tok] < old_all[tok]:
+                arch_gain = max(0, arch_toks[tok] - old_arch_toks[tok])
+                if new_all[tok] + arch_gain < old_all[tok]:
+                    partial_dropped.append({
+                        "token": tok,
+                        "old_count": old_all[tok],
+                        "new_count": new_all[tok],
+                        "draft_zeroed": bool(old_draft[tok] > 0 and new_draft[tok] == 0),
+                    })
 
     allowed_old = set(old_all.keys()) | set(old_arch_toks.keys())
     novel = sorted((set(new_all.keys()) | set(arch_toks.keys())) - allowed_old) if allowed_old else []
@@ -2226,6 +2278,7 @@ def check_template_tokens(
         "old_total": sum(old_all.values()),
         "new_total": sum(new_all.values()),
         "dropped_tokens": dropped,
+        "partial_dropped_tokens": partial_dropped,
         "archived_in_cut": archived_in_cut,
         "novel_tokens": novel,
     }
@@ -3021,7 +3074,10 @@ def check_hygiene(
     old_density = density if is_preflight else compute_density(old_text, ignore_leading_h3_non_body=ignore_leading_h3_non_body)
 
     new_no_yaml = strip_yaml_frontmatter(new_text)
-    prose_only = BARE_URL_RE.sub(" ", _mask_inline_code(strip_non_prose(strip_references_section(new_no_yaml)), " "))
+    prose_only = BARE_URL_RE.sub(
+        " ",
+        _mask_inline_code(_HTML_ANY_TAG_RE.sub(" ", strip_non_prose(strip_references_section(new_no_yaml))), " "),
+    )
     mixed_spelling = []
     for uk_forms, us_forms in UK_US_FAMILIES:
         uk_hits = [(w, count_prose_spelling(w, prose_only)) for w in uk_forms]
@@ -3034,20 +3090,8 @@ def check_hygiene(
             mixed_spelling.append({"uk": uk_lbl, "uk_count": n_uk, "us": us_lbl, "us_count": n_us})
 
     ai_hits = []
-    # 1. Decorative horizontal rules in body prose (outside YAML frontmatter, code fences, and non-body sections)
-    fence_char: str | None = None
-    skip_hr_level: int | None = None
-    for i, ln in enumerate(strip_yaml_frontmatter(new_text).splitlines(), 1):
-        s = ln.strip()
-        is_fence, fence_char = _fence_toggle(ln, fence_char)
-        if is_fence or fence_char is not None:
-            continue
-        is_h, skip_hr_level = _update_skip_level(ln, skip_hr_level, NON_BODY_HEADING_RE)
-        if is_h:
-            continue
-        if skip_hr_level is None and _HR_RE.match(s):
-            ai_hits.append({"line": i, "kind": "horizontal_rule", "match": s})
-    # 2. Phrase-level AI tells across joined body paragraphs (catches wrapped patterns without flagging Methods/Legends/Refs)
+    # Phrase-level AI tells across joined body paragraphs (catches wrapped patterns without flagging Methods/Legends/Refs
+    # or standard Markdown `---` section horizontal rules).
     for line_no, para in iter_paragraphs(new_text, body_only=True):
         clean_p = _mask_inline_code(MD_LINK_RE.sub(" ", para), " ")
         for kind, pat in AI_TELL_PATTERNS:
@@ -3183,13 +3227,25 @@ def main() -> int:
     if not is_single_file_mode and not args.old:
         ap.error("--old is required unless --preflight or --section-check is set")
 
+    def _unique_file_labels(paths: list[str]) -> list[str]:
+        raw_names = [Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1] for p in paths]
+        counts = Counter(raw_names)
+        labels: list[str] = []
+        for p, nm in zip(paths, raw_names):
+            if counts[nm] > 1 and not p.startswith("git:"):
+                parent_nm = Path(p).parent.name
+                labels.append(f"{parent_nm}/{nm}" if parent_nm else p)
+            else:
+                labels.append(nm)
+        return labels
+
     new_text = load_text(args.new)
     old_text = new_text if is_single_file_mode else load_text(args.old)
-    supp_files = [(Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1], load_text(p)) for p in args.supp]
+    supp_files = list(zip(_unique_file_labels(args.supp), [load_text(p) for p in args.supp]))
     old_supp_files = (
         None
         if (is_single_file_mode or not args.old_supp)
-        else [(Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1], load_text(p)) for p in args.old_supp]
+        else list(zip(_unique_file_labels(args.old_supp), [load_text(p) for p in args.old_supp]))
     )
     supp_source = supp_files if args.supp else None
     is_brand_new_supp = bool(old_supp_files) and (
@@ -3197,11 +3253,11 @@ def main() -> int:
         or all(not txt.strip() for _, txt in old_supp_files)
     )
     old_supp_source = None if (old_supp_files is None or is_brand_new_supp) else old_supp_files
-    archive_files = [(Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1], load_text(p)) for p in args.archive]
+    archive_files = list(zip(_unique_file_labels(args.archive), [load_text(p) for p in args.archive]))
     old_archive_files = (
         None
         if (is_single_file_mode or not args.old_archive)
-        else [(Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1], load_text(p)) for p in args.old_archive]
+        else list(zip(_unique_file_labels(args.old_archive), [load_text(p) for p in args.old_archive]))
     )
     archive_joined = "\n\n".join(txt for _, txt in archive_files) if archive_files else None
     refs_text = load_text(args.refs) if args.refs else None
@@ -3245,6 +3301,12 @@ def main() -> int:
 
     if not is_single_file_mode and tpl_chk["dropped_tokens"]:
         blockers.append(f"Dropped template placeholder(s) vs baseline: {tpl_chk['dropped_tokens']}")
+    if not is_single_file_mode and tpl_chk.get("partial_dropped_tokens"):
+        pd_toks = tpl_chk["partial_dropped_tokens"]
+        if old_supp_source is None and not is_brand_new_supp:
+            blockers.append(f"Reduced template placeholder occurrence count(s) vs baseline: {pd_toks}")
+        else:
+            warnings.append(f"Reduced template placeholder occurrence count(s) (advisory — verify in Layer B): {pd_toks}")
     if not is_single_file_mode and tpl_chk.get("archived_in_cut"):
         warnings.append(f"Template placeholder(s) moved to --archive (non-blocking): {tpl_chk['archived_in_cut']}")
     if not is_single_file_mode and tpl_chk["novel_tokens"]:

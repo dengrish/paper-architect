@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "paper-architect",
   "displayName": "Paper Architect",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "license": "MIT",
   "description": "Multi-agent computational biology manuscript architect: splits manuscripts by section, applies gold-standard section rubrics and lossless scidedense density control, coordinates cross-section result placement via a Transfer Ledger, and verifies 100% numeric and structural conservation.",
   "author": {

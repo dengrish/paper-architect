@@ -1657,6 +1657,119 @@ class TestAuditAndIntegrity(_BasePaperArchitectTest):
         for pruned in ("PHAGE", "HOST", "LEDGER", "AUTHOR", "MAJOR", "MINOR", "SENT"):
             self.assertNotIn(pruned, ci._UNDEF_ACR_ALLOWLIST)
 
+    def test_paper_polish_audit_verifier_fixes(self) -> None:
+        import check_integrity as ci
+
+        # 1. Markdown `---` section horizontal rules MUST NOT count as ai_tell_hits or force Pass 2 FULL!
+        hr_d = self.tmp / "hr_polish.md"
+        hr_d.write_text(
+            "# Study\n\n## Abstract\n\nClean summary.\n\n---\n\n"
+            "## Introduction\n\nClean intro.\n\n---\n\n"
+            "## Results\n\nClean result.\n\n---\n\n"
+            "## Discussion\n\nClean discussion.\n",
+            encoding="utf-8",
+        )
+        r_hr = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--preflight", "--json", "--new", str(hr_d))
+        hr_rep = json.loads(r_hr.stdout)
+        self.assertEqual(hr_rep["hygiene"]["ai_tell_hits"], [])
+        self.assertTrue(hr_rep["preflight_recommendations"]["pass2_humanizer"].startswith("SURGICAL_OR_SKIP"))
+
+        # 2. check_template_tokens(): math-embedded `$n = {{n_total}}$`, repeated `2 -> 1` drop, and `--old-supp` partial drop warning
+        tm_old = self.tmp / "tm_old.template.md"
+        tm_new_ok = self.tmp / "tm_new_ok.template.md"
+        tm_new_pdrop = self.tmp / "tm_new_pdrop.template.md"
+        tm_new_mathdrop = self.tmp / "tm_new_mathdrop.template.md"
+        tm_supp = self.tmp / "tm_supp.template.md"
+        tm_old.write_text(
+            "# T\n\n## Abstract\n\nAUROC {{auroc}} ($n = {{n_total}}$).\n\n"
+            "## Results\n\nAUROC {{auroc}} using `{{cli}}` and $\\hat{{y}}$ and $x_{{i}}$.\n",
+            encoding="utf-8",
+        )
+        tm_new_ok.write_text(
+            "# T\n\n## Abstract\n\nAUROC {{auroc}} ($n = {{n_total}}$).\n\n"
+            "## Results\n\nAUROC {{auroc}} using `{{other_cli}}` and $\\mathrm{{kg}}$.\n",
+            encoding="utf-8",
+        )
+        tm_new_pdrop.write_text(
+            "# T\n\n## Abstract\n\nAUROC dropped ($n = {{n_total}}$).\n\n"
+            "## Results\n\nAUROC {{auroc}}.\n",
+            encoding="utf-8",
+        )
+        tm_new_mathdrop.write_text(
+            "# T\n\n## Abstract\n\nAUROC {{auroc}} ($n = 100$).\n\n"
+            "## Results\n\nAUROC {{auroc}}.\n",
+            encoding="utf-8",
+        )
+        tm_supp.write_text("# SI\n\n## Supplementary Note 1\n\nAUROC {{auroc}} ($n = {{n_total}}$).\n", encoding="utf-8")
+        # Math placeholder conserved & LaTeX `\hat{{y}}`/`\mathrm{{kg}}` ignored -> PASS
+        self.run_ok(PA_SCRIPTS / "check_integrity.py", "--old", str(tm_old), "--new", str(tm_new_ok))
+        # Dropping `$n = {{n_total}}$` -> BLOCKED!
+        self.run_fail(PA_SCRIPTS / "check_integrity.py", "--old", str(tm_old), "--new", str(tm_new_mathdrop), expect_in="{{n_total}}")
+        # Dropping 1 of 2 `{{auroc}}` in single-draft mode -> BLOCKED!
+        self.run_fail(PA_SCRIPTS / "check_integrity.py", "--old", str(tm_old), "--new", str(tm_new_pdrop), expect_in="{{auroc}}")
+        # Dropping `{{auroc}}` from draft completely when already in `--old-supp` -> emits explicit partial_dropped_tokens warning with draft_zeroed=True!
+        tm_draft_zero = self.tmp / "tm_draft_zero.template.md"
+        tm_draft_zero.write_text("# T\n\n## Abstract\n\nSummary ($n = {{n_total}}$).\n", encoding="utf-8")
+        r_dz = self.run_ok(
+            PA_SCRIPTS / "check_integrity.py", "--json",
+            "--old", str(tm_old), "--new", str(tm_draft_zero),
+            "--old-supp", str(tm_supp), "--supp", str(tm_supp),
+        )
+        dz_rep = json.loads(r_dz.stdout)
+        pds = dz_rep["template_tokens"]["partial_dropped_tokens"]
+        self.assertTrue(any(p["token"] == "{{auroc}}" and p["draft_zeroed"] for p in pds), msg=f"Got: {pds}")
+
+        # 3. audit_numbers.py --strict-no-add catches sig-fig stripping (`0.50` -> `0.5`, `3.00%` -> `3%`, `0.00` -> `0`)
+        #    while allowing `1e-5` <-> `0.00001`, `10–20%` <-> `10 to 20%`, and `3.4–8.6-fold` <-> `3.4 to 8.6-fold`!
+        sf_old = self.tmp / "sf_old.md"
+        sf_bad = self.tmp / "sf_bad.md"
+        sf_ok = self.tmp / "sf_ok.md"
+        sf_old.write_text("# T\n\n## Results\n\nScore 0.50, gain 3.00%, bias 0.00, P = 1e-5, range 10–20%, 3.4–8.6-fold.\n", encoding="utf-8")
+        sf_bad.write_text("# T\n\n## Results\n\nScore 0.5, gain 3%, bias 0, P = 0.00001, range 10 to 20%, 3.4 to 8.6-fold.\n", encoding="utf-8")
+        sf_ok.write_text("# T\n\n## Results\n\nScore 0.50, gain 3.00%, bias 0.00, P = 0.00001, range 10 to 20%, 3.4 to 8.6-fold.\n", encoding="utf-8")
+        self.run_ok(PA_SCRIPTS / "audit_numbers.py", "--strict-no-add", "--old", str(sf_old), "--new", str(sf_ok))
+        r_sf_fail = self.run_fail(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-no-add", "--json", "--old", str(sf_old), "--new", str(sf_bad),
+            expect_in="sigfig_changes",
+        )
+        sf_toks = {x["old_token"] for x in json.loads(r_sf_fail.stdout)["conservation"]["sigfig_changes"]}
+        self.assertEqual(sf_toks, {"0.50", "3.00%", "0.00"})
+        # --strict-architect still allows precision equivalence (`0.50` -> `0.5`)
+        self.run_ok(PA_SCRIPTS / "audit_numbers.py", "--strict-architect", "--old", str(sf_old), "--new", str(sf_bad))
+
+        # 4. Inline HTML `<div align="center">` ignored in UK/US spelling; `### Methods comparison` inside `## Results` NOT skipped as non-body!
+        html_uk = (
+            '# T\n\n## Results\n\n<div align="center">The centre showed clear colour.</div>\n\n'
+            '### Methods comparison of classifiers\n\nAccuracy reached 84.2%—with one em dash.\n\n'
+            '### Methods\n\nSkipped standalone H3 methods—dash.\n'
+        )
+        hyg_uk = ci.check_hygiene(html_uk, html_uk)
+        self.assertEqual(hyg_uk["mixed_uk_us_spelling"], [])
+        self.assertEqual(hyg_uk["em_dashes_body_new"], 1)
+        self.assertGreater(hyg_uk["density"]["body_words"], 8)
+
+        # 5. Same-basename Supplements get disambiguated labels AND Extended Data targets defined in `--supp` are validated!
+        s_dir1 = self.tmp / "part1"
+        s_dir2 = self.tmp / "part2"
+        s_dir1.mkdir()
+        s_dir2.mkdir()
+        si1 = s_dir1 / "SI.md"
+        si2 = s_dir2 / "SI.md"
+        si1.write_text("# SI 1\n\n## Extended Data Table 1 | Cohorts\n\n| A | B |\n|---|---|\n| 1 |\n", encoding="utf-8")
+        si2.write_text("# SI 2\n\n## Supplementary Note 1\n\nBroken `backtick here.\n", encoding="utf-8")
+        ed_d = self.tmp / "ed_draft.md"
+        ed_d.write_text("# T\n\n## Results\n\nSee Extended Data Table 1 and Extended Data Table 9.\n", encoding="utf-8")
+        r_ed = self.run_ok(
+            PA_SCRIPTS / "check_integrity.py", "--preflight", "--json",
+            "--new", str(ed_d), "--supp", str(si1), "--supp", str(si2),
+        )
+        ed_rep = json.loads(r_ed.stdout)
+        self.assertIn("Extended Data Table 9", ed_rep["cross_references"]["missing_supp_targets"])
+        supp_files_seen = {
+            x.get("file") for x in (ed_rep["supp_integrity"]["malformed_tables"] + ed_rep["supp_integrity"]["markup_unbalanced"])
+        }
+        self.assertEqual(supp_files_seen, {"part1/SI.md", "part2/SI.md"})
+
 class TestPassportAndWorkflow(_BasePaperArchitectTest):
     # 8. Reverse Outline, Resumable Material Passport (flock concurrency + resume tampering), and REVISION_DIFF.md export
     def test_reverse_outline_passport_and_revision_diff(self) -> None:
