@@ -2,7 +2,7 @@
 
 *(Loaded by all Legend-owning workers, `chief-editor`, and Phase-3 `legend-harmonizer`.)* Figure legends exist to **decode visual encodings cleanly and reproducibly**, not to duplicate Main-Text narrative or hoard secondary per-panel statistical inventories.
 
-> **Shared 8-Point Contract Applies:** Every legend edit obeys the Shared 8-Point Semantic-Preservation & Anti-Inflation Contract ([editorial_protocol.md](../editorial_protocol.md) §3)—never misbind variance measures (`adjusted partial R²` vs `unique adjusted R²`), collapse additive subsets (`44 + 52 = 96` total features → `"96 subset-B features"`), upgrade inconclusive contrasts into `"identical"`/`"matched"`/`"parity"`, or drop panel/cohort denominators (`14` primary vs `15` displayed rows; `7/7` plotted vs `7/9` informative).
+> **Shared 8-Point Contract Applies:** Every legend edit obeys the Shared 8-Point Contract ([editorial_protocol.md](../editorial_protocol.md) §3)—never misbind variance/effect metrics, collapse additive subsets under one subset label, upgrade inconclusive contrasts into `"identical"`/`"matched"`/`"parity"`, or drop panel/cohort denominators (`primary` vs `displayed`, `plotted` vs `informative`).
 
 ---
 
@@ -23,7 +23,7 @@
   3. **Exact `n` and unit of replication:** Distinguish distinct vs. repeated samples and state exact denominators per panel/legend key (e.g. baseline vs. expanded cohorts, scored subset vs. full coverage).
   4. **Dispersion & plot anatomy:** Explicit center and error-bar definitions (`mean ± SD`, `SEM`, `median` and `IQR`, `95% CI`) plus box/violin anatomy (center line, box bounds, whiskers, plotted points).
   5. **Statistical tests:** Exact test names, one- vs. two-sided specification, multiple-testing correction, and primary `*P*`-values or precision floors.
-  6. **Provenance & advisories:** `Source data` pointer (*Nature* Portfolio), scale bars on microscopy/gel panels, and hypothesis-generating disclaimers on structural model confidence (`pLDDT`, `ipSAE`—never `"falsifying"`). Log colorblind-unsafe palettes, misleading axis breaks, or plotted-label/panel mismatches as **Figure Revision Advisories**.
+  6. **Provenance & advisories:** `Source data` pointer (*Nature* Portfolio), scale bars on microscopy/gel panels, and hypothesis-generating disclaimers on structural model confidence (`pLDDT`, `PAE`, `ipTM`—never `"falsifying"`). Log colorblind-unsafe palettes, misleading axis breaks, or plotted-label/panel mismatches as **Figure Revision Advisories**.
 
 ---
 

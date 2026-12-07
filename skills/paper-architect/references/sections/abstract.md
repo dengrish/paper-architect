@@ -24,7 +24,7 @@ Deliver required moves **in exact sequence**, matching the compression tier in `
 | 6 | **Mechanistic / practical implication** | 1–2 sents | 1 sent | States what changes conceptually or practically |
 | 7 | **Broader outlook** | 0–2 sents (optional) | **Omit** | Grounded macro horizon (zero hype) |
 
-- **Anti-bloat & anti-inflation check:** Cut `"In this study, we..."` / `"This paper presents..."`. Keep Moves 1–2 under 40% of total words so Moves 4–6 get >50% of the budget. Obey the Shared 8-Point Contract (`../editorial_protocol.md` §3): while compressing Moves 4–6, never drop hedges/comparators that turn subgroup or associative results into exclusive or causal claims (e.g. keep held-out predictive null alongside variance partitioning; separate endpoint drop from fitted midpoint; never inflate non-independent contrasts into `"independent replications"`).
+- **Anti-bloat & anti-inflation check:** Cut `"In this study, we..."` / `"This paper presents..."`. Keep Moves 1–2 under 40% of total words so Moves 4–6 get >50% of the budget. Obey the Shared 8-Point Contract (`../editorial_protocol.md` §3): while compressing Moves 4–6, never drop hedges, baselines, or null/held-out bounds that turn subgroup or associative results into exclusive, causal, or independent-replication claims.
 
 ## 3. Unheaded *Nature* Intro (`has_unheaded_intro: true`)
 When `manifest.json` flags `has_unheaded_intro: true` (`01_abstract.md` holds ¶1 Summary Paragraph followed immediately by ¶2–¶4 unheaded Introduction):

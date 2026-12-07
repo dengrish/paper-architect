@@ -95,7 +95,7 @@ jobs:
               draft.write_text(
                   "# Study α–β\n\n## Results\n\n### Core\n\n"
                   "First paragraph score ρ = 0.91 (−0.84, P = 10⁻¹²) [2] and [1].\n\n"
-                  "Second core paragraph confirms robustness across cohorts (n = 48) [1].\n\n"
+                  "Second core paragraph confirms robustness across cohorts (n = 48; Note S2 and Note S1) [1].\n\n"
                   "Third tangent paragraph with sensitivity 0.77 (n = 12) [1].\n\n"
                   "## Figure Legends\n\n" + leg280 +
                   "\n## References\n\n1. A.\n2. B.\n",
@@ -104,7 +104,7 @@ jobs:
               draft_new.write_text(
                   "# Study α–β\n\n## Results\n\n### Core\n\n"
                   "First paragraph score ρ = 0.92 (−0.84, P = 10⁻¹²) [2] and [1].\n\n"
-                  "Second core paragraph confirms robustness across cohorts (n = 48) [1].\n\n"
+                  "Second core paragraph confirms robustness across cohorts (n = 48; Note S2 and Note S1) [1].\n\n"
                   "Third tangent paragraph with sensitivity 0.77 (n = 12) [1].\n\n"
                   "## Figure Legends\n\n" + leg280 +
                   "\n## References\n\n1. A.\n2. B.\n",
@@ -124,9 +124,9 @@ jobs:
                   [sys.executable, str(sdir / "manifest_ops.py"), "split-section", "--run-dir", str(run_dir), "--id", "results_01", "--new-id", "results_01b", "--heading", "Split α–β", "--after-paragraph", "1"],
                   [sys.executable, str(sdir / "manifest_ops.py"), "merge-sections", "--run-dir", str(run_dir), "--into", "results_01", "--from", "results_01b", "--keep-subheadings"],
                   [sys.executable, str(sdir / "assemble_manuscript.py"), "--run-dir", str(run_dir)],
-                  [sys.executable, str(sdir / "renumber_manuscript.py"), "--draft", str(draft), "--allow-no-supp-file", "--renumber-citations", "--dry-run"],
+                  [sys.executable, str(sdir / "renumber_manuscript.py"), "--draft", str(draft), "--allow-no-supp-file", "--renumber-citations", "--renumber-supp-notes", "--dry-run"],
                   [sys.executable, str(sdir / "passport.py"), "status", "--run-dir", str(run_dir)],
-                  [sys.executable, str(sdir / "audit_numbers.py"), "--show-all", "--old", str(draft), "--new", str(draft_new), "--figure-spec", str(figspec), "--ic-resolutions", str(ic), "--numbers-registry", str(reg)],
+                  [sys.executable, str(sdir / "audit_numbers.py"), "--show-all", "--strict-architect", "--old", str(draft), "--new", str(draft_new), "--figure-spec", str(figspec), "--ic-resolutions", str(ic), "--numbers-registry", str(reg)],
                   [sys.executable, str(sdir / "check_integrity.py"), "--preflight", "--show-all", "--new", str(draft)],
                   [sys.executable, str(sdir / "check_integrity.py"), "--word-diff", "--old", str(draft), "--new", str(draft_new)],
                   [sys.executable, str(sdir / "check_integrity.py"), "--show-all", "--old", str(draft), "--new", str(draft)],

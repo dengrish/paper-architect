@@ -51,7 +51,6 @@ _ACR_SKIP_SHORT = frozenset({
     "OR", "ID", "NO", "IN", "AT", "US", "AM", "PM", "IS", "IT", "AS", "TO",
     "OF", "ON", "BY", "AI", "ML", "DNA", "RNA", "GC", "TM", "3D", "SE", "SD", "CI",
 })
-_STRUCTURAL_PLACEHOLDER_RE = re.compile(r"\{\{\s*(?:compfig|fig|figure|table)\s*:[^}\n]*\}\}", re.IGNORECASE)
 
 
 def _ledger_lock(run_dir: Path, exclusive: bool):
@@ -122,8 +121,7 @@ def _validate_transfer_endpoints(
     return None
 
 
-def _build_file_pool(file_path: Path, is_archive: bool = False) -> tuple[Counter, Counter, dict, Counter]:
-    txt = ps.read_utf8_exact(file_path)
+def _build_text_pool(txt: str, is_archive: bool = False) -> tuple[Counter, Counter, dict, Counter]:
     if is_archive:
         txt = an._ARCHIVE_DATE_META_RE.sub(" ", txt)
     by_tok = an.extract_numbers_with_context(txt)
@@ -134,6 +132,10 @@ def _build_file_pool(file_path: Path, is_archive: bool = False) -> tuple[Counter
     rounding_idx = an.build_supp_rounding_index(set(exact_cnt.keys()))
     tpl_cnt = ci.extract_template_tokens(txt)
     return exact_cnt, relaxed_cnt, rounding_idx, tpl_cnt
+
+
+def _build_file_pool(file_path: Path, is_archive: bool = False) -> tuple[Counter, Counter, dict, Counter]:
+    return _build_text_pool(ps.read_utf8_exact(file_path), is_archive=is_archive)
 
 
 def _missing_tpl_tokens(req_tpl: dict[str, int], have_tpl: Counter) -> list[str]:
@@ -502,9 +504,9 @@ def _parse_body_paragraphs(norm_text: str) -> list[tuple[int, int, str]]:
             is_non_prose = (
                 not s_blk
                 or bool(ci._HR_RE.match(s_blk))
-                or bool(re.fullmatch(r"<!--[\s\S]*?-->", s_blk))
+                or ps.is_only_html_comments(s_blk)
                 or s_blk.startswith(("![", "|", ">"))
-                or bool(_STRUCTURAL_PLACEHOLDER_RE.fullmatch(s_blk))
+                or bool(ps.STRUCTURAL_PLACEHOLDER_RE.fullmatch(s_blk))
                 or bool(ps.INLINE_CAPTION_LINE_RE.match(s_blk))
             )
             if not is_non_prose:
@@ -625,7 +627,7 @@ def _extract_citations_safe(text: str, ref_def_tail: str = "") -> list[int]:
 def _strip_inline_caption_paragraphs(text: str) -> str:
     """Mask entire blank-line-delimited inline caption paragraphs, inline images, and `{{compfig:...}}` macros."""
     work = ci.MD_IMAGE_RE.sub(" ", text)
-    work = _STRUCTURAL_PLACEHOLDER_RE.sub(" ", work)
+    work = ps.STRUCTURAL_PLACEHOLDER_RE.sub(" ", work)
     kept: list[str] = []
     in_caption = False
     for ln in work.splitlines(keepends=True):
@@ -635,6 +637,10 @@ def _strip_inline_caption_paragraphs(text: str) -> str:
             kept.append(ln)
             continue
         if in_caption:
+            if s.startswith("#") or ci._HR_RE.match(s):
+                in_caption = False
+                kept.append(ln)
+                continue
             kept.append("\n" if ln.endswith("\n") else "")
             continue
         if ps.INLINE_CAPTION_LINE_RE.match(s):
@@ -838,13 +844,7 @@ def demote_paragraph(
         if ep_err:
             return False, None, [f"ERROR: {ep_err}"]
 
-        src_meta = sec_by_id[source_section]
-        if src_meta.get("editable") is False:
-            return False, None, [
-                f"ERROR: source section '{source_section}' is read-only (editable=False) and cannot be demoted from."
-            ]
-
-        src_path = run_dir / src_meta["file"]
+        src_path = run_dir / sec_by_id[source_section]["file"]
         if not src_path.is_file():
             return False, None, [f"ERROR: source section file missing on disk: {src_path}"]
 
@@ -1034,10 +1034,12 @@ def execute_demotion(run_dir: Path, tid: str, agent: str) -> tuple[bool, list[st
         if not ok:
             return False, [f"ERROR: cannot execute demotion '{tid}' on '{src_sec}': {reason}"]
 
-        ps.atomic_write_bytes(src_path, updated_text.encode("utf-8"))
         rec["sent_by"] = agent
         rec["sent_at"] = ps.now_iso()
-        save_ledger(run_dir, ledger)
+        ps.atomic_write_batch([
+            (src_path, updated_text.encode("utf-8")),
+            (run_dir / "transfer_ledger.json", ps.encode_json(ledger)),
+        ])
 
     w_cnt = (rec.get("ripples") or {}).get("word_count")
     if w_cnt is None:
@@ -1307,7 +1309,11 @@ def main() -> int:
         return 0 if ok else 1
 
     if args.cmd == "settle-unchanged":
-        settled, pending_w2 = settle_unchanged_transfers(run_dir)
+        try:
+            settled, pending_w2 = settle_unchanged_transfers(run_dir)
+        except FileNotFoundError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         for m in settled:
             print(m)
         if not settled:

@@ -164,7 +164,9 @@ _HYPHEN_SAFE_UNIT_ALT = rf"(?:{_HYPHEN_SAFE_SIMPLE_UNIT}(?:/{_DENOM_UNIT})?|{_SI
 # NEVER distribute `e`-notation (`0.842 ± 1e-3`, `0.05–1e-5`, `1.0 - 1e-5`), which binds tightly to its own mantissa.
 _SCI_EXP_TAIL = rf"\s*[×xX]\s*10\^[-+]?\d+{_UNIT_ALT}?"
 _RANGE_OR_PM_SCI_EXP_RE = re.compile(
-    rf"{_NUM_LB}((?:[-+])?{_UNSIGNED_NUM})\s*(?:([–]|\bto\b)\s*((?:[-+])?{_UNSIGNED_NUM})|([-±])\s*({_UNSIGNED_NUM}))({_SCI_EXP_TAIL})"
+    rf"{_NUM_LB}((?:[-+])?{_UNSIGNED_NUM})"
+    rf"(?:(?:\s*([–])\s*|\s+(\bto\b)\s+)((?:[-+])?{_UNSIGNED_NUM})|(?:(-)|\s*(±)\s*)({_UNSIGNED_NUM}))"
+    rf"({_SCI_EXP_TAIL})"
     r"(?!(?:[A-Za-z0-9µ]|\.\d|\^[-+]?\d|_{1,2}[A-Za-z0-9]))"
 )
 _PM_FOLD_RE = re.compile(
@@ -234,48 +236,29 @@ def _is_non_mult_fold_context(text: str, end_pos: int) -> bool:
 
 def _propagate_range_units(text: str) -> str:
     """Propagate shared trailing exponents (`× 10^-5`), `-fold`, or attached units (`%`, `×`, `kb`) across ranges & `±`."""
+    def _has_hyphen_id_prefix(m: re.Match) -> bool:
+        return bool(_HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]))
+
     def _has_non_range_to_prefix(m: re.Match) -> bool:
         return bool(_NON_RANGE_TO_PREFIX_RE.search(m.string[max(0, m.start() - 32):m.start()]))
 
     def _sub_sci_exp(m: re.Match) -> str:
-        if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]):
+        if _has_hyphen_id_prefix(m) or (m.group(3) and _has_non_range_to_prefix(m)):
             return m.group(0)
-        sep_raw = m.group(2) or m.group(4)
-        rhs = m.group(3) if m.group(2) is not None else m.group(5)
-        tail = m.group(6)
-        if sep_raw == "to" and _has_non_range_to_prefix(m):
-            return m.group(0)
-        sep = " ± " if sep_raw == "±" else " "
+        rhs = m.group(4) if m.group(4) is not None else m.group(7)
+        tail = m.group(8)
+        sep = " ± " if m.group(6) else " "
         return f"{m.group(1)}{tail}{sep}{rhs}{tail}"
 
-    def _sub_fold(m: re.Match) -> str:
-        if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]):
+    def _sub_fold(m: re.Match, check_to: bool = False, split_non_mult: bool = False) -> str:
+        if _has_hyphen_id_prefix(m) or (check_to and _has_non_range_to_prefix(m)):
             return m.group(0)
         if _is_non_mult_fold_context(m.string, m.end()):
-            return m.group(0)
+            return f"{m.group(1)} {m.group(2)}-fold" if split_non_mult else m.group(0)
         return f"{m.group(1)}× {m.group(2)}×"
 
-    def _sub_fold_hyphen(m: re.Match) -> str:
-        if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]):
-            return m.group(0)
-        if _is_non_mult_fold_context(m.string, m.end()):
-            return f"{m.group(1)} {m.group(2)}-fold"
-        return f"{m.group(1)}× {m.group(2)}×"
-
-    def _sub_fold_to(m: re.Match) -> str:
-        if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]) or _has_non_range_to_prefix(m):
-            return m.group(0)
-        if _is_non_mult_fold_context(m.string, m.end()):
-            return m.group(0)
-        return f"{m.group(1)}× {m.group(2)}×"
-
-    def _sub_unit(m: re.Match) -> str:
-        if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]):
-            return m.group(0)
-        return f"{m.group(1)}{m.group(3)} {m.group(2)}{m.group(3)}"
-
-    def _sub_unit_to(m: re.Match) -> str:
-        if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]) or _has_non_range_to_prefix(m):
+    def _sub_unit(m: re.Match, check_to: bool = False) -> str:
+        if _has_hyphen_id_prefix(m) or (check_to and _has_non_range_to_prefix(m)):
             return m.group(0)
         return f"{m.group(1)}{m.group(3)} {m.group(2)}{m.group(3)}"
 
@@ -290,10 +273,10 @@ def _propagate_range_units(text: str) -> str:
     t = _PM_FOLD_RE.sub(_sub_fold, t)
     t = _PM_UNIT_RE.sub(_sub_unit, t)
     t = _RANGE_FOLD_ENDASH_RE.sub(_sub_fold, t)
-    t = _RANGE_FOLD_TO_RE.sub(_sub_fold_to, t)
-    t = _RANGE_FOLD_HYPHEN_RE.sub(_sub_fold_hyphen, t)
+    t = _RANGE_FOLD_TO_RE.sub(lambda m: _sub_fold(m, check_to=True), t)
+    t = _RANGE_FOLD_HYPHEN_RE.sub(lambda m: _sub_fold(m, split_non_mult=True), t)
     t = _RANGE_UNIT_ENDASH_RE.sub(_sub_unit, t)
-    t = _RANGE_UNIT_TO_RE.sub(_sub_unit_to, t)
+    t = _RANGE_UNIT_TO_RE.sub(lambda m: _sub_unit(m, check_to=True), t)
     t = _RANGE_UNIT_HYPHEN_RE.sub(_sub_unit, t)
     return t
 
@@ -330,7 +313,7 @@ def preprocess_for_numbers(text: str) -> str:
     t = TEN_UNICODE_EXP_RE.sub(lambda m: "10^" + m.group(1).translate(SUP_EXP_TRANS), t)
     # Keep `%`, `×`, and `-fold` attached to numerals when placed immediately outside closing math/emphasis/code/LaTeX braces
     # (`$45.2$%`, `**45.2**%`, `\textbf{45.2}\%`, `` `17.1`-fold ``, `**3.4**-fold`, `` `17.1`× ``, `` `45.2`% ``, `$10–20$%`, `*10*–*20*%`)
-    t = re.sub(r"(?<=\d)(\$|\*{1,3}|_{1,3}|`|</(?:b|strong|i|em|code)>|\})(%|×)", r"\2\1", t)
+    t = re.sub(r"(?<=\d)(\$|\*{1,3}|_{1,3}|`|</(?:b|strong|i|em|code)>|\})(%|×(?!\s*10\^))", r"\2\1", t)
     t = re.sub(
         r"(?<=\d)(\$|\*{1,3}|_{1,3}|`|</(?:b|strong|i|em|code)>)-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
         r"-fold\1",
@@ -343,7 +326,7 @@ def preprocess_for_numbers(text: str) -> str:
         return f"{m.group(1)}{m.group(4)}{m.group(2)}–{m.group(2)}{m.group(3)}{m.group(4)}"
 
     t = re.sub(
-        rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})(\$|\*{{1,3}}|_{{1,3}}|`)\s*[–\-]\s*\2({_SCI_NUM_SIGNED})(%|×|-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z]))",
+        rf"(?<![A-Za-z0-9.\^])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})(\$|\*{{1,3}}|_{{1,3}}|`)(?:[ \t]*–[ \t]*|-)\2({_SCI_NUM_SIGNED})(%|×|-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z]))",
         _sub_styled_range,
         t,
         flags=re.IGNORECASE,
@@ -598,7 +581,8 @@ def _extract_numbers_and_windows(
             start = max(0, m.start() - 35)
             end = min(len(line), m.end() + 35)
             ctxs.setdefault(norm, []).append(line[start:end].strip())
-            wins.setdefault(norm, []).append(_word_window_in_lines(lines, idx, m.start(), m.end(), radius=word_radius))
+            if word_radius > 0:
+                wins.setdefault(norm, []).append(_word_window_in_lines(lines, idx, m.start(), m.end(), radius=word_radius))
     return ctxs, wins, lines
 
 
@@ -615,15 +599,6 @@ def _extract_files_numbers_and_windows(
         for tok, w_list in wins.items():
             merged_wins.setdefault(tok, []).extend(w_list)
     return merged_ctxs, merged_wins
-
-
-def extract_numbers_with_windows(text: str, word_radius: int = 10) -> dict[str, list[str]]:
-    """Extract normalized numeric tokens mapped to their surrounding ±`word_radius`-word windows."""
-    return _extract_numbers_and_windows(text, word_radius=word_radius)[1]
-
-
-def extract_windows_from_files(texts: list[str], word_radius: int = 10) -> dict[str, list[str]]:
-    return _extract_files_numbers_and_windows(texts, word_radius=word_radius)[1]
 
 
 def _normalize_ic_scalar(raw_val: object) -> str:
@@ -664,6 +639,17 @@ def _lookup_registry_key(registry: object, key: str) -> tuple[bool, object]:
     return False, None
 
 
+def _add_pct_scaled(toks: set[str], num_str: str) -> None:
+    try:
+        d = Decimal(num_str)
+        if abs(d) <= 1:
+            pct = normalize_token(str((d * Decimal(100)).normalize()))
+            if pct:
+                toks.add(f"{pct}%")
+    except DecimalException:
+        pass
+
+
 def _collect_registry_tokens(val: object) -> set[str]:
     """Collect normalized numeric tokens (and percentage-scaled forms) from a registry JSON leaf or subtree."""
     toks: set[str] = set()
@@ -674,21 +660,17 @@ def _collect_registry_tokens(val: object) -> set[str]:
         n = normalize_token(s)
         if n:
             toks.add(n)
-            try:
-                d = Decimal(s)
-                if abs(d) <= 1:
-                    pct = normalize_token(str((d * Decimal(100)).normalize()))
-                    if pct:
-                        toks.add(f"{pct}%")
-            except DecimalException:
-                pass
+            _add_pct_scaled(toks, s)
         return toks
     if isinstance(val, str):
         for t in extract_numbers_with_context(val):
             toks.add(t)
         nt = normalize_token(val.strip())
-        if nt and re.fullmatch(r"[-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?.*", nt):
+        if nt and parse_decimal_for_rounding(nt) is not None:
             toks.add(nt)
+            num_s, unit = split_unit(nt)
+            if num_s and not unit:
+                _add_pct_scaled(toks, num_s)
         return toks
     if isinstance(val, dict):
         for v in val.values():
@@ -1050,10 +1032,6 @@ def extract_numbers_with_context(text: str) -> dict[str, list[str]]:
     return _extract_numbers_and_windows(text, word_radius=0)[0]
 
 
-def extract_numbers_from_files(texts: list[str]) -> dict[str, list[str]]:
-    return _extract_files_numbers_and_windows(texts, word_radius=0)[0]
-
-
 def iter_paragraphs(text: str, body_only: bool = False) -> list[str]:
     """Paragraph extractor delegated directly to sibling `check_integrity.iter_paragraphs` (zero drift)."""
     return [para for _, para in ci.iter_paragraphs(text, body_only=body_only)]
@@ -1220,12 +1198,6 @@ def main() -> int:
     old_archive_rk_wins = _build_rk_windows(old_archive_wins)
     figspec_rk_wins = _build_rk_windows(figspec_wins)
 
-    old_relaxed = {relaxed_key(k) for k in old_nums}
-    new_relaxed = {relaxed_key(k) for k in new_nums}
-    supp_relaxed = {relaxed_key(k) for k in supp_nums}
-    archive_relaxed = {relaxed_key(k) for k in archive_nums}
-    old_archive_relaxed = {relaxed_key(k) for k in old_archive_nums} if old_archive_nums is not None else set()
-    figspec_relaxed = {relaxed_key(k) for k in figspec_nums}
     supp_rk_counts, supp_rk_ctxs = _build_rk_index(supp_nums)
     archive_rk_counts, archive_rk_ctxs = _build_rk_index(archive_nums)
     old_archive_rk_counts, old_archive_rk_ctxs = (
@@ -1253,6 +1225,13 @@ def main() -> int:
     new_by_rk: dict[str, list[str]] = {}
     for nt in new_nums:
         new_by_rk.setdefault(relaxed_key(nt), []).append(nt)
+    old_relaxed = set(old_by_rk)
+    new_relaxed = set(new_by_rk)
+    supp_relaxed = set(supp_rk_counts)
+    old_supp_relaxed = set(old_supp_rk_counts) if old_supp_rk_counts is not None else set()
+    archive_relaxed = set(archive_rk_counts)
+    old_archive_relaxed = set(old_archive_rk_counts) if old_archive_rk_counts is not None else set()
+    figspec_relaxed = set(figspec_rk_counts)
     # Catch BOTH full (`0.50 -> 0.5`) and partial (`2x 0.50 -> 1x 0.50 + 1x 0.5`) significant-figure shifts
     for rk in sorted(set(old_by_rk) & set(new_by_rk)):
         old_psigs: Counter[tuple[int, int]] = Counter()
@@ -1282,7 +1261,7 @@ def main() -> int:
                     "new_count": new_psigs.get(ps, 0),
                     "context": old_nums[rep_tok][0],
                 }
-                if any((rep_tok, nt) in ic_exact_pairs for nt in inc_toks):
+                if any((ot, nt) in ic_exact_pairs for ot in old_psig_toks[ps] for nt in inc_toks):
                     sf_item["ic_resolved"] = True
                 sigfig_changes.append(sf_item)
 
@@ -1417,60 +1396,54 @@ def main() -> int:
             if pool_name is None:
                 pool_name, matched_tok_name, matched_w, matched_ctx_disp = p_name, m_tok, m_w, m_ctx
 
-        if old_supp_nums is not None:
-            in_old_ex = tok in old_supp_nums or (old_supp_rk_counts is not None and rk in old_supp_rk_counts)
-            old_hp = [] if (in_old_ex or not old_supp_round_index) else find_higher_precision_supp_matches(tok, old_supp_round_index)
-            if in_old_ex or old_hp:
-                item["in_supp"] = True
-                item["from_old_supp"] = True
-                if in_old_ex:
-                    item["supp_contexts"] = old_supp_rk_ctxs.get(rk, [])[:2]
-                    _set_collision_target("old_supp", tok, old_supp_rk_wins.get(rk, []), (item["supp_contexts"] or [""])[0])
-                else:
-                    item["supp_higher_match"] = old_hp[0]
-                    item["supp_higher_matches"] = old_hp
-                    item["supp_contexts"] = [old_supp_nums[m][0] for m in old_hp[:2] if m in old_supp_nums]
-                    _set_collision_target("old_supp", old_hp[0], [w for m in old_hp for w in old_supp_wins.get(m, [])], (item["supp_contexts"] or [""])[0])
-        else:
-            in_s_ex = bool(supp_nums) and (tok in supp_nums or rk in supp_relaxed)
-            s_hp = [] if (in_s_ex or not supp_round_index) else find_higher_precision_supp_matches(tok, supp_round_index)
-            if in_s_ex or s_hp:
-                item["in_supp"] = True
-                if in_s_ex:
-                    item["supp_contexts"] = supp_rk_ctxs.get(rk, [])[:2]
-                    _set_collision_target("supp", tok, supp_rk_wins.get(rk, []), (item["supp_contexts"] or [""])[0])
-                else:
-                    item["supp_higher_match"] = s_hp[0]
-                    item["supp_higher_matches"] = s_hp
-                    item["supp_contexts"] = [supp_nums[m][0] for m in s_hp[:2] if m in supp_nums]
-                    _set_collision_target("supp", s_hp[0], [w for m in s_hp for w in supp_wins.get(m, [])], (item["supp_contexts"] or [""])[0])
-
-        if not item["in_supp"] and old_archive_nums is not None:
-            a_ex = tok in old_archive_nums or rk in old_archive_relaxed
-            a_hp = [] if (a_ex or not old_archive_round_index) else find_higher_precision_supp_matches(tok, old_archive_round_index)
-            if a_ex or a_hp:
-                item["from_old_archive"] = True
-                if a_ex:
-                    item["archive_contexts"] = old_archive_rk_ctxs.get(rk, [])[:2]
-                    _set_collision_target("old_archive", tok, old_archive_rk_wins.get(rk, []), (item["archive_contexts"] or [""])[0])
-                else:
-                    item["archive_higher_match"] = a_hp[0]
-                    item["archive_higher_matches"] = a_hp
-                    item["archive_contexts"] = [old_archive_nums[m][0] for m in a_hp[:2] if m in old_archive_nums]
-                    _set_collision_target("old_archive", a_hp[0], [w for m in a_hp for w in old_archive_wins.get(m, [])], (item["archive_contexts"] or [""])[0])
-
-        in_fs_ex = bool(figspec_nums) and (tok in figspec_nums or rk in figspec_relaxed)
-        fs_hp = [] if (in_fs_ex or not figspec_round_index) else find_higher_precision_supp_matches(tok, figspec_round_index)
-        if in_fs_ex or fs_hp:
-            item["in_figure_spec"] = True
-            if in_fs_ex:
-                item["figure_spec_contexts"] = figspec_rk_ctxs.get(rk, [])[:2]
-                _set_collision_target("figure_spec", tok, figspec_rk_wins.get(rk, []), (item["figure_spec_contexts"] or [""])[0])
+        def _match_added_pool(
+            p_name: str,
+            p_nums: dict[str, list[str]],
+            p_relaxed: set[str],
+            p_rk_ctxs: dict[str, list[str]],
+            p_rk_wins: dict[str, list[str]],
+            p_wins: dict[str, list[str]],
+            p_round_idx: dict[tuple[bool, str], list[tuple[str, Decimal, int]]],
+            kpref: str,
+            flags: tuple[str, ...],
+        ) -> bool:
+            in_ex = bool(p_nums) and (tok in p_nums or rk in p_relaxed)
+            hp = [] if (in_ex or not p_round_idx) else find_higher_precision_supp_matches(tok, p_round_idx)
+            if not (in_ex or hp):
+                return False
+            for fl in flags:
+                item[fl] = True
+            if in_ex:
+                ctxs_p = p_rk_ctxs.get(rk, [])[:2]
+                item[f"{kpref}_contexts"] = ctxs_p
+                _set_collision_target(p_name, tok, p_rk_wins.get(rk, []), (ctxs_p or [""])[0])
             else:
-                item["figure_spec_higher_match"] = fs_hp[0]
-                item["figure_spec_higher_matches"] = fs_hp
-                item["figure_spec_contexts"] = [figspec_nums[m][0] for m in fs_hp[:2] if m in figspec_nums]
-                _set_collision_target("figure_spec", fs_hp[0], [w for m in fs_hp for w in figspec_wins.get(m, [])], (item["figure_spec_contexts"] or [""])[0])
+                item[f"{kpref}_higher_match"] = hp[0]
+                item[f"{kpref}_higher_matches"] = hp
+                ctxs_p = [p_nums[m][0] for m in hp[:2] if m in p_nums]
+                item[f"{kpref}_contexts"] = ctxs_p
+                _set_collision_target(p_name, hp[0], [w for m in hp for w in p_wins.get(m, [])], (ctxs_p or [""])[0])
+            return True
+
+        if old_supp_nums is not None:
+            _match_added_pool(
+                "old_supp", old_supp_nums, old_supp_relaxed, old_supp_rk_ctxs, old_supp_rk_wins,
+                old_supp_wins, old_supp_round_index, "supp", ("in_supp", "from_old_supp"),
+            )
+        else:
+            _match_added_pool(
+                "supp", supp_nums, supp_relaxed, supp_rk_ctxs, supp_rk_wins,
+                supp_wins, supp_round_index, "supp", ("in_supp",),
+            )
+        if not item["in_supp"] and old_archive_nums is not None:
+            _match_added_pool(
+                "old_archive", old_archive_nums, old_archive_relaxed, old_archive_rk_ctxs, old_archive_rk_wins,
+                old_archive_wins, old_archive_round_index, "archive", ("from_old_archive",),
+            )
+        _match_added_pool(
+            "figure_spec", figspec_nums, figspec_relaxed, figspec_rk_ctxs, figspec_rk_wins,
+            figspec_wins, figspec_round_index, "figure_spec", ("in_figure_spec",),
+        )
 
         if not (item["in_supp"] or item.get("from_old_archive") or item["in_figure_spec"]) and old_draft_round_index:
             d_hp = find_higher_precision_supp_matches(tok, old_draft_round_index)
@@ -1676,20 +1649,15 @@ def main() -> int:
             if item.get("ic_resolved"):
                 vtag = "registry-verified" if item.get("ic_registry_verified") else "unverified"
                 tag = f" [IC resolved: {item['ic_resolution_id']}, {item['ic_registry_key']}, {vtag}]"
-            elif item.get("supp_higher_match"):
-                tag = f" [{src} (higher: {item['supp_higher_match']})]"
             elif item.get("in_supp"):
-                tag = f" [{src}]"
+                hi = item.get("supp_higher_match")
+                tag = f" [{src} (higher: {hi})]" if hi else f" [{src}]"
             elif item.get("from_old_archive"):
-                if item.get("archive_higher_match"):
-                    tag = f" [restored from old archive (higher: {item['archive_higher_match']})]"
-                else:
-                    tag = " [restored from old archive]"
+                hi = item.get("archive_higher_match")
+                tag = f" [restored from old archive (higher: {hi})]" if hi else " [restored from old archive]"
             elif item.get("in_figure_spec"):
-                if item.get("figure_spec_higher_match"):
-                    tag = f" [in figure spec (higher: {item['figure_spec_higher_match']})]"
-                else:
-                    tag = " [in figure spec]"
+                hi = item.get("figure_spec_higher_match")
+                tag = f" [in figure spec (higher: {hi})]" if hi else " [in figure spec]"
             elif item.get("draft_higher_match"):
                 tag = f" [rounded from draft (higher: {item['draft_higher_match']})]"
             else:
@@ -1697,15 +1665,12 @@ def main() -> int:
             if item.get("lexical_overlap_warning"):
                 tag += " [COLLISION WARN: 0 lexical overlap]"
             print(f"    + {item['token']:14s}{tag} | ...{item['context']}...")
-            if args.show_all and item.get("supp_contexts"):
-                for sc in item["supp_contexts"][:2]:
-                    print(f"      {'':14s}   supp: ...{sc}...")
-            elif args.show_all and item.get("archive_contexts"):
-                for ac in item["archive_contexts"][:2]:
-                    print(f"      {'':14s}   archive: ...{ac}...")
-            elif args.show_all and item.get("figure_spec_contexts"):
-                for fc in item["figure_spec_contexts"][:2]:
-                    print(f"      {'':14s}   figspec: ...{fc}...")
+            if args.show_all:
+                for ck, lbl in (("supp_contexts", "supp"), ("archive_contexts", "archive"), ("figure_spec_contexts", "figspec")):
+                    if item.get(ck):
+                        for sc in item[ck][:2]:
+                            print(f"      {'':14s}   {lbl}: ...{sc}...")
+                        break
         if c["partial_count_drops_count"]:
             limit = None if args.show_all else 25
             shown = c["partial_count_drops"][:limit]

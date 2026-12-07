@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "paper-architect",
   "displayName": "Paper Architect",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "license": "MIT",
   "description": "Two-stage scientific manuscript suite bundling /paper-architect (multi-agent restructuring, Transfer Ledger & lossless density control) and /paper-polish (3-pass zero-number-mutation phrasing & voice polish).",
   "author": {

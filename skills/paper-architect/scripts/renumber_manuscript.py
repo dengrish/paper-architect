@@ -22,7 +22,7 @@ Capabilities & Hard Safety Guards:
      - Asserts 100% citation-to-reference-body bijection before writing atomically.
   2. `--renumber-supp-notes`:
      - Uses `check_integrity.py`'s guarded `XREF_PLURAL_RE`/`XREF_SINGULAR_RE`
-       (never corrupting prose numbers like `"In Supplementary Note 2, 12,400 phages..."`).
+       (never corrupting prose numbers like `"In Supplementary Note 2, 12,400 samples..."`).
      - Supports `Supplementary Note` / `Supp. Note` / optional `S` prefix (`S1`),
        sorted `"and"` lists, H2 & H3 Note headings, deterministic tail IDs for
        unmentioned Notes (zero collisions), and mandatory Note-body bijection
@@ -54,9 +54,6 @@ SUPP_NOTE_HEADING_RE = re.compile(
     r"(?P<prefix>(?i:(?:(?:Supplementary|Supporting|Supp\.?)\s+)?Note\s+))"
     r"(?P<sflag>S?)(?P<num>\d+)\b(?P<rest>.*)$"
 )
-
-
-_detect_eol = ps.detect_eol
 
 
 def _write_utf8_batch(updates: list[tuple[Path, str]]) -> None:
@@ -480,7 +477,7 @@ def _reorder_references_text(
     Reorder reference entries according to `perm` (old_id -> new_id).
     Returns: (ok, new_refs_text, new_ref_bodies, full_perm, uncited, error_msg)
     """
-    eol = _detect_eol(refs_text)
+    eol = ps.detect_eol(refs_text)
     preamble, footer, entries, orig_order, duplicates, internal_headings = _parse_reference_entries(refs_text)
     if not entries:
         return False, refs_text, {}, dict(perm), [], "ERROR: failed to parse any numbered reference entries (refusing to desync draft vs references)."
@@ -775,7 +772,7 @@ def _iter_supp_note_xref_matches(
 ) -> list[tuple[int, int, str, str, list[tuple[str, int]]]]:
     """
     Find guarded Supplementary Note / Supp. Note / Note S1 mentions using check_integrity's
-    XREF_PLURAL_RE and XREF_SINGULAR_RE (never matching unrelated trailing numbers like `12,400 phages`).
+    XREF_PLURAL_RE and XREF_SINGULAR_RE (never matching unrelated trailing numbers like `12,400 samples`).
     Returns list of (start, end, prefix_str, nums_spec_str, [(s_flag, num), ...]).
     When `unparsed_out` is provided, records any unparseable Note spans (e.g. lettered `Note 2a`) so callers fail closed.
     """
@@ -976,7 +973,7 @@ def _rewrite_and_reorder_supp_note_blocks(
     """Rewrite Supplementary Note H2/H3 headings & inline mentions, then reorder contiguous Note blocks (preserving leading BOM once)."""
     has_bom = supp_text.startswith("\ufeff")
     work_text = supp_text[1:] if has_bom else supp_text
-    eol = _detect_eol(work_text)
+    eol = ps.detect_eol(work_text)
     double_eol = eol + eol
 
     # First rewrite Supplementary Note headings (including Supporting Note / case variants)
@@ -1161,16 +1158,6 @@ def renumber_supp_notes(
             old_note_bodies[k] = v
             defined_order.append(k)
 
-    # Fail closed if draft cites Notes missing from --supp definitions (e.g. mixed `Note 1` vs `Note S1`!)
-    if old_note_bodies:
-        missing_defs = [f"{k[0]}{k[1]}" for k in first_order if k not in old_note_bodies]
-        if missing_defs:
-            defined_s = ", ".join(f"{k[0]}{k[1]}" for k in defined_order[:10])
-            return False, [
-                f"ERROR: draft cites Supplementary Note(s) not defined in --supp (check missing notes or S-prefix mismatch): "
-                f"missing={missing_defs}; defined=[{defined_s}]."
-            ], {}
-
     # Fail closed on any unparseable/lettered Note cross-refs (e.g. `Supplementary Note 2a`) so they never desync silently!
     if unparsed_notes:
         return False, [
@@ -1183,6 +1170,24 @@ def renumber_supp_notes(
         if supp_unparsed:
             return False, [
                 f"ERROR: {sp.name} contains unparseable/lettered Supplementary Note reference(s): {supp_unparsed[:8]}."
+            ], {}
+
+    # Fail closed if --supp was supplied but 0 H2/H3 Note headings were parsed (preventing silent draft/supp desync!)
+    if uniq_supp_paths and not old_note_bodies and not allow_no_supp_file:
+        return False, [
+            "ERROR: failed to parse any H2/H3 Supplementary Note headings in --supp file(s) "
+            "(refusing to desync draft vs supplement; ensure headings use `##`/`### Supplementary Note N` or `Note SN`, "
+            "or pass --allow-no-supp-file only if intentional)."
+        ], {}
+
+    # Fail closed if draft cites Notes missing from --supp definitions (e.g. mixed `Note 1` vs `Note S1`!)
+    if old_note_bodies:
+        missing_defs = [f"{k[0]}{k[1]}" for k in first_order if k not in old_note_bodies]
+        if missing_defs:
+            defined_s = ", ".join(f"{k[0]}{k[1]}" for k in defined_order[:10])
+            return False, [
+                f"ERROR: draft cites Supplementary Note(s) not defined in --supp (check missing notes or S-prefix mismatch): "
+                f"missing={missing_defs}; defined=[{defined_s}]."
             ], {}
 
     # Preserve S-prefix convention consistently from first_order / defined_order
@@ -1301,6 +1306,16 @@ def main() -> int:
     refs_path = Path(args.refs).resolve() if args.refs else None
     supp_paths = [Path(p).resolve() for p in args.supp]
     archive_paths = [Path(p).resolve() for p in args.archive]
+
+    input_checks: list[tuple[str, Path]] = [("draft", draft_path)]
+    if refs_path is not None:
+        input_checks.append(("refs", refs_path))
+    input_checks.extend(("supplement", p) for p in supp_paths)
+    input_checks.extend(("archive", p) for p in archive_paths)
+    for label, path in input_checks:
+        if not path.is_file():
+            print(f"ERROR: {label} file not found: {path}", file=sys.stderr)
+            return 1
 
     # Compute & validate ALL requested passes in memory BEFORE writing anything atomically!
     combined_writes: dict[Path, str] = {}

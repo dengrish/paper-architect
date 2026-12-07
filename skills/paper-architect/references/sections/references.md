@@ -17,6 +17,6 @@
 - **Venue cap:** Compare unique Main-Text citations against `MASTER_BLUEPRINT.md` §1 and flag overruns or routine citation stacks (`[12–18]`).
 
 ## 3. Computational Biology `[AUTHOR ADVISORY]` Checks (Flag Only)
-- **Uncited named tools & databases:** Named software, models, or databases (`MMseqs2`, `Foldseek`, `CheckV`, `GTDB`, `DefenseFinder`, `AlphaFold`, `ESM`, etc.) lacking any citation.
+- **Uncited named tools & databases:** Named software, models, or databases (`MMseqs2`, `Foldseek`, `DESeq2`, `Scanpy`, `GTDB`, `AlphaFold`, `ESM`, etc.) lacking any citation.
 - **"Telephone Game":** Specific empirical statistics cited solely through a secondary review rather than the primary paper.
 - **Preprints:** `bioRxiv` / `arXiv` / `medRxiv` entries the author should check for peer-reviewed publication.

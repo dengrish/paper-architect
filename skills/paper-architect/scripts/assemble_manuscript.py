@@ -254,8 +254,16 @@ def _clean_word_diff(raw_diff: str, old_label: str, new_label: str) -> str:
     return "\n".join(out_lines)
 
 
-def _python_word_diff(old_text: str, new_text: str, old_label: str, new_label: str) -> str:
-    """Pure-Python difflib word-level fallback emitting git `--word-diff=plain` (`[-...-]` / `{+...+}`) format."""
+def _python_word_diff_core(
+    old_text: str,
+    new_text: str,
+    old_label: str,
+    new_label: str,
+    crop: bool,
+) -> str:
+    """Shared pure-Python difflib word-diff renderer (`crop=True` for compact sentence windows, `crop=False` for full lines)."""
+    if old_text == new_text:
+        return ""
     old_lines = old_text.splitlines()
     new_lines = new_text.splitlines()
     sm_l = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
@@ -263,38 +271,82 @@ def _python_word_diff(old_text: str, new_text: str, old_label: str, new_label: s
     for tag, i1, i2, j1, j2 in sm_l.get_opcodes():
         if tag == "equal":
             continue
-        out.append(f"@@ -{i1 + 1},{i2 - i1} +{j1 + 1},{j2 - j1} @@")
+        hunk_hdr = f"@@ -{i1 + 1},{i2 - i1} +{j1 + 1},{j2 - j1} @@"
+        hunk_body: list[str] = []
         if tag == "delete":
             for ln in old_lines[i1:i2]:
-                out.append(f"[-{ln}-]" if ln else "")
+                if ln:
+                    seg = f"[-{ln}-]"
+                    hunk_body.append(_crop_line_to_spans(seg, [(0, len(seg))]) if crop else seg)
+                elif not crop:
+                    hunk_body.append("")
         elif tag == "insert":
             for ln in new_lines[j1:j2]:
-                out.append(f"{{+{ln}+}}" if ln else "")
+                if ln:
+                    seg = f"{{+{ln}+}}"
+                    hunk_body.append(_crop_line_to_spans(seg, [(0, len(seg))]) if crop else seg)
+                elif not crop:
+                    hunk_body.append("")
         else:
-            old_blk = "\n".join(old_lines[i1:i2])
-            new_blk = "\n".join(new_lines[j1:j2])
-            a_toks = re.findall(r"\S+|\s+", old_blk)
-            b_toks = re.findall(r"\S+|\s+", new_blk)
+            a_toks = re.findall(r"\S+|\s+", "\n".join(old_lines[i1:i2]))
+            b_toks = re.findall(r"\S+|\s+", "\n".join(new_lines[j1:j2]))
             sm_w = difflib.SequenceMatcher(None, a_toks, b_toks, autojunk=False)
-            pieces: list[str] = []
+            cur_parts: list[str] = []
+            cur_len = 0
+            cur_spans: list[tuple[int, int]] = []
+
+            def _flush_line() -> None:
+                nonlocal cur_parts, cur_len, cur_spans
+                if cur_spans or (not crop and cur_parts):
+                    full = "".join(cur_parts)
+                    hunk_body.append(_crop_line_to_spans(full, cur_spans) if crop else full)
+                cur_parts, cur_len, cur_spans = [], 0, []
+
+            def _emit_seg(seg: str, kind: str) -> None:
+                nonlocal cur_parts, cur_len, cur_spans
+                for idx_p, part in enumerate(seg.split("\n")):
+                    if idx_p > 0:
+                        _flush_line()
+                    if part:
+                        if kind == "delete" and part.strip():
+                            tok = f"[-{part}-]"
+                            cur_spans.append((cur_len, cur_len + len(tok)))
+                        elif kind == "insert" and part.strip():
+                            tok = f"{{+{part}+}}"
+                            cur_spans.append((cur_len, cur_len + len(tok)))
+                        else:
+                            tok = part
+                        cur_parts.append(tok)
+                        cur_len += len(tok)
+
             for wt, ai1, ai2, bi1, bi2 in sm_w.get_opcodes():
                 if wt == "equal":
-                    pieces.append("".join(a_toks[ai1:ai2]))
+                    _emit_seg("".join(a_toks[ai1:ai2]), "equal")
                 elif wt == "delete":
-                    del_s = "".join(a_toks[ai1:ai2])
-                    pieces.append(f"[-{del_s}-]" if del_s.strip() else del_s)
+                    _emit_seg("".join(a_toks[ai1:ai2]), "delete")
                 elif wt == "insert":
-                    ins_s = "".join(b_toks[bi1:bi2])
-                    pieces.append(f"{{+{ins_s}+}}" if ins_s.strip() else ins_s)
+                    _emit_seg("".join(b_toks[bi1:bi2]), "insert")
                 else:
                     del_s = "".join(a_toks[ai1:ai2])
                     ins_s = "".join(b_toks[bi1:bi2])
                     if del_s.strip():
-                        pieces.append(f"[-{del_s}-]")
+                        _emit_seg(del_s, "delete")
                     if ins_s.strip():
-                        pieces.append(f"{{+{ins_s}+}}")
-            out.extend("".join(pieces).splitlines())
+                        _emit_seg(ins_s, "insert")
+                    elif not del_s.strip():
+                        _emit_seg(ins_s, "equal")
+            _flush_line()
+        out.append(hunk_hdr)
+        if hunk_body:
+            out.extend(hunk_body)
+        elif crop:
+            out.append("# (whitespace / line-break change only)")
     return "\n".join(out)
+
+
+def _python_word_diff(old_text: str, new_text: str, old_label: str, new_label: str) -> str:
+    """Pure-Python difflib word-level fallback emitting git `--word-diff=plain` (`[-...-]` / `{+...+}`) format."""
+    return _python_word_diff_core(old_text, new_text, old_label, new_label, crop=False)
 
 
 def _crop_line_to_spans(line: str, edit_spans: list[tuple[int, int]], max_pad: int = 220) -> str:
@@ -341,12 +393,6 @@ def _crop_line_to_spans(line: str, edit_spans: list[tuple[int, int]], max_pad: i
     return "  [...]  ".join(parts) if parts else _window_long_diff_line(line)
 
 
-def _crop_line_to_changed_sentences(line: str, max_pad: int = 220) -> str:
-    """Crop a single-line word-diff paragraph down to the sentences enclosing `[-...-]` / `{+...+}` edits."""
-    spans = [(m.start(), m.end()) for m in _WORD_EDIT_RE.finditer(line)]
-    return _crop_line_to_spans(line, spans, max_pad=max_pad)
-
-
 def _render_porcelain_word_diff(raw_porcelain: str, old_label: str, new_label: str) -> str:
     """
     Convert `git diff --word-diff=porcelain` output into compact sentence-cropped `[-...-]` / `{+...+}`
@@ -354,6 +400,8 @@ def _render_porcelain_word_diff(raw_porcelain: str, old_label: str, new_label: s
     """
     out_lines: list[str] = []
     in_hunk = False
+    hunk_hdr: str | None = None
+    hunk_body: list[str] = []
     cur_parts: list[str] = []
     cur_len = 0
     cur_spans: list[tuple[int, int]] = []
@@ -361,11 +409,22 @@ def _render_porcelain_word_diff(raw_porcelain: str, old_label: str, new_label: s
     def flush_cur() -> None:
         nonlocal cur_parts, cur_len, cur_spans
         if cur_spans:
-            full = "".join(cur_parts)
-            out_lines.append(_crop_line_to_spans(full, cur_spans))
+            hunk_body.append(_crop_line_to_spans("".join(cur_parts), cur_spans))
         cur_parts = []
         cur_len = 0
         cur_spans = []
+
+    def flush_hunk() -> None:
+        nonlocal hunk_hdr, hunk_body
+        flush_cur()
+        if hunk_hdr is not None:
+            out_lines.append(hunk_hdr)
+            if hunk_body:
+                out_lines.extend(hunk_body)
+            else:
+                out_lines.append("# (whitespace / line-break change only)")
+        hunk_hdr = None
+        hunk_body = []
 
     for ln in raw_porcelain.splitlines():
         if not in_hunk:
@@ -379,12 +438,12 @@ def _render_porcelain_word_diff(raw_porcelain: str, old_label: str, new_label: s
                 continue
             if ln.startswith("@@ "):
                 in_hunk = True
-                out_lines.append(ln)
+                hunk_hdr = ln
                 continue
             continue
         if ln.startswith("@@ "):
-            flush_cur()
-            out_lines.append(ln)
+            flush_hunk()
+            hunk_hdr = ln
             continue
         if ln == "~":
             flush_cur()
@@ -403,7 +462,7 @@ def _render_porcelain_word_diff(raw_porcelain: str, old_label: str, new_label: s
             cur_spans.append((cur_len, cur_len + len(seg)))
             cur_parts.append(seg)
             cur_len += len(seg)
-    flush_cur()
+    flush_hunk()
     return "\n".join(out_lines)
 
 
@@ -426,66 +485,7 @@ def _compact_word_diff(old_path: Path, new_path: Path, old_label: str, new_label
 
     old_t = ps.read_utf8_exact(old_path, errors="replace") if old_path.is_file() else ""
     new_t = ps.read_utf8_exact(new_path, errors="replace") if new_path.is_file() else ""
-    if old_t == new_t:
-        return ""
-    old_lines = old_t.splitlines()
-    new_lines = new_t.splitlines()
-    sm_l = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
-    out: list[str] = [f"--- {old_label}", f"+++ {new_label}"]
-    for tag, i1, i2, j1, j2 in sm_l.get_opcodes():
-        if tag == "equal":
-            continue
-        out.append(f"@@ -{i1 + 1},{i2 - i1} +{j1 + 1},{j2 - j1} @@")
-        if tag == "delete":
-            for ln in old_lines[i1:i2]:
-                if ln:
-                    seg = f"[-{ln}-]"
-                    out.append(_crop_line_to_spans(seg, [(0, len(seg))]))
-        elif tag == "insert":
-            for ln in new_lines[j1:j2]:
-                if ln:
-                    seg = f"{{+{ln}+}}"
-                    out.append(_crop_line_to_spans(seg, [(0, len(seg))]))
-        else:
-            a_toks = re.findall(r"\S+|\s+", "\n".join(old_lines[i1:i2]))
-            b_toks = re.findall(r"\S+|\s+", "\n".join(new_lines[j1:j2]))
-            sm_w = difflib.SequenceMatcher(None, a_toks, b_toks, autojunk=False)
-            cur_parts: list[str] = []
-            cur_len = 0
-            cur_spans: list[tuple[int, int]] = []
-
-            def _emit_seg(seg: str, is_edit: bool) -> None:
-                nonlocal cur_parts, cur_len, cur_spans
-                for idx_p, part in enumerate(seg.split("\n")):
-                    if idx_p > 0:
-                        if cur_spans:
-                            out.append(_crop_line_to_spans("".join(cur_parts), cur_spans))
-                        cur_parts, cur_len, cur_spans = [], 0, []
-                    if part:
-                        if is_edit:
-                            cur_spans.append((cur_len, cur_len + len(part)))
-                        cur_parts.append(part)
-                        cur_len += len(part)
-
-            for wt, ai1, ai2, bi1, bi2 in sm_w.get_opcodes():
-                if wt == "equal":
-                    _emit_seg("".join(a_toks[ai1:ai2]), False)
-                elif wt == "delete":
-                    del_s = "".join(a_toks[ai1:ai2])
-                    _emit_seg(f"[-{del_s}-]" if del_s.strip() else del_s, bool(del_s.strip()))
-                elif wt == "insert":
-                    ins_s = "".join(b_toks[bi1:bi2])
-                    _emit_seg(f"{{+{ins_s}+}}" if ins_s.strip() else ins_s, bool(ins_s.strip()))
-                else:
-                    del_s = "".join(a_toks[ai1:ai2])
-                    ins_s = "".join(b_toks[bi1:bi2])
-                    if del_s.strip():
-                        _emit_seg(f"[-{del_s}-]", True)
-                    if ins_s.strip():
-                        _emit_seg(f"{{+{ins_s}+}}", True)
-            if cur_spans:
-                out.append(_crop_line_to_spans("".join(cur_parts), cur_spans))
-    return "\n".join(out)
+    return _python_word_diff_core(old_t, new_t, old_label, new_label, crop=True)
 
 
 def _section_lineage_tags(sec: dict) -> str:
@@ -998,10 +998,53 @@ def _canon_fig_key(prefix: str | None, num: str) -> str:
     return f"Fig. {int(num)}"
 
 
-_FIG_HEAD_RE = re.compile(
-    r"^[ \t]{0,3}#{2,4}[ \t]+(?:\*{1,3}|_{1,2})?(?:Main\s+)?(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:|\.|—|–)(?:\*{1,3}|_{1,2})?\s*(.+?)[ \t]*$",
+def _fig_key_sort_key(fkey: str) -> tuple[int, int]:
+    return (0 if fkey.startswith("Fig. ") else 1, int(fkey.rsplit(" ", 1)[-1]))
+
+
+_FIG_HEAD_SYNC_RE = re.compile(
+    r"^(?P<pre>[ \t]{0,3}#{2,4}[ \t]+)(?P<open_emph>\*{1,3}|_{1,2})?"
+    r"(?P<lbl>(?:Main\s+)?(?P<ed>Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(?P<num>\d+)"
+    r"(?P<pre_sep_emph>\*{1,3}|_{1,2})?(?:\s*(?:\||:|\.|—|–)|\s+-\s+))"
+    r"(?P<mid_emph>\*{1,3}|_{1,2})?(?P<sp>\s*)(?P<body>.+?)(?P<close>(?:[ \t]+#+)?[ \t]*)$",
     re.IGNORECASE,
 )
+_FIG_BULLET_SYNC_RE = re.compile(
+    r"^(?P<pre>[ \t]{0,3}[-*+][ \t]+(?P<wrap>\*\*|__)(?:Main\s+)?(?P<ed>Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(?P<num>\d+)\s*(?:\||:|\.|—|–|\s+-\s+)\s*)"
+    r"(?P<body>(?:(?!\*\*|__).)+?(?:\*(?=\*\*)|_(?=__))?)(?P<tail>(?P=wrap).*)$",
+    re.IGNORECASE,
+)
+_FIGSPEC_TRAILING_META_RE = re.compile(r"(\s*\((?:panels?\b|`)[^)]*\)\s*[:.]?\s*)$", re.IGNORECASE)
+
+
+def _unwrap_fig_head_body(
+    mh: re.Match[str],
+    peel_trailing_meta: bool = False,
+) -> tuple[str, str, str, str]:
+    """Return `(body_open_emph, inner_text, body_close_emph, outer_meta_tail)` for a `_FIG_HEAD_SYNC_RE` match."""
+    open_e = mh.group("open_emph") or ""
+    closed_early = bool(mh.group("pre_sep_emph") or mh.group("mid_emph"))
+    body = mh.group("body")
+    outer_meta = ""
+    if peel_trailing_meta:
+        m_outer = _FIGSPEC_TRAILING_META_RE.search(body)
+        if m_outer:
+            body_cand = body[:m_outer.start()]
+            if (not open_e or closed_early) or body_cand.endswith(open_e):
+                outer_meta = m_outer.group(1)
+                body = body_cand
+    if open_e and not closed_early and body.endswith(open_e):
+        return "", body[:-len(open_e)], open_e, outer_meta
+    if not open_e or closed_early:
+        for tok in ("***", "**", "__", "*", "_"):
+            if (
+                body.startswith(tok)
+                and body.endswith(tok)
+                and len(body) > 2 * len(tok)
+                and tok not in body[len(tok):-len(tok)]
+            ):
+                return tok, body[len(tok):-len(tok)], tok, outer_meta
+    return "", body, "", outer_meta
 
 
 def _has_stale_title(haystack: str, old_t: str, new_t: str) -> bool:
@@ -1011,10 +1054,7 @@ def _has_stale_title(haystack: str, old_t: str, new_t: str) -> bool:
     if new_t and new_t in old_t:
         # Shortened title (`new_t` is a substring of `old_t`): presence of `old_t` proves stale text remains.
         return True
-    if new_t and old_t in new_t:
-        # Lengthened title (`old_t` is a substring of `new_t`): check outside existing `new_t` matches.
-        return old_t in haystack.replace(new_t, "")
-    return not (new_t and new_t in haystack)
+    return old_t in (haystack.replace(new_t, "") if new_t else haystack)
 
 
 def _replace_stale_title(line: str, old_t: str, new_t: str) -> str:
@@ -1058,18 +1098,24 @@ def _extract_draft_fig_titles(text: str) -> dict[str, str]:
         re.IGNORECASE,
     )
     for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._fence_toggle):
-        m = bold_wrap_re.match(clean) or bold_split_re.match(clean) or _FIG_HEAD_RE.match(clean)
+        m = bold_wrap_re.match(clean) or bold_split_re.match(clean)
         if m:
             key = _canon_fig_key(m.group(1), m.group(2))
             title = _strip_outer_whole_emph(ps.strip_closing_atx(m.group(3)))
         else:
-            ml = bold_label_re.match(clean)
-            if not ml:
-                continue
-            key = _canon_fig_key(ml.group(1), ml.group(2))
-            rest = ml.group(3).strip()
-            sents = ci.split_sentences(rest)
-            title = sents[0].strip() if sents else rest
+            mh = _FIG_HEAD_SYNC_RE.match(clean)
+            if mh:
+                key = _canon_fig_key(mh.group("ed"), mh.group("num"))
+                _, inner, _, _ = _unwrap_fig_head_body(mh)
+                title = inner.strip()
+            else:
+                ml = bold_label_re.match(clean)
+                if not ml:
+                    continue
+                key = _canon_fig_key(ml.group(1), ml.group(2))
+                rest = ml.group(3).strip()
+                sents = ci.split_sentences(rest)
+                title = sents[0].strip() if sents else rest
         title = re.sub(r"\.\s*$", "", title).strip()
         if key not in titles and title:
             titles[key] = title
@@ -1081,17 +1127,19 @@ def _extract_figspec_titles(text: str) -> dict[str, str]:
     import check_integrity as ci
 
     titles: dict[str, str] = {}
-    bullet_re = re.compile(
-        r"^[ \t]{0,3}[-*+][ \t]+(?:\*\*|__)(?:Main\s+)?(Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(\d+)\s*(?:\||:|\.|—|–|\s+-\s+)\s*((?:(?!\*\*|__).)+?(?:\*(?=\*\*)|_(?=__))?)(?:\*\*|__)(?![*_])",
-        re.IGNORECASE,
-    )
-    trailing_meta_re = re.compile(r"\s*\((?:panels?\b|`)[^)]*\)\s*:?\s*$", re.IGNORECASE)
     for _, _, clean in ps.iter_markdown_lines(text.splitlines(keepends=True), ci._fence_toggle):
-        m = _FIG_HEAD_RE.match(clean) or bullet_re.match(clean)
-        if not m:
-            continue
-        key = _canon_fig_key(m.group(1), m.group(2))
-        raw_t = trailing_meta_re.sub("", _strip_outer_whole_emph(ps.strip_closing_atx(m.group(3)))).rstrip(":.").strip()
+        mh = _FIG_HEAD_SYNC_RE.match(clean)
+        if mh:
+            key = _canon_fig_key(mh.group("ed"), mh.group("num"))
+            _, inner, _, _ = _unwrap_fig_head_body(mh, peel_trailing_meta=True)
+            raw_t = inner.strip()
+        else:
+            mb = _FIG_BULLET_SYNC_RE.match(clean)
+            if not mb:
+                continue
+            key = _canon_fig_key(mb.group("ed"), mb.group("num"))
+            raw_t = _strip_outer_whole_emph(mb.group("body"))
+        raw_t = _FIGSPEC_TRAILING_META_RE.sub("", raw_t.rstrip(":.")).rstrip(":.").strip()
         if key not in titles and raw_t:
             titles[key] = raw_t
     return titles
@@ -1164,7 +1212,7 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
         draft_fig_titles = _extract_draft_fig_titles(asm_txt)
         fs_fig_titles = _extract_figspec_titles(fs_txt)
         mismatched_titles: list[str] = []
-        for fkey in sorted(set(draft_fig_titles) & set(fs_fig_titles), key=lambda k: (0 if k.startswith("Fig. ") else 1, int(k.rsplit(" ", 1)[-1]))):
+        for fkey in sorted(set(draft_fig_titles) & set(fs_fig_titles), key=_fig_key_sort_key):
             if _norm_fig_title(draft_fig_titles[fkey]) != _norm_fig_title(fs_fig_titles[fkey]):
                 mismatched_titles.append(fkey)
         if mismatched_titles:
@@ -1179,20 +1227,6 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
         else:
             notes.append(f"- **`{figspec_p.name}`:** Figure inventory and titles match assembled draft.")
     return notes
-
-
-_FIG_HEAD_SYNC_RE = re.compile(
-    r"^(?P<pre>[ \t]{0,3}#{2,4}[ \t]+)(?P<open_emph>\*{1,3}|_{1,2})?"
-    r"(?P<lbl>(?:Main\s+)?(?P<ed>Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(?P<num>\d+)\s*(?:\||:|\.|—|–|\s+-\s+))"
-    r"(?P<mid_emph>\*{1,3}|_{1,2})?(?P<sp>\s*)(?P<body>.+?)(?P<close>(?:[ \t]+#+)?[ \t]*)$",
-    re.IGNORECASE,
-)
-_FIG_BULLET_SYNC_RE = re.compile(
-    r"^(?P<pre>[ \t]{0,3}[-*+][ \t]+(?P<wrap>\*\*|__)(?:Main\s+)?(?P<ed>Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(?P<num>\d+)\s*(?:\||:|\.|—|–|\s+-\s+)\s*)"
-    r"(?P<body>(?:(?!\*\*|__).)+?(?:\*(?=\*\*)|_(?=__))?)(?P<tail>(?P=wrap).*)$",
-    re.IGNORECASE,
-)
-_FIGSPEC_TRAILING_META_RE = re.compile(r"(\s*\((?:panels?\b|`)[^)]*\)\s*:?\s*)$", re.IGNORECASE)
 
 
 def _collect_unlocked_title_changes(
@@ -1231,10 +1265,7 @@ def _collect_unlocked_title_changes(
     old_figs = _extract_draft_fig_titles(base_txt)
     new_figs = _extract_draft_fig_titles(asm_txt)
     fig_changes: dict[str, tuple[str, str]] = {}
-    for fkey in sorted(
-        set(old_figs) & set(new_figs),
-        key=lambda k: (0 if k.startswith("Fig. ") else 1, int(k.rsplit(" ", 1)[-1])),
-    ):
+    for fkey in sorted(set(old_figs) & set(new_figs), key=_fig_key_sort_key):
         if fkey in locked_fig_keys:
             continue
         if _norm_fig_title(old_figs[fkey]) != _norm_fig_title(new_figs[fkey]):
@@ -1252,7 +1283,7 @@ def _sync_figure_spec_titles(
 
     lines = fs_text.splitlines(keepends=True)
     updated: list[str] = []
-    for idx, raw, clean in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=False):
+    for idx, raw, _clean in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=False):
         eol = "\r\n" if raw.endswith("\r\n") else ("\n" if raw.endswith("\n") else "")
         line_no_eol = raw[:-len(eol)] if eol else raw
         bom = "\ufeff" if (idx == 0 and line_no_eol.startswith("\ufeff")) else ""
@@ -1275,49 +1306,19 @@ def _sync_figure_spec_titles(
             fkey = _canon_fig_key(mh.group("ed"), mh.group("num"))
             if fkey in fig_changes:
                 _, new_t = fig_changes[fkey]
-                open_e = mh.group("open_emph") or ""
-                mid_e = mh.group("mid_emph") or ""
-                body = mh.group("body")
-                end_e = ""
-                inner = body
-                if open_e and not mid_e and body.endswith(open_e):
-                    end_e = open_e
-                    inner = body[:-len(open_e)]
-                elif not open_e and not mid_e:
-                    for w_tok in ("***", "**", "__", "*", "_"):
-                        if (
-                            inner.startswith(w_tok)
-                            and inner.endswith(w_tok)
-                            and len(inner) > 2 * len(w_tok)
-                            and w_tok not in inner[len(w_tok):-len(w_tok)]
-                        ):
-                            open_e_body = w_tok
-                            inner = inner[len(w_tok):-len(w_tok)]
-                            m_meta = _FIGSPEC_TRAILING_META_RE.search(inner)
-                            meta_tail = m_meta.group(1) if m_meta else ""
-                            core = inner[:m_meta.start()] if m_meta else inner
-                            colon_tail = ":" if core.rstrip().endswith(":") else ""
-                            core_clean = core.rstrip(":").strip()
-                            if _norm_fig_title(core_clean) != _norm_fig_title(new_t):
-                                lines[idx] = (
-                                    f"{bom}{mh.group('pre')}{mh.group('lbl')}{mh.group('sp')}"
-                                    f"{open_e_body}{new_t}{colon_tail}{meta_tail}{open_e_body}{mh.group('close')}{eol}"
-                                )
-                                if fkey not in updated:
-                                    updated.append(fkey)
-                            inner = ""
-                            break
-                    if not inner:
-                        continue
+                body_open, inner, body_close, outer_meta = _unwrap_fig_head_body(mh, peel_trailing_meta=True)
                 m_meta = _FIGSPEC_TRAILING_META_RE.search(inner)
                 meta_tail = m_meta.group(1) if m_meta else ""
                 core = inner[:m_meta.start()] if m_meta else inner
-                colon_tail = ":" if core.rstrip().endswith(":") else ""
-                core_clean = core.rstrip(":").strip()
+                core_r = core.rstrip()
+                punct_tail = core_r[-1] if core_r.endswith((":", ".")) else ""
+                core_clean = (core_r[:-1] if punct_tail else core_r).strip()
                 if _norm_fig_title(core_clean) != _norm_fig_title(new_t):
+                    open_e = mh.group("open_emph") or ""
+                    mid_e = mh.group("mid_emph") or ""
                     lines[idx] = (
                         f"{bom}{mh.group('pre')}{open_e}{mh.group('lbl')}{mid_e}{mh.group('sp')}"
-                        f"{new_t}{colon_tail}{meta_tail}{end_e}{mh.group('close')}{eol}"
+                        f"{body_open}{new_t}{punct_tail}{meta_tail}{body_close}{outer_meta}{mh.group('close')}{eol}"
                     )
                     if fkey not in updated:
                         updated.append(fkey)
@@ -1525,7 +1526,10 @@ def stage_verify_shadow(
     `assembled/*` files preserving relative paths so single-study and multi-study (`DOCS/<study>/draft.md`)
     `verify_*.py` scripts check staged outputs safely.
     """
-    manifest = ps.load_json(run_dir / "manifest.json")
+    manifest_p = run_dir / "manifest.json"
+    if not manifest_p.is_file():
+        return False, [f"ERROR: manifest.json not found in {run_dir}"]
+    manifest = ps.load_json(manifest_p)
     draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
     if not draft_src:
         return False, ["ERROR: draft source missing in manifest.json"]
@@ -1668,7 +1672,10 @@ def stage_verify_shadow(
 
 
 def write_audit_hashes(run_dir: Path) -> tuple[bool, list[str]]:
-    manifest = ps.load_json(run_dir / "manifest.json")
+    manifest_p = run_dir / "manifest.json"
+    if not manifest_p.is_file():
+        return False, [f"ERROR: manifest.json not found in {run_dir}"]
+    manifest = ps.load_json(manifest_p)
     hashes: dict[str, str] = {}
     for src in manifest["sources"]:
         asm_path = run_dir / src["assembled_file"]
@@ -2006,7 +2013,10 @@ def apply_staged(
     figure_spec_path: Path | None = None,
     cover_letter_path: Path | None = None,
 ) -> tuple[bool, list[str]]:
-    manifest = ps.load_json(run_dir / "manifest.json")
+    manifest_p = run_dir / "manifest.json"
+    if not manifest_p.is_file():
+        return False, [f"ERROR: manifest.json not found in {run_dir}"]
+    manifest = ps.load_json(manifest_p)
     msgs: list[str] = []
 
     g_ok, g_err = _check_staged_audit_gate(run_dir, manifest, force=force)
@@ -2168,7 +2178,10 @@ def apply_staged(
 
 
 def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
-    manifest = ps.load_json(run_dir / "manifest.json")
+    manifest_p = run_dir / "manifest.json"
+    if not manifest_p.is_file():
+        return False, [f"ERROR: manifest.json not found in {run_dir}"]
+    manifest = ps.load_json(manifest_p)
     g_ok, g_err = _check_staged_audit_gate(run_dir, manifest, force=force)
     if not g_ok:
         return False, [g_err or "ERROR: staged audit check failed"]
@@ -2224,7 +2237,7 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="With --apply-staged / --export-staged / --restore-backup, bypass external modification or audit-hash checks")
     ap.add_argument("--export-staged", default=None, help="Export ALREADY-STAGED assembled/ files to a directory without re-assembling")
     ap.add_argument("--stage-verify-shadow", nargs="?", const="__DEFAULT__", default=None, help="Stage verify_shadow/<study_dir>/ with companions + exact staged assembled/ files (no re-assembly)")
-    ap.add_argument("--shadow-subdir", default=None, help="With --stage-verify-shadow, relative subdirectory path under verify_shadow/ (or custom shadow root) for multi-study verifier layouts (e.g. phage_specificity or docs/phage_specificity)")
+    ap.add_argument("--shadow-subdir", default=None, help="With --stage-verify-shadow, relative subdirectory path under verify_shadow/ (or custom shadow root) for multi-study verifier layouts (e.g. study_a or docs/study_a)")
     ap.add_argument("--sync-companion-titles", action="store_true", help="With --apply-staged, sync changed unlocked manuscript/figure titles into --figure-spec and --cover-letter inside the same backup & rollback envelope, plus run a non-destructive advisory scan of nearby render_figures.py / Source_Data_*.xlsx")
     ap.add_argument("--figure-spec", default=None, help="With --sync-companion-titles, explicit path to FIGURE_SPEC.md (default: manifest figure_spec_path or sibling FIGURE_SPEC.md)")
     ap.add_argument("--cover-letter", default=None, help="With --sync-companion-titles, explicit path to COVER_LETTER.md (default: sibling COVER_LETTER.md)")
@@ -2274,6 +2287,8 @@ def main() -> int:
         ap.error("--shadow-subdir can only be used with --stage-verify-shadow")
     if args.export_staged is not None and not args.export_staged.strip():
         ap.error("--export-staged requires a non-empty directory path")
+    if args.stage_verify_shadow is not None and args.stage_verify_shadow != "__DEFAULT__" and not args.stage_verify_shadow.strip():
+        ap.error("--stage-verify-shadow requires a non-empty directory path when provided")
 
     # Reject mutually incompatible flag combinations that would bypass tamper locks or silently no-op
     if (args.apply_staged or args.export_staged is not None) and args.write_audit_hashes:

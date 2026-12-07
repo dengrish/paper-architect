@@ -70,11 +70,6 @@ FIGSPEC_ED_LINE_RE = re.compile(
     r"^(?:[-*+]\s+(?:\*{1,2})?|#{2,4}\s+(?:\*{1,3}|_{1,2})?|\*{2})(?:Extended\s+Data|ED)\s+(?:Fig(?:ure)?\.?)\s+(\d+)\b",
     re.IGNORECASE,
 )
-INLINE_CAPTION_RE = ps.INLINE_CAPTION_LINE_RE
-TEMPLATE_FIG_LINE_RE = re.compile(
-    r"^\{\{\s*(?:compfig|fig|figure|table)\s*:[^{}\n]+\}\}\s*$",
-    re.IGNORECASE,
-)
 
 
 def slugify(text: str, max_len: int = 36) -> str:
@@ -310,8 +305,9 @@ def _safe_body_density(text: str, role: str) -> dict:
         lines = text.splitlines(keepends=True)
         changed = False
         for idx, raw, s in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=True):
-            if s.startswith("### "):
-                title = ci._clean_heading_text(ps.strip_closing_atx(s[4:]))
+            m_h3 = H3_RE.match(s)
+            if m_h3:
+                title = ci._clean_heading_text(ps.strip_closing_atx(m_h3.group(1)))
                 if ci.NON_BODY_HEADING_RE.match(title):
                     m_raw_h3 = re.match(
                         r"^(?P<pre>(?:(?:(?!<!--).)*?-->[ \t]*)?(?:[ \t]*<!--.*?-->[ \t]*)*###[ \t]+)"
@@ -1113,7 +1109,7 @@ def render_manuscript_map(manifest: dict) -> str:
     unassigned = manifest.get("unassigned_legends", [])
     if unassigned:
         ua_s = ", ".join(f"`{u['id']}` ({u['figure_key']})" for u in unassigned)
-        lines.append(f"- **Unassigned / Orphan Legends (uncited in Results/Intro/Methods):** {ua_s}")
+        lines.append(f"- **Unassigned / Orphan Legends (uncited in Results/Intro/Discussion/Methods):** {ua_s}")
 
     lines.extend(["", "## Core Narrative Previews", ""])
     for s in secs:
@@ -1152,12 +1148,12 @@ def _extract_outline_blocks(text: str) -> list[tuple[str, str]]:
         cur_kind = None
         if not joined:
             return
-        if kind == "para" and (INLINE_CAPTION_RE.match(joined) or TEMPLATE_FIG_LINE_RE.match(joined)):
+        if kind == "para" and (ps.INLINE_CAPTION_LINE_RE.match(joined) or ps.STRUCTURAL_PLACEHOLDER_RE.fullmatch(joined)):
             return
         blocks.append((kind, joined))
 
     prev_idx: int | None = None
-    for idx, raw, s_clean in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=True):
+    for idx, _raw, s_clean in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=True):
         if prev_idx is not None and idx != prev_idx + 1:
             flush()
         prev_idx = idx
@@ -1168,7 +1164,7 @@ def _extract_outline_blocks(text: str) -> list[tuple[str, str]]:
             or ci._HR_RE.match(s)
             or s.startswith("|")
             or s.startswith("![")
-            or TEMPLATE_FIG_LINE_RE.match(s)
+            or ps.STRUCTURAL_PLACEHOLDER_RE.fullmatch(s)
         ):
             flush()
             continue
@@ -1425,9 +1421,6 @@ def main() -> int:
     if refs_path is not None:
         refs_base = base_dir / f"99_{refs_path.name}"
         shutil.copy2(refs_path, refs_base)
-        refs_sec_name = alloc.alloc_file("09_references_ext.md")
-        refs_sec = sec_dir / refs_sec_name
-        shutil.copy2(refs_path, refs_sec)
         sources.append({
             "id": "refs",
             "kind": "references",
@@ -1439,18 +1432,10 @@ def main() -> int:
             "is_new": False,
         })
         refs_text = ps.read_utf8_exact(refs_path)
-        all_sections.append({
-            "id": alloc.alloc_id("references_ext"),
-            "source_id": "refs",
-            "file": f"sections/{refs_sec_name}",
-            "role": "references",
-            "heading": refs_path.name,
-            "start_line": 1,
-            "end_line": len(refs_text.splitlines()),
-            "editable": True,
-            "metrics": section_metrics(refs_text, "references"),
-            "preview": first_prose_preview(refs_text),
-        })
+        _emit_section(
+            all_sections, alloc, sec_dir, "refs", "references_ext", "09_references_ext.md",
+            "references", refs_path.name, 0, len(refs_text.splitlines()), refs_text, editable=True,
+        )
 
     # 3b. Existing Cut/Reserved Findings Archive(s) (non-submitted)
     for a_idx, arch_path in enumerate(archive_paths, start=1):
@@ -1515,8 +1500,8 @@ def main() -> int:
             cs = clean.strip()
             if (
                 re.search(r"!\[[^\]]*(?:Fig|Figure)\b", clean, re.IGNORECASE)
-                or TEMPLATE_FIG_LINE_RE.match(cs)
-                or INLINE_CAPTION_RE.match(cs)
+                or ps.STRUCTURAL_PLACEHOLDER_RE.fullmatch(cs)
+                or ps.INLINE_CAPTION_LINE_RE.match(cs)
             ):
                 inline_figs = True
                 break

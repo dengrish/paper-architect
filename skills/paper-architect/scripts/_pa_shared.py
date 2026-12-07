@@ -70,6 +70,12 @@ INLINE_CAPTION_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Structural figure/table template macros (`{{compfig:...}}`, `{{fig:...}}`, `{{table:...}}`)
+STRUCTURAL_PLACEHOLDER_RE = re.compile(
+    r"\{\{\s*(?:compfig|fig|figure|table)\s*:[^{}\n]+\}\}",
+    re.IGNORECASE,
+)
+
 
 def normalize_ed_xrefs(text: str) -> str:
     """Normalize shorthand `ED Fig.` / `ED Table` to canonical `Extended Data ...`."""
@@ -102,6 +108,10 @@ def is_rel_path(path: Path, parent: Path) -> bool:
         return False
 
 
+def encode_json(data: dict) -> bytes:
+    return (json.dumps(data, indent=2) + "\n").encode("utf-8")
+
+
 def load_json(path: Path) -> dict:
     return json.loads(path.read_bytes().decode("utf-8"))
 
@@ -114,7 +124,7 @@ def save_json_atomic(
 ) -> None:
     atomic_write_bytes(
         path,
-        (json.dumps(data, indent=2) + "\n").encode("utf-8"),
+        encode_json(data),
         preserve_mode=preserve_mode,
         mode=mode,
     )
@@ -319,6 +329,16 @@ def _strip_line_html_comments(
     if in_comment or line_no_eol.lstrip(" \t").startswith("<!--"):
         joined = joined.lstrip(" \t")
     return joined, new_in_comment
+
+
+def is_only_html_comments(text: str) -> bool:
+    """Return True if `text` contains only whitespace and closed HTML comments (never matching prose between two comments)."""
+    in_comment = False
+    for raw in text.splitlines():
+        clean, in_comment = _strip_line_html_comments(raw, in_comment)
+        if clean.strip():
+            return False
+    return not in_comment
 
 
 def iter_markdown_lines(

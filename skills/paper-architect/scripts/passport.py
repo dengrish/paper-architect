@@ -231,13 +231,16 @@ def cmd_verify_resume(run_dir: Path) -> int:
     # In phase_3_staged_locked, verify staged assembled/ files exist AND match assembled_audit.sha256.json if present
     if data.get("phase") == "phase_3_staged_locked" and not data.get("applied"):
         import assemble_manuscript as am
+        missing_asm = False
         for src in manifest.get("sources", []):
             asm_p = run_dir / src["assembled_file"]
             if not asm_p.is_file():
                 issues.append(f"Staged assembled file missing in phase_3_staged_locked: {asm_p}")
-        h_ok, h_err = am._verify_audit_hashes_if_present(run_dir, manifest, force=False)
-        if not h_ok and h_err:
-            issues.append(h_err)
+                missing_asm = True
+        if not missing_asm:
+            h_ok, h_err = am._verify_audit_hashes_if_present(run_dir, manifest, force=False)
+            if not h_ok and h_err:
+                issues.append(h_err)
 
     if issues:
         for iss in issues:

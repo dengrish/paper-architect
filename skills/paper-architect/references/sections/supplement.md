@@ -6,7 +6,7 @@ Supplementary Materials must serve as (1) a **lossless, self-contained, navigabl
 
 ## 1. 6-Class Compartment Roles (Match Active Venue Prefixes in `MASTER_BLUEPRINT.md` §1)
 Never mix naming conventions within one manuscript:
-- **Extended Data Figures** (*Nature* / sisters; `Supplementary Fig.` / `Fig. S1` / `S1 Fig` elsewhere): Peer-reviewed secondary benchmarks, ablations, negative controls reinforcing Main Figs (legends owned by majority-citing `results-i` / `intro` / `abstract` / `methods-i`).
+- **Extended Data Figures** (*Nature* / sisters; `Supplementary Fig.` / `Fig. S1` / `S1 Fig` elsewhere): Peer-reviewed secondary benchmarks, ablations, negative controls reinforcing Main Figs (legends owned by majority-citing `results-i` / `intro` / `abstract` / `discussion` / `methods-i`).
 - **Extended Data Tables** (read-only data cells!): Peer-reviewed high-value summary tables.
 - **Supplementary Figures:** Additional QC plots, galleries, sensitivity curves.
 - **Supplementary Notes / Text:** Self-contained narratives for relocated analyses, derivations, replicate breakdowns.
@@ -31,4 +31,4 @@ Never mix naming conventions within one manuscript:
 - **Promotions, Cuts & Restores (`supp-curator`, Phase 1):** Default to **`copy_promote`** for Supplement → Main promotions (retaining full Supplement provenance); flag weak/redundant SI analyses eligible for Gate-2 **`cut_to_archive`**; if pre-existing `10_archive_*.md` (`CUT_FINDINGS.md`) is loaded, scan it for saved findings ready to restore (`promote_to_main` / `move`).
 - **Non-Submitted Cut/Reserve Archive (`10_archive_*.md` in `CUT_FINDINGS.md`, Wave 2 — Canonical Format):**
   - *As `cut_to_archive` target:* Paste each Gate-2-approved `verbatim_excerpt` verbatim (never edit or invent stats) under a provenance header (`- **T-ID:** ... | **Origin:** ... | **Category/Reason:** ... | **Date:** YYYY-MM-DD`) and append a **`### References`** sub-block listing each cited reference as `N. Full bibliographic text / DOI` (using `N. `, NOT `[N]` brackets, so `audit_numbers.py` strips bibliographic years/pages automatically while `check_integrity.py` verifies citation bijection and future restores remain self-contained).
-  - *As restore source (`promote_to_main` / `move` back to draft or Supplement):* Remove the restored verbatim excerpt—leaving only a stat-free 1-line stub (`- **T-ID:** T01 restored to <sec_id> | **Date:** YYYY-MM-DD`, stripped cleanly by `audit_numbers.py`) so restored numbers cannot mask drops in later runs—and mark `--event sent`.
+  - *As restore source (`promote_to_main` / `move` back to draft or Supplement):* Remove the restored verbatim excerpt—leaving only a stat-free 1-line stub (`- **T-ID:** T01 restored to <sec_id> | **Date:** YYYY-MM-DD`, stripped cleanly by `audit_numbers.py`) so restored numbers cannot mask drops in later runs—and mark via `transfer_ledger.py mark --event sent`.
