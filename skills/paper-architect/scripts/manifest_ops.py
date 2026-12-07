@@ -10,6 +10,9 @@ Subcommands:
   - `add-source`: register a brand-new companion file (e.g., creating a new
     `SUPPLEMENTARY.md` when none existed at Phase 0), creating an empty baseline
     sentinel so `audit_numbers.py` and `assemble_manuscript.py --apply-staged` work seamlessly.
+  - `set-editable`: toggle `editable` (`true`/`false`) by `--id` (repeatable) and/or `--role`
+    (e.g. `backmatter`, `legend_ed`, `figure_legends_ed`) with atomic write and validation.
+  - `revert-section`: safely restore one section to its Phase-0 baseline bytes.
 
 All mutations use `fcntl.flock` + atomic `os.replace()`.
 """
@@ -112,6 +115,13 @@ VALID_ROLES = frozenset({
     "archive", "archive_preamble", "other",
 })
 
+ROLE_ALIASES: dict[str, str] = {
+    "legend_ed": "figure_legends_ed",
+    "legend_main": "figure_legends_main",
+    "legends_ed": "figure_legends_ed",
+    "legends_main": "figure_legends_main",
+}
+
 
 def cmd_add_section(
     run_dir: Path,
@@ -201,6 +211,8 @@ def cmd_add_section(
             "metrics": sm.section_metrics(body, role),
             "preview": sm.first_prose_preview(body),
         }
+        if role == "backmatter":
+            rec["lock_mode"] = "backmatter_lock"
         if supp_kind:
             rec["supp_kind"] = supp_kind
         if supp_label:
@@ -317,6 +329,82 @@ def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str | Non
 
         _save_manifest(run_dir, manifest)
         print(f"ADDED SOURCE [{src_id}]: {resolved} (is_new=True, initial_section={init_sec_id})")
+        return 0
+
+
+def cmd_set_editable(
+    run_dir: Path,
+    editable: bool,
+    sec_ids: list[str],
+    roles: list[str],
+    lock_mode: str | None = None,
+) -> int:
+    """Atomically toggle `editable` (`True`/`False`) on sections matched by `--id` and/or `--role`."""
+    if not sec_ids and not roles:
+        print("ERROR: set-editable requires at least one --id or --role.", file=sys.stderr)
+        return 1
+
+    canon_roles: set[str] = set()
+    for raw_r in roles:
+        r_clean = raw_r.strip()
+        resolved_r = ROLE_ALIASES.get(r_clean, r_clean)
+        if resolved_r not in VALID_ROLES:
+            valid_list = ", ".join(sorted(VALID_ROLES | set(ROLE_ALIASES)))
+            print(
+                f"ERROR: invalid --role '{raw_r}'; expected one of: {valid_list}.",
+                file=sys.stderr,
+            )
+            return 1
+        canon_roles.add(resolved_r)
+
+    req_ids: list[str] = []
+    seen_req: set[str] = set()
+    for raw_id in sec_ids:
+        sid = raw_id.strip()
+        if not sid:
+            print("ERROR: --id must be non-empty.", file=sys.stderr)
+            return 1
+        if sid not in seen_req:
+            seen_req.add(sid)
+            req_ids.append(sid)
+
+    with _manifest_lock(run_dir):
+        manifest = _load_manifest(run_dir)
+        secs = manifest.get("sections", [])
+        by_id = {s["id"]: s for s in secs}
+        missing_ids = [sid for sid in req_ids if sid not in by_id]
+        if missing_ids:
+            print(f"ERROR: unknown section ID(s): {', '.join(missing_ids)}.", file=sys.stderr)
+            return 1
+
+        matched: list[dict] = []
+        matched_ids: set[str] = set()
+        for sec in secs:
+            if sec["id"] in seen_req or sec.get("role") in canon_roles:
+                matched.append(sec)
+                matched_ids.add(sec["id"])
+
+        if not matched:
+            role_desc = ", ".join(sorted(canon_roles))
+            print(f"ERROR: no sections matched --role ({role_desc}).", file=sys.stderr)
+            return 1
+
+        for sec in matched:
+            sec["editable"] = editable
+            if lock_mode is not None:
+                lm = lock_mode.strip()
+                if lm.lower() in ("", "none"):
+                    sec.pop("lock_mode", None)
+                else:
+                    sec["lock_mode"] = lm
+            elif sec.get("role") == "backmatter":
+                sec["lock_mode"] = "backmatter_lock" if editable else "locked"
+
+        manifest["sections"] = secs
+        _save_manifest(run_dir, manifest)
+        val_str = "true" if editable else "false"
+        id_list = ", ".join(s["id"] for s in matched)
+        print(f"SET EDITABLE [{val_str}]: {len(matched)} section(s) updated ({id_list})")
         return 0
 
 
@@ -456,6 +544,13 @@ def main() -> int:
     p_src.add_argument("--path", required=True, help="Target destination file path on disk")
     p_src.add_argument("--title", default=None)
 
+    p_se = sub.add_parser("set-editable", help="Toggle editable flag on sections by --id and/or --role")
+    p_se.add_argument("--run-dir", required=True)
+    p_se.add_argument("--editable", required=True, type=str.lower, choices=("true", "false"), help="Target editable boolean (true|false)")
+    p_se.add_argument("--id", dest="ids", action="append", default=[], help="Section ID to update (repeatable)")
+    p_se.add_argument("--role", dest="roles", action="append", default=[], help="Section role (or alias such as legend_ed, legend_main) to update (repeatable)")
+    p_se.add_argument("--lock-mode", default=None, help="Optional explicit lock_mode metadata value (or 'none' to clear)")
+
     p_rev = sub.add_parser("revert-section", help="Safely restore a section to its Phase-0 baseline bytes (transfer-guarded)")
     p_rev.add_argument("--run-dir", required=True)
     p_rev.add_argument("--section", required=True, help="Section ID from manifest.json")
@@ -489,6 +584,15 @@ def main() -> int:
 
     if args.cmd == "add-source":
         return cmd_add_source(run_dir, args.kind, Path(args.path), args.title)
+
+    if args.cmd == "set-editable":
+        return cmd_set_editable(
+            run_dir,
+            editable=(args.editable == "true"),
+            sec_ids=args.ids,
+            roles=args.roles,
+            lock_mode=args.lock_mode,
+        )
 
     if args.cmd == "revert-section":
         return cmd_revert_section(run_dir, args.section, force=args.force)

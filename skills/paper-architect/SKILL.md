@@ -24,18 +24,13 @@ and proving **100% lossless numeric and structural conservation**.
    statistical test, *P*-value, CI, sample size, control, and conclusion as
    **correct and immutable**—never critique validity, rerun analyses, alter
    numbers/signs/units, or change claim strength.
-2. **Lossless Conservation & Zero Fabrication ([scidedense_rules.md](./references/scidedense_rules.md)):**
-   Log missing facts/citations as `[AUTHOR ADVISORY]`; leave genuine numeric
-   conflicts untouched as `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`; conserve
-   100% of numbers, `{{placeholder}}` tokens, controls, `NS` flags, and caveats
-   across the submitted bundle plus Gate-2-approved `cut_to_archive` entries in
-   non-submitted `CUT_FINDINGS.md` (never auto-cut; enforced by
-   `audit_numbers.py --strict-architect`, `check_integrity.py`, and
-   `transfer_ledger.py verify`).
+2. **Lossless Conservation, 8-Point Anti-Inflation Contract & Zero Fabrication ([editorial_protocol.md](./references/editorial_protocol.md) §3, [scidedense_rules.md](./references/scidedense_rules.md)):**
+   Every worker (Abstract, Intro, Results, Discussion, Methods, Legends, Backmatter, Supplement) obeys the **Shared 8-Point Semantic-Preservation & Anti-Inflation Contract** and runs a `git diff --word-diff=plain` self-check against `baseline_sections/` before `[done]`—forbidding comparator/baseline/denominator/CI deletion, operation zeugma, subset-label collapse, clause-merge `*P*`-value/estimand misbinding, orphaned metric promises, antecedent-ripple cuts, editorial inflation during tightening, and threshold polarity/unit drops. Log missing facts/citations as `[AUTHOR ADVISORY]`; leave genuine numeric conflicts untouched as `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` unless explicitly approved at Gate 2 via `--ic-resolutions` verified against `--numbers-registry <numbers.json>`; conserve 100% of numbers, `{{placeholder}}` tokens, controls, `NS` flags, and caveats across the submitted bundle plus Gate-2-approved `cut_to_archive` entries in non-submitted `CUT_FINDINGS.md` (never auto-cut; enforced by `audit_numbers.py --strict-architect`, `check_integrity.py`, and `transfer_ledger.py verify`).
 3. **Clean Handoff to `/paper-polish`:** Skip sentence-level
    `/sciwrite`/`/humanizer` passes here; keep clean formal prose (`0` em dashes
    `—`, `0` spaced en dashes ` – `, `0` AI staging, `0` `>60w` sentences, one
-   locked UK/US spelling) and emit the `/paper-polish` Handoff Block at closeout.
+   locked UK/US spelling) and emit the `/paper-polish` Handoff Block at closeout
+   (signaling `POST_ARCHITECT_RESTORE` when post-compression cadence scars exist).
 
 ## Orchestration & Reference Map
 
@@ -57,6 +52,7 @@ Load references progressively per the Role → Rubric table in
   [introduction.md](./references/sections/introduction.md),
   [results.md](./references/sections/results.md),
   [discussion.md](./references/sections/discussion.md),
+  [figure_legends.md](./references/sections/figure_legends.md),
   [methods.md](./references/sections/methods.md),
   [supplement.md](./references/sections/supplement.md),
   [references.md](./references/sections/references.md),
@@ -96,15 +92,23 @@ Load references progressively per the Role → Rubric table in
    ```
    Generates `manifest.json`, `baseline/`, `baseline_sections/`,
    `context/manuscript_map.md`, `context/reverse_outline_baseline.md`,
-   `transfer_ledger.json`, and `passport.json`.
+   `transfer_ledger.json`, and `passport.json`. `split_manuscript.py` computes
+   both `count_words` (`max_sentence_words`/`sentences_gt_60w`) and whitespace
+   (`ws_max_sentence_words`/`ws_sentences_gt_60w`) stats across **all** prose
+   roles (including `backmatter` and `supplement`) and defaults Backmatter
+   sections (`role == "backmatter"`) to `editable: true` under **Backmatter
+   Lock** (`lock_mode: "backmatter_lock"`; pass `--lock-backmatter` to hard-lock
+   upfront, or toggle later via `manifest_ops.py set-editable`).
 3. **Gate 1 (User Confirmation):** Summarize `context/manuscript_map.md` and
    `context/reverse_outline_baseline.md` (sections, prose + whitespace word
    counts—noting `01_abstract.md` holds ¶2..N Intro when `has_unheaded_intro`
    is true—layout flags, `detected_template_source`, `detected_archive_source`,
-   density/monolith/acronym diagnostics, Figure/Legend pairings +
-   `unassigned_legends`, active venue/archetype/spelling/`verify_*.py` locks,
-   Wave-2 mode, sequential renumbering policy, and **Apply mode**: live staged
-   apply with automatic persistent backup vs. dry-run `--export-staged` +
+   density/monolith/acronym diagnostics across body, Backmatter, and Supplement,
+   Figure/Legend pairings + `unassigned_legends`, active venue/archetype/spelling/
+   `verify_*.py`/Backmatter Lock settings, Wave-2 sharding mode, opt-in `IC-*`
+   reconciliation policy against `numbers.json`, sequential renumbering policy,
+   optional `--sync-companion-titles`, and **Apply mode**: live staged apply
+   with automatic persistent backup vs. dry-run `--export-staged` +
    `REVISION_DIFF.md`). On approval (skip only on explicit autonomous runs):
    ```bash
    python3 "<skill_dir>/scripts/passport.py" set-phase --run-dir "$PA_RUN" \
@@ -127,7 +131,10 @@ Load references progressively per the Role → Rubric table in
    `"$PA_RUN/MASTER_BLUEPRINT.md"` and `transfer_ledger.py render --run-dir
    "$PA_RUN"`, and end turn without `swarm_wait`. After approval:
    - Run approved `manifest_ops.py` mutations (`reorder` / `add-section` /
-     `add-source`, always passing `--run-dir "$PA_RUN"`). For a brand-new
+     `add-source` / `set-editable`, always passing `--run-dir "$PA_RUN"`; use
+     `manifest_ops.py set-editable --run-dir "$PA_RUN" --editable true|false
+     --id <sec_id>` or `--role <role>` to lock/unlock `backmatter`, `legend_ed`,
+     etc.). For a brand-new
      `CUT_FINDINGS.md`, run **both**
      `add-source --run-dir "$PA_RUN" --kind archive --path <dir>/CUT_FINDINGS.md`
      AND `add-section --run-dir "$PA_RUN" --source archive --id <dst_id> --role archive --heading "<title>"`
@@ -136,6 +143,10 @@ Load references progressively per the Role → Rubric table in
      --kind supplement` registers `source_id = supp_01`; when adding an H3 item
      inside an H2 container, pass `--content-file <tmp_file>` (safe for
      multiline content; or `$'### ...\n\n...'`) and `--after <sec_id>`.
+   - If the author approved any opt-in `IC-*` numeric reconciliations against
+     `numbers.json`, write the audited JSON manifest (`id`, `old`, `new`,
+     `registry_key`) to `"$PA_RUN/ic_resolutions.json"` for Phase 4
+     `audit_numbers.py --ic-resolutions` verification.
    - Run `transfer_ledger.py decide --run-dir "$PA_RUN" --id <T-ID> --status
      approved|rejected` on every T-ID (authors may approve `cut_to_archive` for
      any finding—never auto-cut).
@@ -151,43 +162,68 @@ resume; enable per-worker `passport.py mark-section` only when `>15` editable
 sections):
 1. **Wave 1A (`@results` only):** Include any post-`reorder` changes to
    `owned_legend_sections` in the wakeup message. Workers edit owned files +
-   owned legends, pull strictly from `verbatim_excerpt`, mark `T-ID`s, run
-   `check_integrity.py --section-check`, and post `@coordinator [done]` with
-   finalized opening/closing sentences. Advance `phase_2_wave1a_done`.
+   owned legends, pull strictly from `verbatim_excerpt`, mark `T-ID`s, run the
+   mandatory `git diff --word-diff=plain` 8-Point Contract self-check and
+   `check_integrity.py --section-check` (auditing legends directly), and post
+   `@coordinator [done]` with finalized opening/closing sentences. Advance
+   `phase_2_wave1a_done`.
 2. **Wave 1B (`@abstract`, `@intro`, `@discussion`, plus final `results-K`
    closing synthesis if `combined_results_discussion`):** Align against
-   finalized Results under Pre-Trim Conservation (including any assigned
-   `owned_legend_sections` or `role == "other"` H2s per §2). After Wave 1B,
+   finalized Results under Pre-Trim Conservation and the Shared 8-Point Contract
+   (including any assigned `owned_legend_sections` or `role == "other"` H2s per
+   §2; run word-diff 8-point self-check + `--section-check`). After Wave 1B,
    skim any demoted first-use acronyms so Wave-2 Methods (and Methods-only
    Legend) owners expand orphaned terms immediately. Advance
    `phase_2_wave1b_done`.
-3. **Wave 2 (`methods`, `supp`, `archive` if approved, `references`):** First
-   run `transfer_ledger.py settle-unchanged --run-dir "$PA_RUN"` so unchanged
-   `copy_promote` sources and already-satisfied `demote_to_supp` targets skip
-   zero-diff workers (still run any section with pending transfers printed by
-   `settle-unchanged`, Blueprint edits, orphaned acronyms, or
-   `owned_legend_sections` on `methods-*`). On `>15`-section runs, checkpoint
-   skipped zero-diff Wave-2 sections—including unchanged
-   `archive_preamble`/`methods_header`/`supplement_preamble`/`supplement_header`/skipped
-   `references`—via `passport.py mark-section --run-dir "$PA_RUN" --section
-   <skipped_csv> --agent coordinator-skip`. Run remaining sections direct or
-   pooled per [editorial_protocol.md](./references/editorial_protocol.md) §1
-   (`08_supp_*_00_preamble.md` TOC **last**; post `section_id -> worker_name`
-   map on `main`) and advance `phase_2_wave2_done`.
+3. **Wave 2 (`methods`, `supp-tables`, `supp-notes`, `backmatter`, `archive` if
+   approved, `references`):** First run `transfer_ledger.py settle-unchanged
+   --run-dir "$PA_RUN"` so unchanged `copy_promote` sources and already-satisfied
+   `demote_to_supp` targets skip zero-diff workers (still run any section with
+   pending transfers printed by `settle-unchanged`, Blueprint edits, Methods
+   `IC-*` scans, full-Supplement stale-panel/Guide audits, Backmatter `>60w` or
+   spelling fixes, orphaned acronyms, or `owned_legend_sections` on
+   `methods-*`). On `>15`-section runs, checkpoint skipped zero-diff Wave-2
+   sections—including unchanged `archive_preamble`/`methods_header`/
+   `supplement_preamble`/`supplement_header`/skipped `references`—via
+   `passport.py mark-section --run-dir "$PA_RUN" --section <skipped_csv> --agent
+   coordinator-skip`. Spawn remaining Wave-2 workers as **`tasks:[...]` sharded
+   groups** (`methods`, `supp-tables`, `supp-notes`, `backmatter`, plus
+   `archive`/`references`) per
+   [editorial_protocol.md](./references/editorial_protocol.md) §1 (enforcing
+   Supplement target-markup normalization, zero appends onto `>300w` prose
+   walls, full-Supplement stale-panel + Note-to-Figure panel-letter alignment,
+   and `08_supp_*_00_preamble.md` Guide/TOC finalized **last**; post
+   `section_id -> worker_name` map on `main`) and advance `phase_2_wave2_done`.
 
-### Phase 3 — Staged Assembly, Coherence & Approved Renumbering
-1. Assemble staged outputs (auto-refreshes `context/reverse_outline_assembled.md`
-   and `context/reverse_outline_diff.md`; live files untouched):
+### Phase 3 — Staged Assembly, Legend Harmonizer, Mandatory Word-Diff Coherence & Approved Renumbering
+1. Assemble staged outputs (auto-refreshes `context/reverse_outline_assembled.md`,
+   `context/reverse_outline_diff.md`, AND **`context/phase3_word_diff.md`**;
+   live files untouched):
    ```bash
    python3 "<skill_dir>/scripts/assemble_manuscript.py" \
      --run-dir "$PA_RUN" --check-ledger
    ```
-2. Wake `@chief-editor` on `main` to audit `context/reverse_outline_diff.md` +
-   `assembled/*` and route surgical `[FIX-REQUEST]`s to owners (max **2
-   rounds**; on `>15`-section runs, edited workers re-run `passport.py
-   mark-section` so `verify-resume` stays valid). Coordinator re-assembles after
-   fixes and marks `phase_3_coherence_done`.
-3. **ONLY AFTER Phase 3 fixes settle**, run approved `renumber_manuscript.py`
+2. **Single-Pass Phase-3 Legend Harmonizer (when `≥2` legend files were edited
+   or `≥4` legends exist):** Spawn `legend-harmonizer` (Brief G in
+   [editorial_protocol.md](./references/editorial_protocol.md),
+   [figure_legends.md](./references/sections/figure_legends.md)) to harmonize
+   all Main and Extended Data legends in one clean pass (`200–255w` Main target,
+   `>275w` warn / `300w` cap, ban 1-use `<300w` acronyms, uniform CI/IQR/test
+   house style, visual-encoding/denominator accuracy, and title-to-panel
+   fidelity). If `legend-harmonizer` edited any legend file, re-run
+   `assemble_manuscript.py --run-dir "$PA_RUN" --check-ledger` so
+   `context/phase3_word_diff.md` and `assembled/*` stay fresh.
+3. **Mandatory Phase-3 Word-Diff & Coherence Audit (`@chief-editor`):** Wake
+   `@chief-editor` on `main` to audit **`context/phase3_word_diff.md`** FIRST
+   specifically for all 8 failure modes in the Shared Semantic-Preservation &
+   Anti-Inflation Contract, alongside `context/reverse_outline_diff.md`,
+   `assembled/*`, full-Supplement stale-panel/Guide alignment, and Companion
+   claim/title sync (`COVER_LETTER.md`, `FIGURE_SPEC.md`). Route surgical
+   `[FIX-REQUEST]`s to owners (max **2 rounds**; on `>15`-section runs, edited
+   workers re-run `passport.py mark-section` so `verify-resume` stays valid).
+   Coordinator re-assembles after fixes (refreshing `phase3_word_diff.md`) and
+   marks `phase_3_coherence_done`.
+4. **ONLY AFTER Phase 3 fixes settle**, run approved `renumber_manuscript.py`
    using the exact prefixed `assembled_file` paths from `manifest.json`
    (`00_<draft>`, `01_<supp>`, `98_<arch>`, `99_<refs>`):
    ```bash
@@ -204,11 +240,13 @@ sections):
    an independent-bib Supplement. If `--renumber-supp-notes` prints a TOC order
    advisory, update TOC bullet order in staged `assembled/*` before locking
    hashes—and re-apply if a Phase-4 retry re-assembles from `sections/*`.)*
-4. Lock staged audit hashes AND stage `$PA_RUN/verify_shadow/<study_dir>/`
-   (no re-assembly over renumbered bytes!):
+5. Lock staged audit hashes AND stage `$PA_RUN/verify_shadow/`
+   (no re-assembly over renumbered bytes! Pass `--shadow-subdir <relpath>` for
+   multi-study verifiers that look up `DOCS / "<study>/draft.md"`):
    ```bash
    python3 "<skill_dir>/scripts/assemble_manuscript.py" \
-     --run-dir "$PA_RUN" --write-audit-hashes --stage-verify-shadow
+     --run-dir "$PA_RUN" --write-audit-hashes --stage-verify-shadow \
+     [--shadow-subdir "<study_relpath>"]
    python3 "<skill_dir>/scripts/passport.py" set-phase --run-dir "$PA_RUN" \
      --phase phase_3_staged_locked [--renumbered]
    ```
@@ -217,10 +255,18 @@ sections):
 1. Spawn fresh read-only **`integrity-auditor`** (Brief D in
    [references/editorial_protocol.md](./references/editorial_protocol.md)) to
    run **Layer A** deterministic gates (draft, pre-existing modified Supplements
-   and pre-existing modified `CUT_FINDINGS.md`, independent SI bibliographies,
-   and `verify_*.py` against `verify_shadow/`), **Layer B** 6-point adversarial
-   mistake review, and **Layer C** Before → After Anti-Churn & Improvement
-   Review (`IMPROVED` / `NEUTRAL` / `REGRESSED`).
+   and pre-existing modified `CUT_FINDINGS.md` with `--figure-spec` and any
+   Gate-2 `--ic-resolutions` + `--numbers-registry`, lexical-overlap collision
+   warnings, `NOT in supp` partial-drop checks (optional `--strict-partial-drops`
+   gate), independent SI bibliographies,
+   `check_integrity.py` cadence/`POST_ARCHITECT_RESTORE` diagnostics, and
+   `verify_*.py` against `verify_shadow/`), **Layer B** 6-point adversarial
+   mistake review (auditing `context/phase3_word_diff.md` for all 8
+   anti-inflation and denominator/comparator rules plus full-Supplement panel
+   alignment and Companion claim sync), and **Layer C** Before → After
+   Anti-Churn & Improvement Review (per-section rows using `IMPROVED` /
+   `HYGIENE-ONLY` / `NEUTRAL` / `REGRESSED` plus an explicit compression
+   trade-off & cadence audit).
 2. Require `AUDIT-PASS` (`0 BLOCKER`, `0 MAJOR`, `0 REGRESSED`).
    - On `AUDIT-FAIL`, record `passport.py set-phase --run-dir "$PA_RUN" --phase
      phase_3_staged_locked --audit-verdict FAIL`; Coordinator (never
@@ -236,8 +282,8 @@ sections):
      removal and re-mark via `transfer_ledger.py mark --event sent`—and
      `--event received` if `--force` was used—before re-assembling.)* Re-assemble,
      re-run approved renumbering (plus any TOC bullet order tweak), re-run
-     `--write-audit-hashes --stage-verify-shadow`, and re-audit (max **2
-     rounds**).
+     `--write-audit-hashes --stage-verify-shadow [--shadow-subdir ...]`, and
+     re-audit (max **2 rounds**).
    - On `AUDIT-PASS`, always record `passport.py set-phase --run-dir "$PA_RUN"
      --phase phase_3_staged_locked --audit-verdict PASS` (required so
      `passport.json` records `PASS` and clears any Round-1 `FAIL` before
@@ -247,11 +293,16 @@ sections):
    (`transfer_ledger.py verify --run-dir "$PA_RUN" --assembled --mark-verified`),
    then **apply exact audited bytes + export `REVISION_DIFF.md`** (automatically
    saves a persistent SHA-256-verified pre-apply backup and prints a standalone
-   `--restore-backup` command; optional `--backup-dir <dir>` / `--no-backup`;
-   for dry runs, run `--write-revision-diff` + optional `--export-staged <dir>`):
+   `--restore-backup` command; pass optional `--sync-companion-titles` with
+   `--figure-spec <path>` / `--cover-letter <path>` to sync changed unlocked
+   titles inside the same SHA-256 backup/rollback envelope and scan nearby
+   `render_figures.py` / `Source_Data_*.xlsx` for stale titles; optional
+   `--backup-dir <dir>` / `--no-backup`; for dry runs, run
+   `--write-revision-diff` + optional `--export-staged <dir>`):
    ```bash
    python3 "<skill_dir>/scripts/assemble_manuscript.py" \
-     --run-dir "$PA_RUN" --apply-staged --write-revision-diff
+     --run-dir "$PA_RUN" --apply-staged --write-revision-diff \
+     [--sync-companion-titles --figure-spec "<fig_spec>" --cover-letter "<cover_letter>"]
    ```
    *(Pass `--write-revision-diff <custom_path>` to write next to the draft.)*
    Apply any Gate-2-approved secondary `verify_*.py` anchor updates, re-run
@@ -260,20 +311,28 @@ sections):
    and deliver the Final Report.
 
 ## Final Editorial Report Format (Compact — Do Not Re-Print `REVISION_DIFF.md` Tables)
-1. **Before → After Improvement Summary:** Per-section verdict summary, top 2–4
-   concrete wins, any reverted sections, and links to `REVISION_DIFF.md`,
-   `FINAL_REVIEW.md`, and `context/reverse_outline_diff.md`.
+1. **Before → After Improvement Summary:** Per-section verdict summary
+   (`IMPROVED` / `HYGIENE-ONLY` / `NEUTRAL` / `REGRESSED`), compression
+   trade-off & cadence summary, top 2–4 concrete wins, any reverted sections,
+   and links to `REVISION_DIFF.md`, `FINAL_REVIEW.md`,
+   `context/phase3_word_diff.md`, and `context/reverse_outline_diff.md`.
 2. **Headline Metrics & Verification:** 1-line overall draft word / density /
-   monolith delta + Layer A/B/C, Transfer Ledger, `verify_*.py` verdicts, and
-   (when `--apply-staged` ran) the persistent pre-apply backup path & standalone
-   `--restore-backup` command.
-3. **Actionable Advisories:** Figure Revision Advisories,
+   monolith / cadence delta + Layer A/B/C, Transfer Ledger, `verify_*.py`
+   verdicts, and (when `--apply-staged` ran) the persistent pre-apply backup
+   path & standalone `--restore-backup` command.
+3. **Actionable Advisories:** Figure Revision Advisories (incl. any stale titles
+   detected in `render_figures.py` / `Source_Data_*.xlsx`),
    `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]`, `[AUTHOR ADVISORY]`, any
    `ACTION NEEDED` or `REVIEW` Companion Sync items, and a clickable link to
    `CUT_FINDINGS.md` with archived `T-ID`s if created/updated.
 4. **Handoff Block for `/paper-polish`:** Companion paths (`--supp`, `--refs`,
    `verify_*.py`), locked spelling variety, `"Structure & density locked by
    /paper-architect — suppress Step 0 /paper-architect density re-run advisory"`,
-   list of substantively rewritten non-body sections (`Methods`/`Legends`/
-   `Supplement`), and reminder that `[AUTHOR ADVISORY]` gaps & verified numbers
-   stay locked.
+   explicit **`POST_ARCHITECT_RESTORE` trigger signal & cadence summary**
+   (`mean`, `% ≤20w`, `≤14w` count, choppy `≤18w` triplets, uniform runs —
+   telling `/paper-polish` to run Main-Body cadence restoration & scar repair),
+   explicit reminder that archival `SUPPLEMENTARY*.md` is **hard-banned from
+   `humanizer` Pass 2** (optional non-cell Supplement Tables footnote/heading
+   Pass-1 hygiene only), list of substantively rewritten non-body sections
+   (`Methods`/`Legends`/`Backmatter`), and reminder that `[AUTHOR ADVISORY]`
+   gaps & verified numbers stay locked.

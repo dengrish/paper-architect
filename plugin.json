@@ -2,9 +2,9 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "paper-architect",
   "displayName": "Paper Architect",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "license": "MIT",
-  "description": "Two-stage computational biology manuscript suite bundling /paper-architect (multi-agent macro-structure, section rubrics, cross-section Transfer Ledger, and lossless scidedense density control) and /paper-polish (3-pass idempotent sentence-level phrasing and voice polish under a strict zero-number-mutation lock).",
+  "description": "Two-stage computational biology manuscript suite bundling /paper-architect (multi-agent macro-structure, section & legend rubrics, 8-point anti-inflation contract, cross-section Transfer Ledger, and lossless scidedense density control) and /paper-polish (3-pass idempotent phrasing, POST_ARCHITECT_RESTORE cadence restoration, and voice polish under a strict zero-number-mutation lock), backed by shared zero-dependency verification scripts.",
   "author": {
     "name": "Dennis Grishin",
     "url": "https://github.com/dengrish"

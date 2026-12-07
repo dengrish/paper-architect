@@ -267,13 +267,25 @@ def _find_embedded_refs_span(text: str) -> tuple[int, int] | None:
     return None
 
 
-def _detect_cite_style(text: str, protected: list[tuple[int, int]]) -> tuple[str, str]:
+_RAW_NUMERIC_BRACKET_RE = re.compile(r"\[(\s*\d+(?:\s*[,;–\-]\s*\d+)*\s*)\](?!\()")
+
+
+def _detect_cite_style(
+    text: str,
+    protected: list[tuple[int, int]],
+    max_ref: int | None = None,
+) -> tuple[str, str]:
     en_cnt = hy_cnt = sp_cnt = nosp_cnt = 0
     for m in ci.CITE_GROUP_RE.finditer(text):
         if _in_spans(m.start(), protected):
             continue
         grp = m.group(1)
-        if ci._parse_valid_cite_group(grp, text[max(0, m.start() - 60) : m.start()], text[m.end() : m.end() + 24]) is None:
+        if ci._parse_valid_cite_group(
+            grp,
+            text[max(0, m.start() - 60) : m.start()],
+            text[m.end() : m.end() + 24],
+            max_ref=max_ref,
+        ) is None:
             continue
         en_cnt += grp.count("–")
         hy_cnt += grp.count("-")
@@ -313,6 +325,7 @@ def _iter_valid_citation_matches(
     text: str,
     exclude_span: tuple[int, int] | None = None,
     protected: list[tuple[int, int]] | None = None,
+    max_ref: int | None = None,
 ) -> list[tuple[int, int, list[int]]]:
     if protected is None:
         protected = _protected_spans(text)
@@ -324,22 +337,74 @@ def _iter_valid_citation_matches(
             continue
         before = text[max(0, m.start() - 60) : m.start()]
         after = text[m.end() : m.end() + 24]
-        nums = ci._parse_valid_cite_group(m.group(1), before, after)
+        nums = ci._parse_valid_cite_group(m.group(1), before, after, max_ref=max_ref)
         if nums is not None:
             out.append((m.start(), m.end(), nums))
     return out
+
+
+def _find_unmapped_citation_like_brackets(
+    text: str,
+    mapped_spans: list[tuple[int, int]],
+    protected: list[tuple[int, int]],
+    max_ref: int | None,
+) -> list[tuple[int, str, str]]:
+    """
+    Fail-closed coverage guard: return `(line_no, bracket, snippet)` for any numeric bracket
+    outside `protected` that was NOT parsed as a citation group yet looks like a citation
+    (all integers in `1..max_ref` and not an explicit non-citation thousands literal/array,
+    padded bracket, math/CI/median interval, count-label bracket, or wide/reversed numeric range).
+    """
+    mapped_set = set(mapped_spans)
+    limit = max_ref if max_ref is not None else 500
+    suspicious: list[tuple[int, str, str]] = []
+    for m in _RAW_NUMERIC_BRACKET_RE.finditer(text):
+        if _in_spans(m.start(), protected) or (m.start(), m.end()) in mapped_set:
+            continue
+        grp = m.group(1)
+        if not grp or grp[0].isspace() or grp[-1].isspace():
+            continue
+        before = text[max(0, m.start() - 60) : m.start()]
+        after = text[m.end() : m.end() + 24]
+        raw_nums = re.findall(r"\d+", grp)
+        if not raw_nums or any(len(tok) > 4 or (len(tok) > 1 and tok.startswith("0")) for tok in raw_nums):
+            continue
+        vals = [int(tok) for tok in raw_nums]
+        if any(v <= 0 or v > limit for v in vals):
+            continue
+        if ci._is_thousands_formatted_group(grp, before, max_ref=max_ref):
+            continue
+        if ci._is_non_citation_bracket_context(grp, vals, before, after):
+            continue
+        is_attached = bool(ci._WORD_ATTACHED_BEFORE_RE.search(before))
+        parts = re.split(r"\s*[,;]\s*", grp.strip())
+        has_non_cite_range = False
+        for part in parts:
+            rng = re.split(r"\s*[–\-]\s*", part)
+            if len(rng) == 2 and rng[0].isdigit() and rng[1].isdigit():
+                a, b = int(rng[0]), int(rng[1])
+                if a >= b or (not is_attached and (b - a) > 50):
+                    has_non_cite_range = True
+                    break
+        if has_non_cite_range:
+            continue
+        line_no = text[: m.start()].count("\n") + 1
+        snippet = text[max(0, m.start() - 25) : min(len(text), m.end() + 25)].replace("\n", " ")
+        suspicious.append((line_no, m.group(0), snippet))
+    return suspicious
 
 
 def _rewrite_citations_in_text(
     text: str,
     perm: dict[int, int],
     exclude_span: tuple[int, int] | None = None,
+    max_ref: int | None = None,
 ) -> str:
     protected = _protected_spans(text)
     if exclude_span is not None:
         protected = _merge_spans(protected + [exclude_span])
-    range_dash, comma_sep = _detect_cite_style(text, protected)
-    matches = _iter_valid_citation_matches(text, protected=protected)
+    range_dash, comma_sep = _detect_cite_style(text, protected, max_ref=max_ref)
+    matches = _iter_valid_citation_matches(text, protected=protected, max_ref=max_ref)
 
     out_parts: list[str] = []
     last = 0
@@ -561,7 +626,21 @@ def renumber_citations(
     draft_text = _get(draft_path)
     emb_span = _find_embedded_refs_span(draft_text) if refs_path is None else None
 
-    matches = _iter_valid_citation_matches(draft_text, exclude_span=emb_span)
+    peek_refs_text: str | None = None
+    if refs_path is not None:
+        peek_refs_text = _get(refs_path)
+    elif emb_span is not None:
+        peek_refs_text = draft_text[emb_span[0] : emb_span[1]]
+    old_max_ref: int | None = None
+    if peek_refs_text is not None:
+        _, _, peek_parsed, _, _, _ = _parse_reference_entries(peek_refs_text)
+        if peek_parsed:
+            old_max_ref = max(peek_parsed.keys())
+
+    draft_protected = _protected_spans(draft_text)
+    if emb_span is not None:
+        draft_protected = _merge_spans(draft_protected + [emb_span])
+    matches = _iter_valid_citation_matches(draft_text, protected=draft_protected, max_ref=old_max_ref)
     first_order: list[int] = []
     seen: set[int] = set()
     for _, _, nums in matches:
@@ -569,6 +648,20 @@ def renumber_citations(
             if n not in seen:
                 seen.add(n)
                 first_order.append(n)
+
+    eff_old_max = old_max_ref if old_max_ref is not None else (max(seen) if seen else None)
+    unmapped_draft = _find_unmapped_citation_like_brackets(
+        draft_text,
+        [(st, en) for st, en, _ in matches],
+        draft_protected,
+        eff_old_max,
+    )
+    if unmapped_draft:
+        details = "; ".join(f"L{ln} {brk} ({snip!r})" for ln, brk, snip in unmapped_draft[:5])
+        return False, msgs + [
+            f"ERROR: fail-closed bracket-coverage guard found {len(unmapped_draft)} unmapped citation-like bracket(s) "
+            f"in {draft_path.name}: {details}; aborting to prevent silent partial renumbering."
+        ], {}
 
     if not first_order:
         return True, ["CITATIONS: no numeric citations found; nothing to renumber."], {}
@@ -583,9 +676,9 @@ def renumber_citations(
     msgs.append(f"  Permutation sample: {sample_map}" + (" ..." if len(changed) > 12 else ""))
 
     if refs_path is not None:
-        old_refs_text = _get(refs_path)
+        old_refs_text = peek_refs_text
     elif emb_span is not None:
-        old_refs_text = draft_text[emb_span[0] : emb_span[1]]
+        old_refs_text = peek_refs_text
     else:
         if not allow_no_refs_file:
             return False, msgs + [
@@ -614,18 +707,22 @@ def renumber_citations(
 
     # Rewrite draft text (both before AND after embedded ## References if present!)
     if refs_path is None and emb_span is not None and new_refs_text is not None:
-        rewritten_full = _rewrite_citations_in_text(draft_text, full_perm, exclude_span=emb_span)
+        rewritten_full = _rewrite_citations_in_text(draft_text, full_perm, exclude_span=emb_span, max_ref=old_max_ref)
         new_emb = _find_embedded_refs_span(rewritten_full)
         if new_emb is None:
             return False, msgs + ["ERROR: lost embedded ## References span during rewrite."], {}
         new_draft_text = rewritten_full[: new_emb[0]] + new_refs_text + rewritten_full[new_emb[1] :]
     else:
-        new_draft_text = _rewrite_citations_in_text(draft_text, full_perm)
+        new_draft_text = _rewrite_citations_in_text(draft_text, full_perm, max_ref=old_max_ref)
 
-    # Mandatory bijection self-test
+    # Mandatory bijection & fail-closed bracket-coverage self-test
+    new_max_ref = max(new_ref_bodies.keys()) if new_ref_bodies else (max(full_perm.values()) if full_perm else None)
     if old_ref_bodies:
         new_emb = _find_embedded_refs_span(new_draft_text) if (refs_path is None and emb_span is not None) else None
-        new_matches = _iter_valid_citation_matches(new_draft_text, exclude_span=new_emb)
+        new_protected = _protected_spans(new_draft_text)
+        if new_emb is not None:
+            new_protected = _merge_spans(new_protected + [new_emb])
+        new_matches = _iter_valid_citation_matches(new_draft_text, protected=new_protected, max_ref=new_max_ref)
         if len(new_matches) != len(matches):
             return False, msgs + [f"ERROR: citation site count changed ({len(matches)} -> {len(new_matches)}); aborting."], {}
         for (_, _, old_ns), (_, _, new_ns) in zip(matches, new_matches):
@@ -633,6 +730,18 @@ def renumber_citations(
             new_set = {new_ref_bodies[n] for n in new_ns}
             if old_set != new_set:
                 return False, msgs + [f"ERROR: citation bijection mismatch ({old_ns} -> {new_ns}); aborting."], {}
+        unmapped_post = _find_unmapped_citation_like_brackets(
+            new_draft_text,
+            [(st, en) for st, en, _ in new_matches],
+            new_protected,
+            new_max_ref,
+        )
+        if unmapped_post:
+            details = "; ".join(f"L{ln} {brk} ({snip!r})" for ln, brk, snip in unmapped_post[:5])
+            return False, msgs + [
+                f"ERROR: post-rewrite bracket-coverage guard found {len(unmapped_post)} unmapped citation-like bracket(s): "
+                f"{details}; aborting."
+            ], {}
         msgs.append(f"  BIJECTION VERIFIED: all {len(matches)} citation sites map to identical reference texts.")
 
     # Sync --supp and --archive files using full_perm (skipping any Supplement with its own independent ## References!)
@@ -664,7 +773,23 @@ def renumber_citations(
             )
             continue
         c_excl = c_emb if is_arch else None
-        c_matches = _iter_valid_citation_matches(c_txt, exclude_span=c_excl)
+        c_prot = _protected_spans(c_txt)
+        if c_excl is not None:
+            c_prot = _merge_spans(c_prot + [c_excl])
+        c_matches = _iter_valid_citation_matches(c_txt, protected=c_prot, max_ref=old_max_ref)
+        if not is_arch:
+            unmapped_c = _find_unmapped_citation_like_brackets(
+                c_txt,
+                [(st, en) for st, en, _ in c_matches],
+                c_prot,
+                eff_old_max,
+            )
+            if unmapped_c:
+                details = "; ".join(f"L{ln} {brk} ({snip!r})" for ln, brk, snip in unmapped_c[:5])
+                return False, msgs + [
+                    f"ERROR: fail-closed bracket-coverage guard found {len(unmapped_c)} unmapped citation-like bracket(s) "
+                    f"in companion {cp.name}: {details}; aborting to prevent silently desyncing {cp.name}."
+                ], {}
         c_ids = {n for _, _, ns in c_matches for n in ns}
         unmapped = sorted(n for n in c_ids if n not in full_perm)
         if unmapped:
@@ -678,7 +803,7 @@ def renumber_citations(
                 f"were removed from live references (skipping rewrite prevents ID collision; original IDs preserved)."
             )
             continue
-        c_new = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=c_excl)
+        c_new = _rewrite_citations_in_text(c_txt, full_perm, exclude_span=c_excl, max_ref=old_max_ref)
         if c_new != c_txt:
             pending_map[cp.resolve()] = c_new
             msgs.append(f"  {'Archive' if is_arch else 'Companion'} synced: {cp.name}")

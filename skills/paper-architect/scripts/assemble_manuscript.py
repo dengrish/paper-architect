@@ -29,12 +29,14 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import difflib
+import html
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -183,6 +185,14 @@ def assemble_and_verify(
         except Exception as exc:
             msgs.append(f"WARNING: failed to refresh reverse outline diff: {exc}")
 
+        # Auto-emit compact sentence-cropped Phase 3 word diff for chief-editor semantic audit
+        try:
+            p3_path = write_phase3_word_diff(run_dir, manifest)
+            if p3_path is not None:
+                msgs.append(f"PHASE3 WORD DIFF WRITTEN: {p3_path}")
+        except Exception as exc:
+            msgs.append(f"WARNING: failed to emit context/phase3_word_diff.md: {exc}")
+
     if check_ledger:
         import transfer_ledger as tl
         l_ok, l_msgs = tl.verify_ledger(run_dir, use_assembled=True)
@@ -236,6 +246,279 @@ def _clean_word_diff(raw_diff: str, old_label: str, new_label: str) -> str:
                 in_hunk = True
         out_lines.append(_window_long_diff_line(ln))
     return "\n".join(out_lines)
+
+
+def _python_word_diff(old_text: str, new_text: str, old_label: str, new_label: str) -> str:
+    """Pure-Python difflib word-level fallback emitting git `--word-diff=plain` (`[-...-]` / `{+...+}`) format."""
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    sm_l = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    out: list[str] = [f"--- {old_label}", f"+++ {new_label}"]
+    for tag, i1, i2, j1, j2 in sm_l.get_opcodes():
+        if tag == "equal":
+            continue
+        out.append(f"@@ -{i1 + 1},{i2 - i1} +{j1 + 1},{j2 - j1} @@")
+        if tag == "delete":
+            for ln in old_lines[i1:i2]:
+                out.append(f"[-{ln}-]" if ln else "")
+        elif tag == "insert":
+            for ln in new_lines[j1:j2]:
+                out.append(f"{{+{ln}+}}" if ln else "")
+        else:
+            old_blk = "\n".join(old_lines[i1:i2])
+            new_blk = "\n".join(new_lines[j1:j2])
+            a_toks = re.findall(r"\S+|\s+", old_blk)
+            b_toks = re.findall(r"\S+|\s+", new_blk)
+            sm_w = difflib.SequenceMatcher(None, a_toks, b_toks, autojunk=False)
+            pieces: list[str] = []
+            for wt, ai1, ai2, bi1, bi2 in sm_w.get_opcodes():
+                if wt == "equal":
+                    pieces.append("".join(a_toks[ai1:ai2]))
+                elif wt == "delete":
+                    del_s = "".join(a_toks[ai1:ai2])
+                    pieces.append(f"[-{del_s}-]" if del_s.strip() else del_s)
+                elif wt == "insert":
+                    ins_s = "".join(b_toks[bi1:bi2])
+                    pieces.append(f"{{+{ins_s}+}}" if ins_s.strip() else ins_s)
+                else:
+                    del_s = "".join(a_toks[ai1:ai2])
+                    ins_s = "".join(b_toks[bi1:bi2])
+                    if del_s.strip():
+                        pieces.append(f"[-{del_s}-]")
+                    if ins_s.strip():
+                        pieces.append(f"{{+{ins_s}+}}")
+            out.extend("".join(pieces).splitlines())
+    return "\n".join(out)
+
+
+def _crop_line_to_changed_sentences(line: str, max_pad: int = 220) -> str:
+    """Crop a single-line word-diff paragraph down to the sentences enclosing `[-...-]` / `{+...+}` edits."""
+    matches = list(_WORD_EDIT_RE.finditer(line))
+    if not matches:
+        return _window_long_diff_line(line)
+    n = len(line)
+    spans: list[tuple[int, int]] = []
+    for m in matches:
+        # Expand left to previous sentence boundary within max_pad chars
+        left_lim = max(0, m.start() - max_pad)
+        left_seg = line[left_lim : m.start()]
+        sent_starts = [b.end() for b in re.finditer(r"[.!?]\s+", left_seg)]
+        st = (left_lim + sent_starts[-1]) if sent_starts else left_lim
+        # Avoid cutting mid-word when hitting left_lim
+        if st > 0 and st == left_lim and not line[st - 1].isspace():
+            sp = line.find(" ", st, m.start())
+            if sp != -1:
+                st = sp + 1
+
+        # Expand right to next sentence boundary within max_pad chars
+        right_lim = min(n, m.end() + max_pad)
+        right_seg = line[m.end() : right_lim]
+        sent_end = re.search(r"[.!?](?:\s+|$)", right_seg)
+        en = (m.end() + sent_end.end()) if sent_end else right_lim
+        if en < n and en == right_lim and not line[en].isspace():
+            sp = line.rfind(" ", m.end(), en)
+            if sp != -1:
+                en = sp
+        spans.append((st, en))
+
+    merged: list[tuple[int, int]] = [spans[0]]
+    for st, en in spans[1:]:
+        if st <= merged[-1][1] + 30:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], en))
+        else:
+            merged.append((st, en))
+
+    parts: list[str] = []
+    for st, en in merged:
+        chunk = line[st:en].strip()
+        if not chunk:
+            continue
+        pref = "..." if st > 0 else ""
+        suf = "..." if en < n else ""
+        parts.append(f"{pref}{chunk}{suf}")
+    return "  [...]  ".join(parts) if parts else _window_long_diff_line(line)
+
+
+def _compact_word_diff(old_path: Path, new_path: Path, old_label: str, new_label: str) -> str:
+    """Produce a compact sentence-cropped word diff (zero unchanged boilerplate lines; git with difflib fallback)."""
+    raw = ""
+    if shutil.which("git"):
+        cp = subprocess.run(
+            [
+                "git", "diff", "--no-index", "--no-ext-diff", "--color=never",
+                "-U0", "--word-diff=plain", "--", str(old_path), str(new_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if cp.returncode in (0, 1):
+            raw = cp.stdout
+    if not raw:
+        old_t = ps.read_utf8_exact(old_path, errors="replace") if old_path.is_file() else ""
+        new_t = ps.read_utf8_exact(new_path, errors="replace") if new_path.is_file() else ""
+        if old_t == new_t:
+            return ""
+        raw = _python_word_diff(old_t, new_t, old_label, new_label)
+
+    out_lines: list[str] = []
+    in_hunk = False
+    open_del = 0
+    open_ins = 0
+    for ln in raw.splitlines():
+        if not in_hunk:
+            if ln.startswith("diff --git ") or ln.startswith("index "):
+                continue
+            if ln.startswith("--- "):
+                out_lines.append(f"--- {old_label}")
+                continue
+            if ln.startswith("+++ "):
+                out_lines.append(f"+++ {new_label}")
+                continue
+            if ln.startswith("@@ "):
+                in_hunk = True
+                out_lines.append(ln)
+                continue
+            continue
+        if ln.startswith("@@ "):
+            open_del = 0
+            open_ins = 0
+            out_lines.append(ln)
+            continue
+        had_open = (open_del > 0) or (open_ins > 0)
+        has_marker = any(tok in ln for tok in ("[-", "-]", "{+", "+}"))
+        if not had_open and not has_marker:
+            # Skip pure unchanged context lines to keep Phase-3 audit compact
+            continue
+        # Track unbalanced multi-line [- ... -] / {+ ... +} spans
+        next_del = max(0, open_del + ln.count("[-") - ln.count("-]"))
+        next_ins = max(0, open_ins + ln.count("{+") - ln.count("+}"))
+        if not had_open and next_del == 0 and next_ins == 0 and _WORD_EDIT_RE.search(ln):
+            out_lines.append(_crop_line_to_changed_sentences(ln))
+        else:
+            out_lines.append(_window_long_diff_line(ln))
+        open_del, open_ins = next_del, next_ins
+    return "\n".join(out_lines)
+
+
+def write_phase3_word_diff(run_dir: Path, manifest: dict | None = None) -> Path | None:
+    """
+    Auto-emit `<run_dir>/context/phase3_word_diff.md` with compact sentence-cropped,
+    section-by-section baseline -> draft word diffs for `chief-editor` semantic audit before sign-off.
+    Returns the written path, or None if no baseline directory exists yet.
+    """
+    if manifest is None:
+        manifest_p = run_dir / "manifest.json"
+        if not manifest_p.is_file():
+            return None
+        manifest = ps.load_json(manifest_p)
+    base_dir = run_dir / "baseline"
+    base_sec_dir = run_dir / "baseline_sections"
+    if not base_dir.is_dir() and not base_sec_dir.is_dir():
+        return None
+
+    ctx_dir = run_dir / "context"
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    dest = ctx_dir / "phase3_word_diff.md"
+
+    secs_by_src: dict[str, list[dict]] = {}
+    for sec in manifest.get("sections", []):
+        secs_by_src.setdefault(sec.get("source_id", ""), []).append(sec)
+
+    blocks: list[tuple[str, str]] = []
+    modified_secs = 0
+    unchanged_secs = 0
+    new_secs = 0
+
+    for src in manifest.get("sources", []):
+        src_id = src["id"]
+        asm_p = run_dir / src["assembled_file"]
+        base_p = run_dir / src["baseline_file"]
+        if not asm_p.is_file():
+            continue
+        old_bytes = base_p.read_bytes() if base_p.is_file() else b""
+        new_bytes = asm_p.read_bytes()
+        src_secs = secs_by_src.get(src_id, [])
+
+        # Prefer section-by-section diffs when sections align with assembled bytes
+        can_sec = bool(src_secs) and not src.get("is_new") and base_sec_dir.is_dir()
+        if can_sec:
+            chunks: list[bytes] = []
+            for s in src_secs:
+                sp = run_dir / s["file"]
+                if not sp.is_file():
+                    can_sec = False
+                    break
+                chunks.append(sp.read_bytes())
+            if can_sec and _join_sections_clean(chunks, _detect_eol(chunks)) != new_bytes:
+                can_sec = False
+
+        if can_sec:
+            orig_existing = [s for s in src_secs if not s.get("is_new") and s.get("start_line", 0) > 0]
+            base_order = [s["id"] for s in sorted(orig_existing, key=lambda x: x["start_line"])]
+            cur_order = [s["id"] for s in orig_existing]
+            if base_order != cur_order:
+                blocks.append((
+                    f"`{src_id}` — Section Order Changed (`{src['basename']}`)",
+                    f"--- baseline/{src['basename']} (order)\n+++ assembled/{src['basename']} (order)\n"
+                    f"-order: {', '.join(base_order)}\n+order: {', '.join(cur_order)}",
+                ))
+            for s in src_secs:
+                sp = run_dir / s["file"]
+                b_rel = s.get("baseline_section_file")
+                bp = (run_dir / b_rel) if b_rel else None
+                if s.get("is_new") or bp is None or not bp.is_file():
+                    new_secs += 1
+                    body_lines = ps.read_utf8_exact(sp, errors="replace").splitlines()
+                    preview_lines = body_lines[:30]
+                    tail_note = [f"... (+{len(body_lines) - 30} more lines)"] if len(body_lines) > 30 else []
+                    diff_txt = f"--- /dev/null\n+++ assembled/{s['id']} (NEW)\n" + "\n".join(
+                        [*(f"+{ln}" for ln in preview_lines), *tail_note]
+                    )
+                    blocks.append((f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, NEW)", diff_txt))
+                elif bp.read_bytes() == sp.read_bytes():
+                    unchanged_secs += 1
+                else:
+                    modified_secs += 1
+                    d_txt = _compact_word_diff(bp, sp, f"baseline/{s['id']}", f"assembled/{s['id']}")
+                    if d_txt.strip():
+                        blocks.append((f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, {s.get('role', '')})", d_txt.rstrip()))
+        else:
+            if old_bytes == new_bytes:
+                unchanged_secs += max(1, len(src_secs))
+                continue
+            if src.get("is_new") or not base_p.is_file() or not old_bytes:
+                new_secs += max(1, len(src_secs))
+                body_lines = new_bytes.decode("utf-8", errors="replace").splitlines()
+                preview_lines = body_lines[:30]
+                tail_note = [f"... (+{len(body_lines) - 30} more lines)"] if len(body_lines) > 30 else []
+                diff_txt = f"--- /dev/null\n+++ assembled/{src['basename']} (NEW)\n" + "\n".join(
+                    [*(f"+{ln}" for ln in preview_lines), *tail_note]
+                )
+                blocks.append((f"`{src_id}` — `{src['basename']}` (NEW)", diff_txt))
+            else:
+                modified_secs += 1
+                d_txt = _compact_word_diff(base_p, asm_p, f"baseline/{src['basename']}", f"assembled/{src['basename']}")
+                if d_txt.strip():
+                    blocks.append((f"`{src_id}` — `{src['basename']}`", d_txt.rstrip()))
+
+    md_lines: list[str] = [
+        "# Phase 3 Word-Level Diff (Baseline -> Assembled)",
+        "",
+        "_Auto-generated compact sentence-cropped word diff for `chief-editor` semantic-preservation audit before sign-off._",
+        f"_Summary: {modified_secs} modified section(s), {new_secs} new section(s), {unchanged_secs} unchanged section(s) omitted._",
+        "",
+    ]
+    if not blocks:
+        md_lines.append("_No textual differences detected between baseline and assembled outputs._")
+    else:
+        for title, body in blocks:
+            md_lines.extend([f"## {title}", "", "````diff", body.rstrip(), "````", ""])
+
+    ps.atomic_write_bytes(dest, ("\n".join(md_lines).rstrip() + "\n").encode("utf-8"))
+    return dest
 
 
 def _word_or_unified_diff(old_path: Path, new_path: Path, old_label: str | None = None, new_label: str | None = None) -> str:
@@ -623,6 +906,319 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
     return notes
 
 
+_FIG_HEAD_SYNC_RE = re.compile(
+    r"^(?P<pre>[ \t]{0,3}#{2,4}[ \t]+)(?P<open_emph>\*{1,3}|_{1,2})?"
+    r"(?P<lbl>(?:Main\s+)?(?P<ed>Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(?P<num>\d+)\s*(?:\||:|\.|—|–))"
+    r"(?P<mid_emph>\*{1,3}|_{1,2})?(?P<sp>\s*)(?P<body>.+?)(?P<close>(?:[ \t]+#+)?[ \t]*)$",
+    re.IGNORECASE,
+)
+_FIG_BULLET_SYNC_RE = re.compile(
+    r"^(?P<pre>[ \t]{0,3}[-*+][ \t]+(?P<wrap>\*\*|__)(?:Main\s+)?(?P<ed>Extended\s+Data\s+|ED\s+)?Fig(?:ure)?\.?\s+(?P<num>\d+)\s*(?:\||:|—|–)\s*)"
+    r"(?P<body>(?:(?!\*\*|__).)+?)(?P<tail>(?P=wrap).*)$",
+    re.IGNORECASE,
+)
+_FIGSPEC_TRAILING_META_RE = re.compile(r"(\s*\((?:panels?\b|`)[^)]*\)\s*:?\s*)$", re.IGNORECASE)
+
+
+def _collect_unlocked_title_changes(
+    run_dir: Path,
+    manifest: dict,
+) -> tuple[tuple[str, str] | None, dict[str, tuple[str, str]]]:
+    """
+    Detect unlocked Manuscript H1 title and Figure/Extended Data Figure title changes between
+    Phase-0 baseline and staged assembled draft. Locked sections (`editable=False`) are never synced.
+    """
+    draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
+    if not draft_src:
+        return None, {}
+    base_p = run_dir / draft_src["baseline_file"]
+    asm_p = run_dir / draft_src["assembled_file"]
+    if not base_p.is_file() or not asm_p.is_file():
+        return None, {}
+
+    import split_manuscript as sm
+
+    base_txt = ps.read_utf8_exact(base_p)
+    asm_txt = ps.read_utf8_exact(asm_p)
+
+    secs = manifest.get("sections", [])
+    fm_sec = next((s for s in secs if s.get("role") == "frontmatter" or s.get("id") == "draft_full"), None)
+    h1_unlocked = True if fm_sec is None else bool(fm_sec.get("editable", True))
+    old_h1 = sm._extract_h1_title(base_txt)
+    new_h1 = sm._extract_h1_title(asm_txt)
+    h1_change = (old_h1, new_h1) if (h1_unlocked and old_h1 and new_h1 and old_h1 != new_h1) else None
+
+    locked_fig_keys = {
+        s["figure_key"]
+        for s in secs
+        if s.get("figure_key") and not s.get("editable", True)
+    }
+    old_figs = _extract_draft_fig_titles(base_txt)
+    new_figs = _extract_draft_fig_titles(asm_txt)
+    fig_changes: dict[str, tuple[str, str]] = {}
+    for fkey in sorted(
+        set(old_figs) & set(new_figs),
+        key=lambda k: (0 if k.startswith("Fig. ") else 1, int(k.rsplit(" ", 1)[-1])),
+    ):
+        if fkey in locked_fig_keys:
+            continue
+        if _norm_fig_title(old_figs[fkey]) != _norm_fig_title(new_figs[fkey]):
+            fig_changes[fkey] = (old_figs[fkey], new_figs[fkey])
+    return h1_change, fig_changes
+
+
+def _sync_figure_spec_titles(
+    fs_text: str,
+    h1_change: tuple[str, str] | None,
+    fig_changes: dict[str, tuple[str, str]],
+) -> tuple[str, list[str]]:
+    """Surgically update changed unlocked manuscript/figure titles in FIGURE_SPEC.md, preserving markup & EOLs."""
+    import check_integrity as ci
+
+    lines = fs_text.splitlines(keepends=True)
+    updated: list[str] = []
+    for idx, raw, clean in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=False):
+        eol = "\r\n" if raw.endswith("\r\n") else ("\n" if raw.endswith("\n") else "")
+        line_no_eol = raw[:-len(eol)] if eol else raw
+        if h1_change is not None:
+            old_h1, new_h1 = h1_change
+            if old_h1 in line_no_eol and new_h1 not in line_no_eol:
+                line_no_eol = line_no_eol.replace(old_h1, new_h1)
+                lines[idx] = line_no_eol + eol
+                if "Manuscript Title" not in updated:
+                    updated.append("Manuscript Title")
+                continue
+
+        if not fig_changes:
+            continue
+
+        mh = _FIG_HEAD_SYNC_RE.match(line_no_eol)
+        if mh:
+            fkey = _canon_fig_key(mh.group("ed"), mh.group("num"))
+            if fkey in fig_changes:
+                _, new_t = fig_changes[fkey]
+                open_e = mh.group("open_emph") or ""
+                mid_e = mh.group("mid_emph") or ""
+                body = mh.group("body")
+                end_e = ""
+                inner = body
+                if open_e and not mid_e and body.endswith(open_e):
+                    end_e = open_e
+                    inner = body[:-len(open_e)]
+                elif not open_e and not mid_e:
+                    for w_tok in ("***", "**", "__", "*", "_"):
+                        if inner.startswith(w_tok) and inner.endswith(w_tok) and len(inner) > 2 * len(w_tok):
+                            open_e_body = w_tok
+                            inner = inner[len(w_tok):-len(w_tok)]
+                            m_meta = _FIGSPEC_TRAILING_META_RE.search(inner)
+                            meta_tail = m_meta.group(1) if m_meta else ""
+                            core = inner[:m_meta.start()] if m_meta else inner
+                            colon_tail = ":" if core.rstrip().endswith(":") else ""
+                            core_clean = core.rstrip(":").strip()
+                            if _norm_fig_title(core_clean) != _norm_fig_title(new_t):
+                                lines[idx] = (
+                                    f"{mh.group('pre')}{mh.group('lbl')}{mh.group('sp')}"
+                                    f"{open_e_body}{new_t}{colon_tail}{meta_tail}{open_e_body}{mh.group('close')}{eol}"
+                                )
+                                if fkey not in updated:
+                                    updated.append(fkey)
+                            inner = ""
+                            break
+                    if not inner:
+                        continue
+                m_meta = _FIGSPEC_TRAILING_META_RE.search(inner)
+                meta_tail = m_meta.group(1) if m_meta else ""
+                core = inner[:m_meta.start()] if m_meta else inner
+                colon_tail = ":" if core.rstrip().endswith(":") else ""
+                core_clean = core.rstrip(":").strip()
+                if _norm_fig_title(core_clean) != _norm_fig_title(new_t):
+                    lines[idx] = (
+                        f"{mh.group('pre')}{open_e}{mh.group('lbl')}{mid_e}{mh.group('sp')}"
+                        f"{new_t}{colon_tail}{meta_tail}{end_e}{mh.group('close')}{eol}"
+                    )
+                    if fkey not in updated:
+                        updated.append(fkey)
+                continue
+
+        mb = _FIG_BULLET_SYNC_RE.match(line_no_eol)
+        if mb:
+            fkey = _canon_fig_key(mb.group("ed"), mb.group("num"))
+            if fkey in fig_changes:
+                _, new_t = fig_changes[fkey]
+                body = mb.group("body")
+                colon_tail = ":" if body.rstrip().endswith(":") else ""
+                body_no_colon = body.rstrip()[:-1] if colon_tail else body
+                m_meta = _FIGSPEC_TRAILING_META_RE.search(body_no_colon)
+                meta_tail = m_meta.group(1) if m_meta else ""
+                core_clean = (body_no_colon[:m_meta.start()] if m_meta else body_no_colon).strip()
+                if _norm_fig_title(core_clean) != _norm_fig_title(new_t):
+                    lines[idx] = f"{mb.group('pre')}{new_t}{meta_tail}{colon_tail}{mb.group('tail')}{eol}"
+                    if fkey not in updated:
+                        updated.append(fkey)
+    return "".join(lines), updated
+
+
+def _sync_cover_letter_titles(
+    cl_text: str,
+    h1_change: tuple[str, str] | None,
+    fig_changes: dict[str, tuple[str, str]],
+) -> tuple[str, list[str]]:
+    """Surgically update changed unlocked manuscript/figure titles in COVER_LETTER.md, preserving markup & EOLs."""
+    import check_integrity as ci
+
+    lines = cl_text.splitlines(keepends=True)
+    updated: list[str] = []
+    for idx, raw, _clean in ps.iter_markdown_lines(lines, ci._fence_toggle, skip_yaml=False):
+        eol = "\r\n" if raw.endswith("\r\n") else ("\n" if raw.endswith("\n") else "")
+        line_no_eol = raw[:-len(eol)] if eol else raw
+        changed_line = False
+        if h1_change is not None:
+            old_h1, new_h1 = h1_change
+            if old_h1 in line_no_eol and new_h1 not in line_no_eol:
+                line_no_eol = line_no_eol.replace(old_h1, new_h1)
+                changed_line = True
+                if "Manuscript Title" not in updated:
+                    updated.append("Manuscript Title")
+        for fkey, (old_t, new_t) in fig_changes.items():
+            if len(old_t) >= 8 and old_t in line_no_eol and new_t not in line_no_eol:
+                line_no_eol = line_no_eol.replace(old_t, new_t)
+                changed_line = True
+                if fkey not in updated:
+                    updated.append(fkey)
+        if changed_line:
+            lines[idx] = line_no_eol + eol
+    return "".join(lines), updated
+
+
+def _scan_stale_companion_artifacts(
+    draft_dir: Path,
+    h1_change: tuple[str, str] | None,
+    fig_changes: dict[str, tuple[str, str]],
+) -> list[str]:
+    """
+    Non-destructive read-only advisory scan of nearby `render_figures.py` and `Source_Data_*.xlsx`
+    files whenever unlocked manuscript or figure titles changed.
+    """
+    if h1_change is None and not fig_changes:
+        return []
+
+    title_pairs: list[tuple[str, str, str]] = []
+    if h1_change is not None and len(h1_change[0]) >= 8:
+        title_pairs.append(("Manuscript Title", h1_change[0], h1_change[1]))
+    for fkey, (old_t, new_t) in fig_changes.items():
+        if len(old_t) >= 8:
+            title_pairs.append((fkey, old_t, new_t))
+
+    cand_dirs: list[Path] = [
+        draft_dir,
+        draft_dir / "figures",
+        draft_dir / "source_data",
+        draft_dir / "scripts",
+        draft_dir.parent,
+        draft_dir.parent / "src",
+        draft_dir.parent / "scripts",
+        draft_dir.parent / "figures",
+        draft_dir.parent / "source_data",
+        draft_dir.parent / "results",
+    ]
+    if draft_dir.parent.name.lower() == "docs":
+        repo_root = draft_dir.parent.parent
+        cand_dirs.extend([
+            repo_root / "src",
+            repo_root / "src" / draft_dir.name,
+            repo_root / "scripts",
+            repo_root / "results",
+            repo_root / "results" / draft_dir.name,
+        ])
+
+    render_files: list[Path] = []
+    xlsx_files: list[Path] = []
+    seen_dirs: set[Path] = set()
+    seen_files: set[Path] = set()
+    for d in cand_dirs:
+        try:
+            d_res = d.resolve()
+        except OSError:
+            continue
+        if d_res in seen_dirs or not d_res.is_dir():
+            continue
+        seen_dirs.add(d_res)
+        try:
+            entries = sorted(d_res.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            e_res = entry.resolve()
+            if e_res in seen_files:
+                continue
+            low = entry.name.lower()
+            if low == "render_figures.py" or (low.endswith(".py") and "render_figures" in low):
+                seen_files.add(e_res)
+                render_files.append(e_res)
+            elif low.startswith("source_data_") and low.endswith(".xlsx"):
+                seen_files.add(e_res)
+                xlsx_files.append(e_res)
+
+    def _find_stale_labels(haystack: str) -> list[str]:
+        norm_hay = re.sub(r"\s+", " ", haystack)
+        stale: list[str] = []
+        for label, old_t, new_t in title_pairs:
+            norm_old = _norm_fig_title(old_t)
+            norm_new = _norm_fig_title(new_t)
+            if (old_t in haystack or (len(norm_old) >= 8 and norm_old in norm_hay)) and (
+                new_t not in haystack and (not norm_new or norm_new not in norm_hay)
+            ):
+                stale.append(label)
+        return stale
+
+    advisories: list[str] = []
+    for rf in render_files:
+        try:
+            txt = rf.read_bytes().decode("utf-8", errors="replace")
+            stale = _find_stale_labels(txt)
+        except OSError:
+            stale = []
+        if stale:
+            advisories.append(
+                f"ADVISORY [stale title]: {rf} still references old title(s) ({', '.join(stale)}) — "
+                f"update script and re-render manually (not modified)."
+            )
+        else:
+            advisories.append(
+                f"ADVISORY [companion check]: {rf} exists nearby — verify plotted titles match updated draft titles (not modified)."
+            )
+
+    for xf in xlsx_files:
+        stale: list[str] = []
+        try:
+            if xf.stat().st_size <= 50 * 1024 * 1024:
+                with zipfile.ZipFile(xf, "r") as zf:
+                    xml_chunks: list[str] = []
+                    for name in zf.namelist():
+                        if name in ("xl/workbook.xml", "xl/sharedStrings.xml") or (
+                            name.startswith("xl/worksheets/") and name.endswith(".xml")
+                        ):
+                            raw_xml = zf.read(name).decode("utf-8", errors="replace")
+                            xml_chunks.append(html.unescape(re.sub(r"<[^>]+>", " ", raw_xml)))
+                    if xml_chunks:
+                        stale = _find_stale_labels("\n".join(xml_chunks))
+        except Exception:
+            stale = []
+        if stale:
+            advisories.append(
+                f"ADVISORY [stale title]: {xf} contains old title(s) ({', '.join(stale)}) — "
+                f"review/regenerate Source Data workbook manually (not modified)."
+            )
+        else:
+            advisories.append(
+                f"ADVISORY [companion check]: {xf} exists nearby — verify Source Data headers/titles match updated draft titles (not modified)."
+            )
+
+    return advisories
+
+
 def _cleanup_backup_dir(bk_dir: Path, created_new: bool) -> None:
     try:
         if created_new:
@@ -635,12 +1231,16 @@ def _cleanup_backup_dir(bk_dir: Path, created_new: bool) -> None:
         pass
 
 
-def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[bool, list[str]]:
+def stage_verify_shadow(
+    run_dir: Path,
+    shadow_dir: Path | None = None,
+    shadow_subdir: str | None = None,
+) -> tuple[bool, list[str]]:
     """
-    Stage a self-contained `verify_shadow/<study_dir>/` directory containing untouched sibling
-    companion files from `draft`'s folder overlaid with the exact staged `assembled/*` files
-    preserving relative paths under `draft`'s directory so local `verify_*.py` scripts check
-    staged outputs safely.
+    Stage a self-contained `verify_shadow/<study_dir>/` (or `<shadow_root>/<shadow_subdir>/`) directory
+    containing untouched sibling companion files from `draft`'s folder overlaid with the exact staged
+    `assembled/*` files preserving relative paths so single-study and multi-study (`DOCS/<study>/draft.md`)
+    `verify_*.py` scripts check staged outputs safely.
     """
     manifest = ps.load_json(run_dir / "manifest.json")
     draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
@@ -649,17 +1249,35 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
     run_root = run_dir.resolve()
     shadow_root = (run_root / "verify_shadow").resolve()
     draft_parent = Path(draft_src["original_path"]).parent.resolve()
-    dest_dir = (shadow_dir if shadow_dir is not None else (shadow_root / draft_parent.name)).resolve()
+
+    rel_sub: Path | None = None
+    if shadow_subdir is not None:
+        raw_sub = shadow_subdir.strip().replace("\\", "/")
+        if not raw_sub or raw_sub in (".", "./") or Path(raw_sub).is_absolute():
+            return False, [f"ABORT: --shadow-subdir must be a non-empty relative path without '..': {shadow_subdir!r}"]
+        sub_parts = [p for p in Path(raw_sub).parts if p not in ("", ".")]
+        if not sub_parts or any(p == ".." for p in sub_parts):
+            return False, [f"ABORT: --shadow-subdir must not contain '..' traversal segments: {shadow_subdir!r}"]
+        rel_sub = Path(*sub_parts)
+        base_shadow_root = shadow_dir.resolve() if shadow_dir is not None else shadow_root
+        dest_dir = (base_shadow_root / rel_sub).resolve()
+        if not ps.is_rel_path(dest_dir, base_shadow_root) or dest_dir == base_shadow_root:
+            return False, [f"ABORT: --shadow-subdir escapes shadow root: {shadow_subdir!r}"]
+    else:
+        base_shadow_root = shadow_dir.resolve() if shadow_dir is not None else shadow_root
+        dest_dir = (shadow_dir if shadow_dir is not None else (shadow_root / draft_parent.name)).resolve()
+
     sentinel = dest_dir / ".pa_verify_shadow"
 
-    if dest_dir == draft_parent or ps.is_rel_path(draft_parent, dest_dir):
-        return False, [
-            f"ABORT: --stage-verify-shadow destination cannot be the live manuscript directory or an ancestor of it: {dest_dir}"
-        ]
-    if dest_dir == run_root or ps.is_rel_path(run_root, dest_dir):
-        return False, [
-            f"ABORT: --stage-verify-shadow destination cannot be run_dir or an ancestor of it: {dest_dir}"
-        ]
+    for check_p in ({dest_dir, base_shadow_root} if rel_sub is not None else {dest_dir}):
+        if check_p == draft_parent or ps.is_rel_path(draft_parent, check_p):
+            return False, [
+                f"ABORT: --stage-verify-shadow destination cannot be the live manuscript directory or an ancestor of it: {check_p}"
+            ]
+        if check_p == run_root or ps.is_rel_path(run_root, check_p):
+            return False, [
+                f"ABORT: --stage-verify-shadow destination cannot be run_dir or an ancestor of it: {check_p}"
+            ]
     if dest_dir == shadow_root:
         return False, [
             f"ABORT: --stage-verify-shadow destination must be a subdirectory under verify_shadow, not verify_shadow root: {dest_dir}"
@@ -700,7 +1318,8 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
                 copied_companions += 1
 
     # Overlay every submitted staged assembled file (`kind != "archive"`): preserve relative paths
-    # inside draft_parent first, then place external sources without clobbering existing sources OR companions.
+    # inside draft_parent first, then mirror multi-study sibling sources under base_shadow_root
+    # when `--shadow-subdir` is set, falling back to collision-safe placement in dest_dir.
     in_tree_srcs: list[tuple[dict, Path]] = []
     ext_srcs: list[tuple[dict, Path]] = []
     for src in manifest.get("sources", []):
@@ -711,6 +1330,10 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
             in_tree_srcs.append((src, orig_p))
         else:
             ext_srcs.append((src, orig_p))
+
+    orig_mirror_root: Path | None = None
+    if rel_sub is not None and len(draft_parent.parents) >= len(rel_sub.parts):
+        orig_mirror_root = draft_parent.parents[len(rel_sub.parts) - 1].resolve()
 
     overlaid: list[str] = []
     claimed: set[Path] = set(companion_targets)
@@ -729,16 +1352,33 @@ def stage_verify_shadow(run_dir: Path, shadow_dir: Path | None = None) -> tuple[
         asm_p = run_dir / src["assembled_file"]
         if not asm_p.is_file():
             return False, [f"ERROR: staged assembled file missing for verify_shadow: {asm_p}"]
-        cand = (dest_dir / orig_p.name).resolve()
-        if cand in claimed:
-            out_name = f"{src['id']}_{orig_p.name}"
-            cand = (dest_dir / out_name).resolve()
-        else:
-            out_name = orig_p.name
-        shutil.copy2(asm_p, cand)
-        claimed.add(cand)
-        overlaid.append(out_name)
+        mirrored = False
+        if orig_mirror_root is not None and ps.is_rel_path(orig_p, orig_mirror_root):
+            rel_ext = orig_p.relative_to(orig_mirror_root)
+            cand_ext = (base_shadow_root / rel_ext).resolve()
+            if ps.is_rel_path(cand_ext, base_shadow_root) and cand_ext not in claimed:
+                cand_ext.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(asm_p, cand_ext)
+                claimed.add(cand_ext)
+                overlaid.append(rel_ext.as_posix())
+                mirrored = True
+        if not mirrored:
+            cand = (dest_dir / orig_p.name).resolve()
+            if cand in claimed:
+                out_name = f"{src['id']}_{orig_p.name}"
+                cand = (dest_dir / out_name).resolve()
+            else:
+                out_name = orig_p.name
+            shutil.copy2(asm_p, cand)
+            claimed.add(cand)
+            overlaid.append(out_name)
 
+    if rel_sub is not None:
+        return True, [
+            f"VERIFY SHADOW STAGED: {dest_dir} "
+            f"(shadow_root={base_shadow_root}, subdir={rel_sub.as_posix()}, "
+            f"{copied_companions} companion(s), overlaid: {', '.join(overlaid)})"
+        ]
     return True, [
         f"VERIFY SHADOW STAGED: {dest_dir} ({copied_companions} companion(s), overlaid: {', '.join(overlaid)})"
     ]
@@ -813,6 +1453,7 @@ def _write_pre_apply_backup(
     manifest: dict,
     writes: list[tuple[Path, bytes]],
     backup_dir: Path,
+    source_records: list[dict] | None = None,
 ) -> tuple[bool, list[str], Path | None, bool]:
     """
     Write private (0o700/0o600 on POSIX), SHA-256-verified copies of every live file about to be
@@ -861,13 +1502,14 @@ def _write_pre_apply_backup(
         bk_dir.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
             os.chmod(bk_dir, 0o700)
-        for idx, (src, (target, new_bytes)) in enumerate(zip(manifest["sources"], writes)):
+        records = source_records if source_records is not None else manifest["sources"]
+        for idx, (src, (target, new_bytes)) in enumerate(zip(records, writes)):
             t_res = target.resolve()
             new_sha = ps.sha256_bytes(new_bytes)
             old_bytes: bytes | None = None
             if t_res.is_file():
                 old_bytes = t_res.read_bytes()
-            elif not src.get("is_new"):
+            elif not src.get("is_new") and src.get("baseline_file"):
                 # With --force after an external deletion of a non-new file, preserve its Phase-0 baseline copy
                 base_p = run_dir / src["baseline_file"]
                 if base_p.is_file():
@@ -1070,6 +1712,9 @@ def apply_staged(
     force: bool = False,
     backup: bool = True,
     backup_dir: Path | None = None,
+    sync_companion_titles: bool = False,
+    figure_spec_path: Path | None = None,
+    cover_letter_path: Path | None = None,
 ) -> tuple[bool, list[str]]:
     manifest = ps.load_json(run_dir / "manifest.json")
     msgs: list[str] = []
@@ -1080,6 +1725,8 @@ def apply_staged(
 
     # Pre-flight verification across ALL target files BEFORE writing ANY file
     writes: list[tuple[Path, bytes]] = []
+    write_sources: list[dict] = []
+    managed_targets: set[Path] = set()
     for src in manifest["sources"]:
         target = Path(src["original_path"]).resolve()
         asm_path = run_dir / src["assembled_file"]
@@ -1107,13 +1754,82 @@ def apply_staged(
                     f"Refusing to overwrite; pass --force only after manually reconciling."
                 ]
         writes.append((target, asm_path.read_bytes()))
+        write_sources.append(src)
+        managed_targets.add(target)
+
+    companion_sync_logs: list[str] = []
+    companion_advisories: list[str] = []
+    if sync_companion_titles:
+        draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
+        draft_dir = Path(draft_src["original_path"]).resolve().parent if draft_src else run_dir.parent
+
+        fs_target: Path | None = None
+        if figure_spec_path is not None:
+            fs_target = figure_spec_path.expanduser().resolve()
+            if not fs_target.is_file():
+                return False, [f"ABORT: --figure-spec path not found or not a regular file: {fs_target}"]
+            if fs_target in managed_targets:
+                return False, [f"ABORT: --figure-spec path overlaps a managed manifest source: {fs_target}"]
+        else:
+            default_fs = Path(manifest["figure_spec_path"]).resolve() if manifest.get("figure_spec_path") else (draft_dir / "FIGURE_SPEC.md").resolve()
+            if default_fs.is_file() and default_fs not in managed_targets:
+                fs_target = default_fs
+
+        cl_target: Path | None = None
+        if cover_letter_path is not None:
+            cl_target = cover_letter_path.expanduser().resolve()
+            if not cl_target.is_file():
+                return False, [f"ABORT: --cover-letter path not found or not a regular file: {cl_target}"]
+            if cl_target in managed_targets:
+                return False, [f"ABORT: --cover-letter path overlaps a managed manifest source: {cl_target}"]
+        else:
+            default_cl = (draft_dir / "COVER_LETTER.md").resolve()
+            if default_cl.is_file() and default_cl not in managed_targets:
+                cl_target = default_cl
+
+        if fs_target is not None and cl_target is not None and fs_target == cl_target:
+            return False, [f"ABORT: --figure-spec and --cover-letter resolve to the same file: {fs_target}"]
+
+        h1_change, fig_changes = _collect_unlocked_title_changes(run_dir, manifest)
+        if h1_change is not None or fig_changes:
+            if fs_target is not None:
+                orig_fs = ps.read_utf8_exact(fs_target)
+                synced_fs, fs_updated = _sync_figure_spec_titles(orig_fs, h1_change, fig_changes)
+                if synced_fs != orig_fs:
+                    writes.append((fs_target, synced_fs.encode("utf-8")))
+                    write_sources.append({
+                        "id": "companion_figure_spec",
+                        "kind": "companion",
+                        "original_path": str(fs_target),
+                        "is_new": False,
+                    })
+                    companion_sync_logs.append(
+                        f"SYNCED COMPANION [companion_figure_spec]: {fs_target} ({', '.join(fs_updated)})"
+                    )
+            if cl_target is not None:
+                orig_cl = ps.read_utf8_exact(cl_target)
+                synced_cl, cl_updated = _sync_cover_letter_titles(orig_cl, h1_change, fig_changes)
+                if synced_cl != orig_cl:
+                    writes.append((cl_target, synced_cl.encode("utf-8")))
+                    write_sources.append({
+                        "id": "companion_cover_letter",
+                        "kind": "companion",
+                        "original_path": str(cl_target),
+                        "is_new": False,
+                    })
+                    companion_sync_logs.append(
+                        f"SYNCED COMPANION [companion_cover_letter]: {cl_target} ({', '.join(cl_updated)})"
+                    )
+            companion_advisories = _scan_stale_companion_artifacts(draft_dir, h1_change, fig_changes)
 
     saved_backup_dir: Path | None = None
     bk_created_new = False
     bk_msgs: list[str] = []
     if backup:
         dest_bk = backup_dir if backup_dir is not None else _default_backup_dir(manifest, run_dir)
-        bk_ok, bk_msgs, saved_backup_dir, bk_created_new = _write_pre_apply_backup(run_dir, manifest, writes, dest_bk)
+        bk_ok, bk_msgs, saved_backup_dir, bk_created_new = _write_pre_apply_backup(
+            run_dir, manifest, writes, dest_bk, source_records=write_sources
+        )
         if not bk_ok:
             return False, bk_msgs
 
@@ -1132,8 +1848,12 @@ def apply_staged(
         return False, [f"ERROR during apply (rolled back cleanly): {exc}"]
 
     msgs.extend(bk_msgs)
-    for src, (target, _) in zip(manifest["sources"], writes):
+    for src, (target, _) in zip(write_sources, writes):
+        if src.get("kind") == "companion":
+            continue
         msgs.append(f"APPLIED [{src['id']}]: {target}")
+    msgs.extend(companion_sync_logs)
+    msgs.extend(companion_advisories)
 
     # Automatically synchronize passport.json on clean apply (preserving explicit Phase 4 audit_verdict!)
     if (run_dir / "passport.json").is_file():
@@ -1214,6 +1934,10 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="With --apply-staged / --export-staged / --restore-backup, bypass external modification or audit-hash checks")
     ap.add_argument("--export-staged", default=None, help="Export ALREADY-STAGED assembled/ files to a directory without re-assembling")
     ap.add_argument("--stage-verify-shadow", nargs="?", const="__DEFAULT__", default=None, help="Stage verify_shadow/<study_dir>/ with companions + exact staged assembled/ files (no re-assembly)")
+    ap.add_argument("--shadow-subdir", default=None, help="With --stage-verify-shadow, relative subdirectory path under verify_shadow/ (or custom shadow root) for multi-study verifier layouts (e.g. phage_specificity or docs/phage_specificity)")
+    ap.add_argument("--sync-companion-titles", action="store_true", help="With --apply-staged, sync changed unlocked manuscript/figure titles into --figure-spec and --cover-letter inside the same backup & rollback envelope, plus run a non-destructive advisory scan of nearby render_figures.py / Source_Data_*.xlsx")
+    ap.add_argument("--figure-spec", default=None, help="With --sync-companion-titles, explicit path to FIGURE_SPEC.md (default: manifest figure_spec_path or sibling FIGURE_SPEC.md)")
+    ap.add_argument("--cover-letter", default=None, help="With --sync-companion-titles, explicit path to COVER_LETTER.md (default: sibling COVER_LETTER.md)")
     ap.add_argument("--write-revision-diff", nargs="?", const="__DEFAULT__", default=None, help="Write coauthor-friendly REVISION_DIFF.md (default: <run_dir>/REVISION_DIFF.md or custom path)")
     args = ap.parse_args()
 
@@ -1228,6 +1952,10 @@ def main() -> int:
             or args.verify_roundtrip
             or args.check_ledger
             or args.stage_verify_shadow is not None
+            or args.shadow_subdir is not None
+            or args.sync_companion_titles
+            or args.figure_spec is not None
+            or args.cover_letter is not None
             or args.write_revision_diff is not None
         ):
             ap.error("--restore-backup must be run on its own (optional flags: --force, --remove-created)")
@@ -1248,6 +1976,12 @@ def main() -> int:
         ap.error("--backup-dir cannot be combined with --no-backup")
     if (args.backup_dir or args.no_backup) and not args.apply_staged:
         ap.error("--backup-dir and --no-backup can only be used with --apply-staged")
+    if args.sync_companion_titles and not args.apply_staged:
+        ap.error("--sync-companion-titles can only be used with --apply-staged")
+    if (args.figure_spec is not None or args.cover_letter is not None) and not args.sync_companion_titles:
+        ap.error("--figure-spec and --cover-letter can only be used with --sync-companion-titles")
+    if args.shadow_subdir is not None and args.stage_verify_shadow is None:
+        ap.error("--shadow-subdir can only be used with --stage-verify-shadow")
     if args.export_staged is not None and not args.export_staged.strip():
         ap.error("--export-staged requires a non-empty directory path")
 
@@ -1259,6 +1993,8 @@ def main() -> int:
         or args.export_staged is not None
         or args.write_audit_hashes
         or args.stage_verify_shadow is not None
+        or args.shadow_subdir is not None
+        or args.sync_companion_titles
         or args.write_revision_diff is not None
     ):
         ap.error("--verify-roundtrip cannot be combined with staged apply/export/hash/diff flags")
@@ -1306,7 +2042,7 @@ def main() -> int:
             return 1
     if args.stage_verify_shadow is not None:
         sh_dest = None if args.stage_verify_shadow == "__DEFAULT__" else Path(args.stage_verify_shadow).resolve()
-        s_ok, s_msgs = stage_verify_shadow(run_dir, sh_dest)
+        s_ok, s_msgs = stage_verify_shadow(run_dir, sh_dest, shadow_subdir=args.shadow_subdir)
         for m in s_msgs:
             print(m)
         if not s_ok:
@@ -1319,11 +2055,16 @@ def main() -> int:
             return 1
     if args.apply_staged:
         bk_dest = Path(args.backup_dir).expanduser().resolve() if args.backup_dir else None
+        fs_opt = Path(args.figure_spec).expanduser().resolve() if args.figure_spec else None
+        cl_opt = Path(args.cover_letter).expanduser().resolve() if args.cover_letter else None
         a_ok, a_msgs = apply_staged(
             run_dir,
             force=args.force,
             backup=(not args.no_backup),
             backup_dir=bk_dest,
+            sync_companion_titles=args.sync_companion_titles,
+            figure_spec_path=fs_opt,
+            cover_letter_path=cl_opt,
         )
         for m in a_msgs:
             print(m)

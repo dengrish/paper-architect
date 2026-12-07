@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 PA_REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -284,6 +285,7 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
             "sections/introduction.md",
             "sections/results.md",
             "sections/discussion.md",
+            "sections/figure_legends.md",
             "sections/methods.md",
             "sections/supplement.md",
             "sections/references.md",
@@ -400,6 +402,20 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
         self.assertIn("../paper-architect/scripts/check_integrity.py", pp_skill_txt)
         self.assertIn("../paper-architect/scripts/audit_numbers.py", pp_skill_txt)
         self.assertNotIn("<paper_polish_dir>/scripts/", pp_skill_txt)
+        for md_p in all_md_files:
+            self.assertNotIn("~/.gemini/config/skills/paper-polish", md_p.read_text(encoding="utf-8"), msg=f"Stale paper-polish path in {md_p}")
+        # Seventh-audit feature & workflow doc wiring checks
+        self.assertIn("phase3_word_diff.md", skill_txt)
+        self.assertIn("POST_ARCHITECT_RESTORE", skill_txt)
+        self.assertIn("POST_ARCHITECT_RESTORE", pp_skill_txt)
+        self.assertIn("--figure-spec", skill_txt)
+        self.assertIn("--ic-resolutions", skill_txt)
+        self.assertIn("--numbers-registry", skill_txt)
+        self.assertIn("--shadow-subdir", skill_txt)
+        self.assertIn("--sync-companion-titles", skill_txt)
+        self.assertIn("--lock-backmatter", skill_txt)
+        self.assertIn("set-editable", skill_txt)
+        self.assertIn("legend-harmonizer", ep_txt)
 
 
 class TestSplitter(_BasePaperArchitectTest):
@@ -680,6 +696,106 @@ class TestSplitter(_BasePaperArchitectTest):
         self.assertIn("<!-- keep comment -->", (run_edge / disc_sec["file"]).read_text(encoding="utf-8"))
         # Byte-exact round-trip
         self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_edge), "--verify-roundtrip")
+
+    # 3c. Seventh-audit splitter checks: default backmatter editable/backmatter_lock vs --lock-backmatter,
+    #     and count_words + whitespace (>60w) metrics across backmatter, supplement notes, and body prose
+    def test_seventh_audit_backmatter_default_lock_and_all_role_ws_stats(self) -> None:
+        # Construct an operator-heavy sentence where count_words <= 60 (standalone operators skipped by _HAS_WORD_CHAR_RE)
+        # while whitespace-delimited len(s.split()) > 60 (45 words + 11 numbers = 56 count_words; + 11 operators = 67 ws tokens).
+        op_heavy_sent = (
+            " ".join(f"term{i}" for i in range(1, 46))
+            + " = 1 ± 2 + 3 – 4 = 5 ± 6 + 7 – 8 = 9 ± 10 + 11."
+        )
+        gt60_both_sent = " ".join(f"word{i}" for i in range(1, 66)) + "."
+        bm_draft = self.tmp / "bm_ws_draft.md"
+        bm_supp = self.tmp / "bm_ws_supp.md"
+        bm_draft.write_text(
+            "# Backmatter and Whitespace Metrics Study\n\n"
+            "## Abstract\n\nConcise abstract sentence [1].\n\n"
+            "## Results\n\n### Operator-heavy analysis\n\n"
+            f"{op_heavy_sent}\n\n"
+            "## Table 1 | Summary\n\n| Col | Val |\n|---|---|\n"
+            f"| Row | {gt60_both_sent} |\n\n"
+            "## Data availability\n\n"
+            f"{gt60_both_sent}\n\n"
+            "## Code availability\n\n"
+            f"{op_heavy_sent}\n\n"
+            "## References\n\n"
+            f"1. Alpha, A. {gt60_both_sent}\n",
+            encoding="utf-8",
+        )
+        bm_supp.write_text(
+            "# Supplementary Information\n\n"
+            "## Supplementary Note 1 | Extended provenance\n\n"
+            f"{gt60_both_sent}\n\n"
+            f"{op_heavy_sent}\n",
+            encoding="utf-8",
+        )
+
+        # Default split: backmatter is editable=True with lock_mode="backmatter_lock"
+        run_def = self.tmp / "run_bm_default"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(bm_draft), "--supp", str(bm_supp), "--out", str(run_def),
+        )
+        m_def = self.load_manifest(run_def)
+        bms = [s for s in m_def["sections"] if s["role"] == "backmatter"]
+        self.assertEqual(len(bms), 2)
+        for s in bms:
+            self.assertTrue(s["editable"], msg=f"Backmatter {s['id']} must default to editable=True")
+            self.assertEqual(s.get("lock_mode"), "backmatter_lock")
+
+        # Verify both count_words and whitespace >60w stats across body, backmatter, and supplement notes
+        res_sec = next(s for s in m_def["sections"] if s["role"] == "results")
+        self.assertLessEqual(res_sec["metrics"]["max_sentence_words"], 60)
+        self.assertEqual(res_sec["metrics"]["sentences_gt_60w"], 0)
+        self.assertGreater(res_sec["metrics"]["ws_max_sentence_words"], 60)
+        self.assertEqual(res_sec["metrics"]["ws_sentences_gt_60w"], 1)
+
+        bm_data = next(s for s in bms if "Data" in s["heading"])
+        self.assertGreater(bm_data["metrics"]["max_sentence_words"], 60)
+        self.assertEqual(bm_data["metrics"]["sentences_gt_60w"], 1)
+        self.assertGreater(bm_data["metrics"]["ws_max_sentence_words"], 60)
+        self.assertEqual(bm_data["metrics"]["ws_sentences_gt_60w"], 1)
+
+        bm_code = next(s for s in bms if "Code" in s["heading"])
+        self.assertLessEqual(bm_code["metrics"]["max_sentence_words"], 60)
+        self.assertEqual(bm_code["metrics"]["sentences_gt_60w"], 0)
+        self.assertGreater(bm_code["metrics"]["ws_max_sentence_words"], 60)
+        self.assertEqual(bm_code["metrics"]["ws_sentences_gt_60w"], 1)
+
+        supp_note = next(s for s in m_def["sections"] if s["role"] == "supplement" and "Note 1" in s["heading"])
+        self.assertGreater(supp_note["metrics"]["max_sentence_words"], 60)
+        self.assertEqual(supp_note["metrics"]["sentences_gt_60w"], 1)
+        self.assertEqual(supp_note["metrics"]["ws_sentences_gt_60w"], 2)
+
+        # Non-prose roles (`references`, `tables`) stay excluded from prose >60w tracking
+        ref_sec = next(s for s in m_def["sections"] if s["role"] == "references")
+        tbl_sec = next(s for s in m_def["sections"] if s["role"] == "tables")
+        for non_prose in (ref_sec, tbl_sec):
+            self.assertEqual(non_prose["metrics"]["sentences_gt_60w"], 0)
+            self.assertEqual(non_prose["metrics"]["ws_sentences_gt_60w"], 0)
+
+        # manuscript_map.md renders Backmatter lock note and `(ws:...)` discrepancy badge
+        map_txt = (run_def / "context" / "manuscript_map.md").read_text(encoding="utf-8")
+        self.assertIn("Backmatter lock (`backmatter_lock`)", map_txt)
+        self.assertIn("(ws:1)", map_txt)
+        self.assertIn("(ws:2)", map_txt)
+
+        # --lock-backmatter hard-locks backmatter (editable=False, lock_mode="locked")
+        run_locked = self.tmp / "run_bm_locked"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(bm_draft), "--out", str(run_locked), "--lock-backmatter",
+        )
+        m_locked = self.load_manifest(run_locked)
+        bms_locked = [s for s in m_locked["sections"] if s["role"] == "backmatter"]
+        self.assertEqual(len(bms_locked), 2)
+        for s in bms_locked:
+            self.assertFalse(s["editable"])
+            self.assertEqual(s.get("lock_mode"), "locked")
+        map_locked = (run_locked / "context" / "manuscript_map.md").read_text(encoding="utf-8")
+        self.assertNotIn("Backmatter lock (`backmatter_lock`)", map_locked)
 
 
 class TestTransferLedger(_BasePaperArchitectTest):
@@ -1159,6 +1275,247 @@ class TestAssemblerAndBackup(_BasePaperArchitectTest):
             self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--restore-backup", str(sym_bk))
             self.assertIn("Old 84.2%", real_d.read_text(encoding="utf-8"))
 
+    # 5c. Seventh-audit assembler checks: auto-emitted context/phase3_word_diff.md (+ _python_word_diff fallback),
+    #     --stage-verify-shadow --shadow-subdir + traversal rejection, and --apply-staged --sync-companion-titles + rollback
+    def test_seventh_audit_phase3_diff_shadow_subdir_and_companion_sync(self) -> None:
+        import assemble_manuscript as am
+
+        # Build a multi-study layout: <repo>/docs/phage_study/{draft.md, SUPPLEMENTARY.md, REFERENCES.md, FIGURE_SPEC.md, COVER_LETTER.md}
+        # plus <repo>/docs/shared/EXT_SUPP.md, <repo>/src/render_figures.py, and <repo>/results/Source_Data_Fig1.xlsx
+        repo_dir = self.tmp / "multi_repo"
+        study_dir = repo_dir / "docs" / "phage_study"
+        shared_dir = repo_dir / "docs" / "shared"
+        src_dir = repo_dir / "src"
+        res_dir = repo_dir / "results"
+        for d in (study_dir, shared_dir, src_dir, res_dir):
+            d.mkdir(parents=True)
+
+        draft_p = study_dir / "draft.md"
+        supp_p = study_dir / "SUPPLEMENTARY.md"
+        ext_supp_p = shared_dir / "EXT_SUPP.md"
+        refs_p = study_dir / "REFERENCES.md"
+        figspec_p = study_dir / "FIGURE_SPEC.md"
+        cover_p = study_dir / "COVER_LETTER.md"
+        render_p = src_dir / "render_figures.py"
+        xlsx_p = res_dir / "Source_Data_Fig1.xlsx"
+
+        draft_p.write_text(SYNTHETIC_DRAFT, encoding="utf-8")
+        supp_p.write_text(SYNTHETIC_SUPP, encoding="utf-8")
+        ext_supp_p.write_text("# Shared Supp\n\n## Supplementary Note 4 | Sibling\n\nSibling metric 77.1%.\n", encoding="utf-8")
+        refs_p.write_text(SYNTHETIC_REFS, encoding="utf-8")
+        figspec_orig = (
+            "# Figure Specification\r\n\r\n"
+            "Manuscript: Phage receptor architecture governs host range\r\n\r\n"
+            "### Fig. 1 | Structural embeddings outperform homology (panels a–b)\r\n"
+            "- **1a**: Accuracy bars across 12,400 genomes.\r\n\r\n"
+            "### Fig. 2 | Receptor-binding swaps across jumps (panel a)\r\n"
+            "- **2a**: Clade fraction bar chart.\r\n\r\n"
+            "## Extended Data Figures\r\n\r\n"
+            "- **ED Fig. 1 | Quality control and provenance:** Completeness histogram.\r\n"
+        )
+        figspec_p.write_bytes(figspec_orig.encode("utf-8"))
+        cover_orig = (
+            "Dear Editors,\n\n"
+            "We submit our manuscript titled \"Phage receptor architecture governs host range\" for consideration.\n"
+            "In Fig. 1 (Structural embeddings outperform homology) we quantify accuracy, and in Fig. 2 "
+            "(Receptor-binding swaps across jumps) we evaluate jumps.\n"
+        )
+        cover_p.write_text(cover_orig, encoding="utf-8")
+        render_orig = (
+            "FIG1_TITLE = 'Structural embeddings outperform homology'\n"
+            "FIG2_TITLE = 'Receptor-binding swaps across jumps'\n"
+        )
+        render_p.write_text(render_orig, encoding="utf-8")
+        with zipfile.ZipFile(xlsx_p, "w") as zf:
+            zf.writestr(
+                "xl/sharedStrings.xml",
+                "<sst><si><t>Structural embeddings outperform homology</t></si></sst>",
+            )
+        xlsx_orig_bytes = xlsx_p.read_bytes()
+
+        run_dir = self.tmp / "run_p3_sync"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(draft_p),
+            "--supp", str(supp_p),
+            "--supp", str(ext_supp_p),
+            "--refs", str(refs_p),
+            "--figure-spec", str(figspec_p),
+            "--out", str(run_dir),
+        )
+
+        # Lock Fig. 2 legend so --sync-companion-titles MUST skip its title even if modified
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_dir), "--id", "legend_main_02", "--editable", "false",
+        )
+
+        # Edit frontmatter H1, Results_01 (long paragraph to test sentence cropping), unlocked Fig. 1,
+        # locked Fig. 2 (to verify skip), and unlocked Extended Data Fig. 1
+        fm_p = self.section_path(run_dir, "frontmatter")
+        fm_p.write_text(
+            fm_p.read_text(encoding="utf-8").replace(
+                "Phage receptor architecture governs host range",
+                "Structural phage receptor architecture predicts host range",
+            ),
+            encoding="utf-8",
+        )
+        r1_p = self.section_path(run_dir, "results_01")
+        r1_p.write_text(
+            "### Structural embeddings outperform sequence homology\n\n"
+            "Background opening sentence establishing long unchanged context across dozens of phage families so cropping drops distant unchanged context cleanly. "
+            "Across 12,400 phage genomes, protein language model (PLM) embeddings reached 84.2% accuracy (95% CI [82.1%, 86.3%], *P* = 1.4 × 10⁻¹², *n* = 1,240; Fig. 1a, b; Extended Data Fig. 1; Supplementary Note 1) [2, 4–5]. "
+            "Closing unchanged verification sentence that should stay compact in the cropped word diff.\n",
+            encoding="utf-8",
+        )
+        l1_p = self.section_path(run_dir, "legend_main_01")
+        l1_p.write_text(
+            l1_p.read_text(encoding="utf-8").replace(
+                "Structural embeddings outperform homology.",
+                "Protein language embeddings exceed sequence homology.",
+            ),
+            encoding="utf-8",
+        )
+        l2_p = self.section_path(run_dir, "legend_main_02")
+        l2_p.write_text(
+            l2_p.read_text(encoding="utf-8").replace(
+                "Receptor-binding swaps across jumps.",
+                "Locked Fig 2 title that must NOT sync.",
+            ),
+            encoding="utf-8",
+        )
+        led1_p = self.section_path(run_dir, "legend_ed_01")
+        led1_p.write_text(
+            led1_p.read_text(encoding="utf-8").replace(
+                "Quality control and provenance.",
+                "Quality control and genome completeness.",
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Auto-emitted context/phase3_word_diff.md on non-roundtrip assembly
+        r_asm = self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir))
+        self.assertIn("PHASE3 WORD DIFF WRITTEN", r_asm.stdout)
+        p3_path = run_dir / "context" / "phase3_word_diff.md"
+        self.assertTrue(p3_path.is_file())
+        p3_txt = p3_path.read_text(encoding="utf-8")
+        self.assertIn("# Phase 3 Word-Level Diff", p3_txt)
+        self.assertIn("`results_01`", p3_txt)
+        self.assertIn("`frontmatter`", p3_txt)
+        self.assertNotIn("## `abstract`", p3_txt)  # unchanged section omitted
+        self.assertTrue("[-achieved-]" in p3_txt or "{+reached+}" in p3_txt)
+
+        # 2. Pure-Python `_python_word_diff` fallback when git is unavailable
+        orig_which = shutil.which
+        shutil.which = lambda _cmd: None
+        try:
+            p3_fb = am.write_phase3_word_diff(run_dir)
+        finally:
+            shutil.which = orig_which
+        self.assertIsNotNone(p3_fb)
+        fb_txt = p3_path.read_text(encoding="utf-8")
+        self.assertIn("`results_01`", fb_txt)
+        self.assertIn("{+reached+}", fb_txt)
+        self.assertIn("[-achieved-]", fb_txt)
+        py_diff = am._python_word_diff("Alpha beta gamma.\n", "Alpha delta gamma.\n", "old", "new")
+        self.assertIn("[-beta-]{+delta+}", py_diff)
+
+        # 3. `--stage-verify-shadow --shadow-subdir <relpath>` + traversal / invalid CLI rejections
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--write-audit-hashes")
+        r_sh = self.run_ok(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir),
+            "--stage-verify-shadow",
+            "--shadow-subdir", "docs/phage_study",
+        )
+        self.assertIn("subdir=docs/phage_study", r_sh.stdout)
+        sh_leaf = run_dir / "verify_shadow" / "docs" / "phage_study"
+        self.assertTrue((sh_leaf / "draft.md").is_file())
+        self.assertTrue((sh_leaf / "SUPPLEMENTARY.md").is_file())
+        self.assertTrue((sh_leaf / ".pa_verify_shadow").is_file())
+        # Sibling multi-study source (`docs/shared/EXT_SUPP.md`) mirrored under `verify_shadow/docs/shared/EXT_SUPP.md`
+        self.assertTrue((run_dir / "verify_shadow" / "docs" / "shared" / "EXT_SUPP.md").is_file())
+
+        # Rejection of traversal, absolute, empty/dot --shadow-subdir, and standalone --shadow-subdir without --stage-verify-shadow
+        for bad_sub in ("../escape", "docs/../../escape", "/tmp/abs_shadow", ".", ""):
+            self.run_fail(
+                PA_SCRIPTS / "assemble_manuscript.py",
+                "--run-dir", str(run_dir),
+                "--stage-verify-shadow",
+                "--shadow-subdir", bad_sub,
+                expect_in="ABORT",
+            )
+        self.run_fail(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir),
+            "--shadow-subdir", "docs/phage_study",
+            expect_in="--stage-verify-shadow",
+        )
+
+        # CLI guards for --sync-companion-titles / --figure-spec / --cover-letter
+        self.run_fail(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir),
+            "--sync-companion-titles",
+            expect_in="--apply-staged",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir),
+            "--apply-staged",
+            "--figure-spec", str(figspec_p),
+            expect_in="--sync-companion-titles",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir),
+            "--apply-staged", "--sync-companion-titles",
+            "--figure-spec", str(self.tmp / "nonexistent_figspec.md"),
+            expect_in="not found",
+        )
+
+        # 4. `--apply-staged --sync-companion-titles` + non-destructive advisories + `--restore-backup` round-trip
+        bk_dir = self.tmp / "sync_bk"
+        r_apply = self.run_ok(
+            PA_SCRIPTS / "assemble_manuscript.py",
+            "--run-dir", str(run_dir),
+            "--apply-staged",
+            "--sync-companion-titles",
+            "--backup-dir", str(bk_dir),
+        )
+        self.assertIn("SYNCED COMPANION [companion_figure_spec]", r_apply.stdout)
+        self.assertIn("SYNCED COMPANION [companion_cover_letter]", r_apply.stdout)
+        self.assertIn("ADVISORY [stale title]", r_apply.stdout)
+        self.assertIn("render_figures.py", r_apply.stdout)
+        self.assertIn("Source_Data_Fig1.xlsx", r_apply.stdout)
+
+        # FIGURE_SPEC.md: unlocked H1, Fig. 1, ED Fig. 1 synced preserving `(panels a–b)`, bold/bullet markup & CRLF; locked Fig. 2 skipped!
+        fs_after_bytes = figspec_p.read_bytes()
+        self.assertIn(b"\r\n", fs_after_bytes)
+        fs_after = fs_after_bytes.decode("utf-8")
+        self.assertIn("Manuscript: Structural phage receptor architecture predicts host range", fs_after)
+        self.assertIn("### Fig. 1 | Protein language embeddings exceed sequence homology (panels a–b)", fs_after)
+        self.assertIn("### Fig. 2 | Receptor-binding swaps across jumps (panel a)", fs_after)
+        self.assertNotIn("Locked Fig 2 title", fs_after)
+        self.assertIn("- **ED Fig. 1 | Quality control and genome completeness:** Completeness histogram.", fs_after)
+
+        # COVER_LETTER.md: unlocked H1 & Fig. 1 synced; locked Fig. 2 untouched!
+        cl_after = cover_p.read_text(encoding="utf-8")
+        self.assertIn("Structural phage receptor architecture predicts host range", cl_after)
+        self.assertIn("Protein language embeddings exceed sequence homology", cl_after)
+        self.assertIn("Receptor-binding swaps across jumps", cl_after)
+        self.assertNotIn("Locked Fig 2 title", cl_after)
+
+        # Nearby render_figures.py & Source_Data_Fig1.xlsx were NOT modified (advisory only)
+        self.assertEqual(render_p.read_text(encoding="utf-8"), render_orig)
+        self.assertEqual(xlsx_p.read_bytes(), xlsx_orig_bytes)
+
+        # Full `--restore-backup` round-trip restores draft AND synced companions byte-for-byte!
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--restore-backup", str(bk_dir))
+        self.assertEqual(draft_p.read_text(encoding="utf-8"), SYNTHETIC_DRAFT)
+        self.assertEqual(figspec_p.read_bytes(), figspec_orig.encode("utf-8"))
+        self.assertEqual(cover_p.read_text(encoding="utf-8"), cover_orig)
+
 class TestRenumberer(_BasePaperArchitectTest):
     # 6. Renumberer torture test: prose numbers after Note, unmentioned Note tail, thematic H2 refs, YAML/math/CI/ref-links, post-Refs
     def test_renumber_torture_notes_thematic_refs_math_yaml(self) -> None:
@@ -1389,6 +1746,110 @@ class TestRenumberer(_BasePaperArchitectTest):
             "--draft", str(nor_d), "--renumber-citations", "--allow-no-refs-file",
         )
         self.assertIn("Cite [1] then [2].", nor_d.read_text(encoding="utf-8"))
+
+    # 6c. Seventh-audit renumberer checks: compact >=100 citation renumbering + fail-closed coverage guard
+    def test_seventh_audit_compact_ge100_and_fail_closed_guard(self) -> None:
+        # Build a 149-ref manuscript where ref 141 appears first, followed by compact >=100 citations,
+        # table citations, spaced citations, AND thousands/CI/count brackets that MUST stay untouched.
+        refs_lines = ["# References\n\n"]
+        for i in range(1, 150):
+            refs_lines.append(f"{i}. Author{i}, A. Distinct paper number {i} title. J. Virol. {i}, 1–10 (2024).\n")
+        refs_txt = "".join(refs_lines)
+
+        # Cite all 149 refs in an order that forces non-trivial renumbering across >=100 compact lists
+        draft_txt = (
+            "# Compact >=100 Citations and Count Brackets\n\n"
+            "## Results\n\n"
+            "First appearance cites compact high refs [141,142] and [39,101,102] and ref. [23]. "
+            "Complex mixed range [4–7,21,41–45,49,105–132] follows alongside remaining citations "
+            "[1–3,8–20,22,24–38], [40,46–48,50–85], and [86–100,103–104,133–140,143–149].\n\n"
+            "| Regime | Source |\n|---|---|\n| Core | [109,110] |\n| LOPO [23] | [141,142] |\n\n"
+            "Non-citation literals preserved: cohort counts [1,005], array [1,200, 1,450], "
+            "95% CI [1, 2], and legend `CB2` = Topology/LOPO [2] and `CB23` = Topology/LOPO [23].\n"
+        )
+        supp_txt = (
+            "# Supplementary Information\n\n"
+            "## Supplementary Note 1 | Shared Bib Check\n\n"
+            "Shared bibliography cites [141,142] and [39,101,102], while keeping [1,005] and `CB2` = Topology/LOPO [2].\n"
+        )
+
+        d_p = self.tmp / "c149_draft.md"
+        r_p = self.tmp / "c149_refs.md"
+        s_p = self.tmp / "c149_supp.md"
+        d_p.write_text(draft_txt, encoding="utf-8")
+        r_p.write_text(refs_txt, encoding="utf-8")
+        s_p.write_text(supp_txt, encoding="utf-8")
+
+        res = self.run_ok(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(d_p), "--refs", str(r_p), "--supp", str(s_p), "--renumber-citations",
+        )
+        self.assertIn("BIJECTION VERIFIED", res.stdout)
+        new_d = d_p.read_text(encoding="utf-8")
+        new_r = r_p.read_text(encoding="utf-8")
+        new_s = s_p.read_text(encoding="utf-8")
+        # Old [141,142] became [1,2] (or [1–2]) and Author141 moved to slot 1; old [39,101,102] became [3–5]
+        self.assertIn("1. Author141, A.", new_r)
+        self.assertIn("2. Author142, A.", new_r)
+        self.assertIn("3. Author39, A.", new_r)
+        self.assertIn("4. Author101, A.", new_r)
+        self.assertIn("5. Author102, A.", new_r)
+        self.assertIn("6. Author23, A.", new_r)
+        self.assertIn("ref. [6]", new_d)
+        # Non-citation thousands/CI/count brackets completely untouched in both draft and supp
+        for lit in ("[1,005]", "[1,200, 1,450]", "95% CI [1, 2]", "`CB2` = Topology/LOPO [2]", "`CB23` = Topology/LOPO [23]", "| LOPO [23] |"):
+            self.assertIn(lit, new_d)
+        self.assertIn("[1,005]", new_s)
+        self.assertIn("`CB2` = Topology/LOPO [2]", new_s)
+        self.assertNotIn("[141,142]", new_s)
+        # Verify check_integrity reports 149/149 sequential with 0 uncited and 0 out-of-order
+        ci_res = self.run_ok(
+            PA_SCRIPTS / "check_integrity.py", "--preflight", "--json",
+            "--new", str(d_p), "--refs", str(r_p),
+        )
+        ci_cites = json.loads(ci_res.stdout)["citations"]
+        self.assertEqual(ci_cites["new_unique"], 149)
+        self.assertEqual(ci_cites["uncited_refs"], [])
+        self.assertEqual(ci_cites["out_of_order_first_appearance"], [])
+
+        # Fail-closed abort on unmapped citation-like brackets (`[1; 2]` and word-attached `studies[1–60]`)
+        # without modifying live files
+        bad_refs = self.tmp / "fc_refs.md"
+        bad_refs.write_text("".join(f"{i}. Ref{i}.\n" for i in range(1, 71)), encoding="utf-8")
+
+        bad_semi = self.tmp / "fc_semi.md"
+        semi_orig = "# T\n\n## Results\n\nValid [2] and [1], plus unmapped semicolon cite [1; 2].\n"
+        bad_semi.write_text(semi_orig, encoding="utf-8")
+        self.run_fail(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(bad_semi), "--refs", str(bad_refs), "--renumber-citations",
+            expect_in="bracket-coverage guard",
+        )
+        self.assertEqual(bad_semi.read_text(encoding="utf-8"), semi_orig)
+
+        bad_att = self.tmp / "fc_att.md"
+        att_orig = "# T\n\n## Results\n\nValid [2] and [1], plus wide attached studies[1–60].\n"
+        bad_att.write_text(att_orig, encoding="utf-8")
+        self.run_fail(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(bad_att), "--refs", str(bad_refs), "--renumber-citations",
+            expect_in="bracket-coverage guard",
+        )
+        self.assertEqual(bad_att.read_text(encoding="utf-8"), att_orig)
+
+        # Fail-closed abort on unmapped citation-like bracket inside live shared-bib --supp companion
+        good_d = self.tmp / "fc_good_d.md"
+        good_d.write_text("# T\n\n## Results\n\nValid [2] then [1].\n", encoding="utf-8")
+        bad_s = self.tmp / "fc_bad_s.md"
+        bad_s_orig = "# SI\n\n## Supplementary Note 1\n\nCompanion unmapped [1; 2].\n"
+        bad_s.write_text(bad_s_orig, encoding="utf-8")
+        self.run_fail(
+            PA_SCRIPTS / "renumber_manuscript.py",
+            "--draft", str(good_d), "--refs", str(bad_refs), "--supp", str(bad_s), "--renumber-citations",
+            expect_in="bracket-coverage guard",
+        )
+        self.assertEqual(good_d.read_text(encoding="utf-8"), "# T\n\n## Results\n\nValid [2] then [1].\n")
+        self.assertEqual(bad_s.read_text(encoding="utf-8"), bad_s_orig)
 
 class TestAuditAndIntegrity(_BasePaperArchitectTest):
     # 7. audit_numbers --strict-architect & check_integrity (--old-refs, --section-check, short-draft guard)
@@ -1816,9 +2277,10 @@ class TestAuditAndIntegrity(_BasePaperArchitectTest):
             self.assertNotIn("_(1, 2)", rx.pattern)
         toks_id = set(an.extract_numbers_with_context("Id 10–20%_foo and 2–5-fold_change and 10–20kb_bar.").keys())
         self.assertFalse(toks_id & {"10%", "20%", "2x", "5x", "10kb", "20kb"}, msg=f"Unexpected unit propagation: {toks_id}")
+        # Under the k-fold CV context guard, `5-fold CV` intentionally stays scalar `"5"` (not `"5x"`)
         self.assertEqual(
             sorted(an.extract_numbers_with_context("We compared 10 to 20% and applied 2 to 5-fold CV.").keys()),
-            ["10", "2", "20%", "5x"],
+            ["10", "2", "20%", "5"],
         )
         self.assertEqual(
             sorted(an.extract_numbers_with_context("From 10 to 20k and 2 to 5h and from -1.2 to -0.5 × 10^-3.").keys()),
@@ -1890,6 +2352,494 @@ class TestAuditAndIntegrity(_BasePaperArchitectTest):
         )
         deep_files = {x.get("file") for x in json.loads(r_deep.stdout)["supp_integrity"]["markup_unbalanced"]}
         self.assertEqual(deep_files, {"a/si/SI.md", "b/si/SI.md"})
+
+    # 7e. Seventh-audit citation parser & thousands/count-bracket acceptance/rejection matrix
+    def test_seventh_audit_citation_parser_thousands_and_count_brackets(self) -> None:
+        import audit_numbers as an
+        import check_integrity as ci
+
+        # ACCEPTED citation brackets
+        accepted_cases = [
+            ("39,101,102", "previous work", ".", 149, [39, 101, 102]),
+            ("39,101,102", "previous work ", ".", 149, [39, 101, 102]),
+            ("40,103,104", "phage taxonomy ", ".", 149, [40, 103, 104]),
+            (
+                "4–7,21,41–45,49,105–132",
+                "broad survey ",
+                ".",
+                149,
+                [4, 5, 6, 7, 21, 41, 42, 43, 44, 45, 49, *range(105, 133)],
+            ),
+            ("12,134,135", "studies ", ".", 149, [12, 134, 135]),
+            ("141,142", "models ", ".", 149, [141, 142]),
+            ("109,110", "| ", " |", 149, [109, 110]),
+            ("23", "see ref. ", ".", 149, [23]),
+            ("23", "prior studies ", ".", 149, [23]),
+            ("121", "Noonan et al. ", ".", 149, [121]),
+        ]
+        for grp, before, after, max_ref, expected in accepted_cases:
+            got = ci._parse_valid_cite_group(grp, before, after, max_ref=max_ref)
+            self.assertEqual(got, expected, msg=f"Expected ACCEPT for [{grp}] with before={before!r}, after={after!r}")
+
+        # REJECTED thousands, spaced arrays, non-ascending, out-of-range, and count-label brackets
+        rejected_cases = [
+            ("1,005", "cohort size ", ".", 149),
+            ("10,000", "genomes ", ".", 149),
+            ("1,000–2,000", "range ", ".", 149),
+            ("1,000, 2,000", "thresholds ", ".", 149),
+            ("1,200–1,450", "window ", ".", 149),
+            ("1,200, 1,450", "counts ", ".", 149),
+            ("500, 1,200", "counts ", ".", 149),
+            ("1,234", "genomes ", ".", 149),      # exceeds max_ref=149
+            ("1,234", "", ".", None),              # standalone (empty before)
+            ("234,100", "counts ", ".", None),     # space-preceded non-ascending
+            ("23", "`CB23` = Topology/LOPO ", ";", 149),
+            ("23", "CB23 = Topology/LOPO ", ";", 149),
+            ("18", "LG18 = Cross-viral-genus LOGO ", ";", 149),
+            ("20", "M20 = Breadth meta ", ";", 149),
+            ("23", "Topology/LOPO ", ".", 149),
+            ("23", "| LOPO ", " |", 149),
+            ("23", "Flags: LOPO ", ".", 149),
+        ]
+        for grp, before, after, max_ref in rejected_cases:
+            got = ci._parse_valid_cite_group(grp, before, after, max_ref=max_ref)
+            self.assertIsNone(got, msg=f"Expected REJECT for [{grp}] with before={before!r}, after={after!r}, got {got!r}")
+
+        # End-to-end stripping + parse_citations + audit_numbers check (no bogus `39101102` or `49105`)
+        doc = (
+            "# T\n\n## Results\n\n"
+            "Evidence [39,101,102] and [4–7,21,41–45,49,105–132] and [141,142] and ref. [23].\n\n"
+            "| Regime | Ref |\n|---|---|\n| LOPO [23] | [109,110] |\n\n"
+            "Counts [1,005], [10,000], [1,200, 1,450], [1,234], [234,100], and CB23 = Topology/LOPO [23].\n"
+        )
+        cites = set(ci.parse_citations(doc, max_ref=149))
+        for expected_id in (39, 101, 102, 4, 7, 21, 41, 45, 49, 105, 132, 141, 142, 109, 110, 23):
+            self.assertIn(expected_id, cites)
+        self.assertNotIn(234, cites)
+        self.assertNotIn(100, cites)
+        nums = set(an.extract_numbers_with_context(doc).keys())
+        self.assertIn("1005", nums)
+        self.assertIn("10000", nums)
+        self.assertIn("1200", nums)
+        self.assertIn("1450", nums)
+        self.assertNotIn("39101102", nums)
+        self.assertNotIn("49105", nums)
+
+    # 7f. Seventh-audit check_integrity cadence metrics, POST_ARCHITECT_RESTORE, Main legend thresholds,
+    #     --section-check on Backmatter/Legends, and PHROG acronym double-bug
+    def test_seventh_audit_cadence_restore_legends_section_check_and_phrog(self) -> None:
+        import check_integrity as ci
+
+        # 1. Cadence metrics + POST_ARCHITECT_RESTORE trigger vs non-trigger
+        staccato_txt = (
+            "# Cadence Study\n\n## Results\n\n"
+            "Phage genomes vary widely across ecosystems. "                                    # 6w (<=14, <=18, <=20)
+            "Tail fibers mediate early host adsorption. "                                      # 6w
+            "Structural folding separates major receptor classes. "                            # 6w -> choppy triplet #1
+            "We trained models across diverse bacterial hosts. "                               # 7w (all 4 within ±4w -> uniform run #1)
+            "Accuracy remained stable under held-out clade splits (n = 12) (Fig. 1) (P = 0.01).\n\n"  # >=3 total parens
+            "Second paragraph uses crisp short statements. "                                   # 6w
+            "Receptor switching tracks envelope composition closely. "                         # 6w
+            "Control splits confirmed low leakage rates. "                                     # 6w -> choppy triplet #2
+            "External cohorts validated this primary trend.\n"                                 # 6w -> uniform run #2
+        )
+        dens = ci.compute_density(staccato_txt)
+        self.assertGreaterEqual(dens["pct_short_le20"], 40.0)
+        self.assertGreaterEqual(dens["short_le14_count"], 8)
+        self.assertEqual(dens["choppy_le18_triplets"], 2)
+        self.assertEqual(dens["uniform_runs"], 2)
+        self.assertEqual(dens["heavy_total_paren_sents"], 1)
+
+        stac_p = self.tmp / "staccato.md"
+        stac_p.write_text(staccato_txt, encoding="utf-8")
+        r_stac_txt = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--preflight", "--new", str(stac_p))
+        self.assertIn("Cadence:", r_stac_txt.stdout)
+        self.assertIn("POST_ARCHITECT_RESTORE", r_stac_txt.stdout)
+        r_stac_json = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--preflight", "--json", "--new", str(stac_p))
+        stac_rep = json.loads(r_stac_json.stdout)
+        recs = stac_rep["preflight_recommendations"]
+        self.assertTrue(recs["pass1_sciwrite"].startswith("POST_ARCHITECT_RESTORE"))
+        self.assertTrue(recs["pass2_humanizer"].startswith("POST_ARCHITECT_RESTORE"))
+        self.assertIsNotNone(recs["cadence_restore_advisory"])
+        self.assertIn("POST_ARCHITECT_RESTORE", recs["cadence_restore_advisory"])
+
+        # When pass2_humanizer is already FULL (body em-dash present), pass1 & cadence_restore_advisory still emit POST_ARCHITECT_RESTORE
+        stac_em_p = self.tmp / "staccato_em.md"
+        stac_em_p.write_text(staccato_txt.replace("across ecosystems.", "across—ecosystems."), encoding="utf-8")
+        recs_em = json.loads(
+            self.run_ok(PA_SCRIPTS / "check_integrity.py", "--preflight", "--json", "--new", str(stac_em_p)).stdout
+        )["preflight_recommendations"]
+        self.assertTrue(recs_em["pass1_sciwrite"].startswith("POST_ARCHITECT_RESTORE"))
+        self.assertTrue(recs_em["pass2_humanizer"].startswith("FULL"))
+        self.assertIn("POST_ARCHITECT_RESTORE", recs_em["cadence_restore_advisory"])
+
+        # Non-trigger on <5-sentence short draft, standalone Abstract, and normal varied-cadence draft
+        short_p = self.tmp / "short_4sent.md"
+        short_p.write_text(
+            "# Short\n\n## Results\n\nOne short line. Two short line. Three short line. Four short line.\n",
+            encoding="utf-8",
+        )
+        recs_short = json.loads(
+            self.run_ok(PA_SCRIPTS / "check_integrity.py", "--preflight", "--json", "--new", str(short_p)).stdout
+        )["preflight_recommendations"]
+        self.assertIsNone(recs_short["cadence_restore_advisory"])
+        self.assertNotIn("POST_ARCHITECT_RESTORE", recs_short["pass1_sciwrite"])
+
+        abs_only_p = self.tmp / "abs_only.md"
+        abs_only_p.write_text(
+            "## Abstract\n\n"
+            "Short sentence one. Short sentence two. Short sentence three. "
+            "Short sentence four. Short sentence five. Short sentence six.\n",
+            encoding="utf-8",
+        )
+        recs_abs = json.loads(
+            self.run_ok(PA_SCRIPTS / "check_integrity.py", "--preflight", "--json", "--new", str(abs_only_p)).stdout
+        )["preflight_recommendations"]
+        self.assertIsNone(recs_abs["cadence_restore_advisory"])
+
+        varied_p = self.tmp / "varied.md"
+        varied_p.write_text(
+            "# Varied\n\n## Results\n\n"
+            "Across twelve independent viral collections representing broad taxonomic diversity, structural embeddings separated host genera cleanly while controlling for sequence similarity and sampling depth across all cohorts. "
+            "Tail swaps drove jumps. "
+            "Furthermore, when we stratified predictions by bacterial envelope architecture and restricted evaluation to strictly held-out genera without shared reference relatives, cross-family accuracy stayed strong across both Gram-positive and Gram-negative hosts. "
+            "Additional control evaluations excluding paralogous receptor clusters confirmed that classification performance did not stem from sequence memorization, phylogenetic leakage, or uneven database coverage across sampling campaigns. "
+            "Taken together, these orthogonal validation experiments indicate that folded receptor geometry provides a transferable structural signal for inferring host range across uncultured bacteriophage lineages.\n",
+            encoding="utf-8",
+        )
+        recs_var = json.loads(
+            self.run_ok(PA_SCRIPTS / "check_integrity.py", "--preflight", "--json", "--new", str(varied_p)).stdout
+        )["preflight_recommendations"]
+        self.assertIsNone(recs_var["cadence_restore_advisory"])
+        self.assertNotIn("POST_ARCHITECT_RESTORE", recs_var["pass1_sciwrite"])
+
+        # 2. Main figure legend thresholds: 240w PASS, 285w soft WARN (exit 0), 305w hard FAIL (exit 1 on --section-check),
+        #    plus ED legend 320w non-interference
+        def _mk_leg(prefix: str, total_ws: int) -> str:
+            pre_toks = prefix.split()
+            body_n = total_ws - len(pre_toks)
+            toks = [
+                ("Tok" if (i - 1) % 15 == 0 else "tok") + str(i) + ("." if (i % 15 == 0 or i == body_n) else "")
+                for i in range(1, body_n + 1)
+            ]
+            return prefix + " " + " ".join(toks) + "\n"
+
+        leg_240 = self.tmp / "leg_240.md"
+        leg_285 = self.tmp / "leg_285.md"
+        leg_305 = self.tmp / "leg_305.md"
+        leg_ed_320 = self.tmp / "leg_ed_320.md"
+        leg_240.write_text("## Main Figure Legends\n\n" + _mk_leg("**Fig. 1 | Clean title.**", 240), encoding="utf-8")
+        leg_285.write_text("## Main Figure Legends\n\n" + _mk_leg("**Fig. 1 | Crowded title.**", 285), encoding="utf-8")
+        leg_305.write_text("## Main Figure Legends\n\n" + _mk_leg("**Fig. 1 | Overcap title.**", 305), encoding="utf-8")
+        leg_ed_320.write_text(
+            "## Extended Data Figure Legends\n\n" + _mk_leg("**Extended Data Fig. 1 | Long ED title.**", 320),
+            encoding="utf-8",
+        )
+
+        r240 = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(leg_240))
+        j240 = json.loads(r240.stdout)
+        self.assertEqual(j240["verdict"], "PASS")
+        self.assertEqual(j240["hygiene"]["main_figure_legends"]["crowded_276_300w"], [])
+        self.assertEqual(j240["hygiene"]["main_figure_legends"]["over_300w"], [])
+
+        r285 = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(leg_285))
+        j285 = json.loads(r285.stdout)
+        self.assertEqual(j285["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(len(j285["hygiene"]["main_figure_legends"]["crowded_276_300w"]), 1)
+        self.assertEqual(j285["hygiene"]["main_figure_legends"]["over_300w"], [])
+
+        r305 = self.run_fail(
+            PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(leg_305),
+            expect_in="exceed 300w hard cap",
+        )
+        j305 = json.loads(r305.stdout)
+        self.assertEqual(j305["verdict"], "FAIL")
+        self.assertEqual(len(j305["hygiene"]["main_figure_legends"]["over_300w"]), 1)
+
+        # Preflight reports verdict=FAIL for >300w while keeping diagnostic exit 0; audit mode blocks newly >300w
+        r305_pre = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--preflight", "--json", "--new", str(leg_305))
+        self.assertEqual(json.loads(r305_pre.stdout)["verdict"], "FAIL")
+        self.run_fail(
+            PA_SCRIPTS / "check_integrity.py", "--old", str(leg_240), "--new", str(leg_305),
+            expect_in="exceed 300w hard cap",
+        )
+        # Pre-existing unchanged >300w in audit mode stays non-blocking (preexisting)
+        r305_preex = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--json", "--old", str(leg_305), "--new", str(leg_305))
+        self.assertTrue(json.loads(r305_preex.stdout)["preexisting"])
+
+        # Extended Data legend (320w) is NOT flagged as Main figure legend and passes --section-check!
+        red320 = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(leg_ed_320))
+        jed320 = json.loads(red320.stdout)
+        self.assertEqual(jed320["hygiene"]["main_figure_legends"]["legends"], [])
+        self.assertGreater(jed320["hygiene"]["density"]["body_words"], 300)
+
+        # 3. `--section-check` on `## Data availability` Backmatter and Main/ED Legends catches words, >60w, em-dash, mixed spelling & AI tells
+        gt60_line = " ".join(f"item{i}" for i in range(1, 65)) + "."
+        bm_chk = self.tmp / "sec_backmatter.md"
+        bm_chk.write_text(
+            "## Data availability\n\n"
+            "We delve into pivotal archival color and colour datasets—with spaced – en dash.\n\n"
+            f"{gt60_line}\n\n"
+            "## References\n\n1. Embedded ref with em—dash must stay skipped.\n",
+            encoding="utf-8",
+        )
+        r_bm = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(bm_chk))
+        j_bm = json.loads(r_bm.stdout)
+        self.assertEqual(j_bm["verdict"], "PASS_WITH_WARNINGS")
+        self.assertGreater(j_bm["hygiene"]["density"]["body_words"], 70)
+        self.assertEqual(len(j_bm["hygiene"]["density"]["body_sentences_gt_60w"]), 1)
+        self.assertEqual(j_bm["hygiene"]["em_dashes_body_new"], 1)  # embedded ## References em-dash skipped!
+        self.assertEqual(j_bm["hygiene"]["spaced_en_dashes_body"], 1)
+        self.assertTrue(j_bm["hygiene"]["mixed_uk_us_spelling"])
+        self.assertTrue(j_bm["hygiene"]["ai_tell_hits"])
+
+        for fname, hdr in (
+            ("sec_legend_main.md", "**Fig. 1 | Legend defects.**"),
+            ("sec_legend_ed.md", "**Extended Data Fig. 1 | ED legend defects.**"),
+        ):
+            leg_chk = self.tmp / fname
+            leg_chk.write_text(
+                "![Fig. 1](fig1.png)\n\n"
+                "{{fig:1}}\n\n"
+                f"{hdr} This legend delves into pivotal color and colour bars—with spaced – dash. "
+                f"{gt60_line}\n",
+                encoding="utf-8",
+            )
+            r_lg = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(leg_chk))
+            j_lg = json.loads(r_lg.stdout)
+            self.assertEqual(j_lg["verdict"], "PASS_WITH_WARNINGS")
+            self.assertGreater(j_lg["hygiene"]["density"]["body_words"], 70)
+            self.assertEqual(len(j_lg["hygiene"]["density"]["body_sentences_gt_60w"]), 1)
+            self.assertEqual(j_lg["hygiene"]["em_dashes_body_new"], 1)
+            self.assertEqual(j_lg["hygiene"]["spaced_en_dashes_body"], 1)
+            self.assertTrue(j_lg["hygiene"]["mixed_uk_us_spelling"])
+            self.assertTrue(j_lg["hygiene"]["ai_tell_hits"])
+
+        # 4. PHROG acronym double-bug fix
+        good_phrog = (
+            "# T\n\n## Results\n\n"
+            "Annotations used Prokaryotic Virus Remote Homologous Groups (PHROG) profiles. "
+            "Later PHROG clusters (PHROG 37889) were inspected alongside Protenix alignment (Protenix-MSA) "
+            "and probabilistic (PROB) models.\n"
+        )
+        defs_ok = ci.extract_defined_acronyms(good_phrog)
+        self.assertIn("PHROG", defs_ok)
+        self.assertIn("Protenix-MSA", defs_ok)
+        self.assertIn("PROB", defs_ok)
+        self.assertEqual(ci.find_used_before_defined(good_phrog, defs_ok), [])
+        self.assertEqual(ci.extract_undefined_acronyms(good_phrog, defs_ok), [])
+
+        # Reject `(PHROG 37889)`, verbatim echoes, non-pure transposed `(PHROG = 5)`, and low-initial transposed `Single longword (SLDW)`
+        for bad_txt, bad_acr in (
+            ("# T\n\n## Results\n\nCluster hits (PHROG 37889) appeared.\n", "PHROG"),
+            ("# T\n\n## Results\n\nPHROG PeiP/PeiW (PHROG) appeared.\n", "PHROG"),
+            ("# T\n\n## Results\n\nPHROG family (PHROG = 37889) appeared.\n", "PHROG"),
+            ("# T\n\n## Results\n\nProkaryotic Virus Remote Homologous Groups (PHROG = 5) appeared.\n", "PHROG"),
+            ("# T\n\n## Results\n\nSingle longword (SLDW) appeared.\n", "SLDW"),
+        ):
+            self.assertNotIn(
+                bad_acr,
+                ci.extract_defined_acronyms(bad_txt),
+                msg=f"Must reject false definition of {bad_acr} in: {bad_txt!r}",
+            )
+
+    # 7g. Seventh-audit audit_numbers checks: k-fold context guard, --figure-spec, lexical-overlap collisions,
+    #     --strict-partial-drops, and --ic-resolutions + --numbers-registry
+    def test_seventh_audit_numbers_kfold_figspec_collisions_partial_and_ic(self) -> None:
+        import audit_numbers as an
+
+        # 1. k-fold context guard: non-multiplicative CV/degeneracy/GC/constraint/stratified vs multiplicative fold-changes
+        non_mult_txt = (
+            "We ran 5-fold CV, 5-fold cluster cross-validation, 4-fold degenerate sites, "
+            "0-fold constraint, 4-fold GC, 0- and 4-fold degenerate codons, 2–5-fold CV, "
+            "2-5-fold stratified splits, and **5-fold** CV."
+        )
+        nm_toks = set(an.extract_numbers_with_context(non_mult_txt).keys())
+        self.assertFalse(nm_toks & {"0x", "2x", "4x", "5x"}, msg=f"Unexpected fold->x normalization: {nm_toks}")
+        self.assertTrue({"0", "2", "4", "5"}.issubset(nm_toks))
+
+        mult_txt = (
+            "We observed 3.4-fold enrichment, 5-fold enrichment in CV, 2.5-fold higher GC, "
+            "and 2.3-, 3.4-, and 4.5-fold gain."
+        )
+        m_toks = set(an.extract_numbers_with_context(mult_txt).keys())
+        for tok in ("3.4x", "5x", "2.5x", "2.3x", "4.5x"):
+            self.assertIn(tok, m_toks, msg=f"Multiplicative {tok} missing from {m_toks}")
+
+        # 2. --figure-spec explicit provenance pool (distinct from --supp) + accepted by --strict-architect
+        fs_old = self.tmp / "fs_old.md"
+        fs_new = self.tmp / "fs_new.md"
+        fs_spec = self.tmp / "fs_spec.md"
+        fs_old.write_text("# T\n\n## Results\n\nReceptor accuracy was 84.2% and burst latency 17.4 ms.\n", encoding="utf-8")
+        fs_new.write_text("# T\n\n## Results\n\nReceptor accuracy was 84.2% and plaque diameter 2.6 mm.\n", encoding="utf-8")
+        fs_spec.write_text(
+            "# Figure Spec\n\n"
+            "### Fig. 1 | Receptor kinetics\n"
+            "- Panel a: burst latency 17.42 ms and plaque diameter 2.61 mm across assays.\n",
+            encoding="utf-8",
+        )
+        r_fs = self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py",
+            "--strict-architect", "--show-all", "--json",
+            "--old", str(fs_old), "--new", str(fs_new), "--figure-spec", str(fs_spec),
+        )
+        c_fs = json.loads(r_fs.stdout)["conservation"]
+        self.assertTrue(c_fs["figure_spec_enabled"])
+        self.assertFalse(c_fs["supp_archive_enabled"])
+        self.assertEqual(c_fs["archived_in_supp"], 0)
+        self.assertEqual(c_fs["archived_in_figure_spec_rounded_count"], 1)
+        self.assertEqual(c_fs["unaccounted_count"], 0)
+        added_26 = next(x for x in c_fs["added_or_mutated"] if x["token"] == "2.6")
+        self.assertTrue(added_26["in_figure_spec"])
+        self.assertFalse(added_26["in_supp"])
+        self.assertEqual(added_26["figure_spec_higher_match"], "2.61")
+        # Text output tags `[in figure spec]`
+        r_fs_txt = self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py",
+            "--strict-architect", "--old", str(fs_old), "--new", str(fs_new), "--figure-spec", str(fs_spec),
+        )
+        self.assertIn("[in figure spec", r_fs_txt.stdout)
+
+        # 3. Lexical-overlap collision warning: unrelated `0.393` (lysis latency) vs `0.3927` (modularity)
+        col_old = self.tmp / "col_old.md"
+        col_new = self.tmp / "col_new.md"
+        col_supp_bad = self.tmp / "col_supp_bad.md"
+        col_supp_good = self.tmp / "col_supp_good.md"
+        col_old.write_text("# T\n\n## Results\n\nPlaque lysis latency coefficient reached 0.393 across temperate phages.\n", encoding="utf-8")
+        col_new.write_text("# T\n\n## Results\n\nPlaque lysis latency stayed consistent across temperate phages.\n", encoding="utf-8")
+        col_supp_bad.write_text("# SI\n\n## Supplementary Note 1\n\nBipartite community network modularity Q equaled 0.3927.\n", encoding="utf-8")
+        col_supp_good.write_text("# SI\n\n## Supplementary Note 1\n\nPlaque lysis latency coefficient equaled 0.3927 in temperate phages.\n", encoding="utf-8")
+
+        r_col_bad = self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py", "--json",
+            "--old", str(col_old), "--new", str(col_new), "--supp", str(col_supp_bad),
+        )
+        c_col_bad = json.loads(r_col_bad.stdout)["conservation"]
+        self.assertGreaterEqual(c_col_bad["lexical_collision_warnings_count"], 1)
+        self.assertTrue(c_col_bad["archived_in_supp_rounded"][0]["lexical_overlap_warning"])
+        r_col_bad_txt = self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py",
+            "--old", str(col_old), "--new", str(col_new), "--supp", str(col_supp_bad),
+        )
+        self.assertIn("WARNING: Lexical-overlap collisions", r_col_bad_txt.stdout)
+
+        r_col_good = self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py", "--json",
+            "--old", str(col_old), "--new", str(col_new), "--supp", str(col_supp_good),
+        )
+        c_col_good = json.loads(r_col_good.stdout)["conservation"]
+        self.assertEqual(c_col_good["lexical_collision_warnings_count"], 0)
+        self.assertFalse(c_col_good["archived_in_supp_rounded"][0]["lexical_overlap_warning"])
+
+        # 4. `--strict-partial-drops`: fail on `NOT in supp` vs pass when cleanly archived in `--supp`
+        pd_old = self.tmp / "pd_old.md"
+        pd_new = self.tmp / "pd_new.md"
+        pd_supp = self.tmp / "pd_supp.md"
+        pd_old.write_text("# T\n\n## Results\n\nCohort A tested 19 phyla.\n\nCohort B tested 19 phyla.\n", encoding="utf-8")
+        pd_new.write_text("# T\n\n## Results\n\nCohort A tested 19 phyla.\n\nCohort B remained consistent.\n", encoding="utf-8")
+        pd_supp.write_text("# SI\n\n## Supplementary Note 1\n\nCohort B tested 19 phyla.\n", encoding="utf-8")
+
+        r_pd_fail = self.run_fail(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-partial-drops", "--json",
+            "--old", str(pd_old), "--new", str(pd_new),
+            expect_in="partial_drops_not_in_supp",
+        )
+        c_pd_fail = json.loads(r_pd_fail.stdout)["conservation"]
+        self.assertEqual(c_pd_fail["partial_drops_not_in_supp_count"], 1)
+        self.assertTrue(c_pd_fail["partial_count_drops"][0]["not_in_supp"])
+
+        r_pd_ok = self.run_ok(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-partial-drops", "--json",
+            "--old", str(pd_old), "--new", str(pd_new), "--supp", str(pd_supp),
+        )
+        c_pd_ok = json.loads(r_pd_ok.stdout)["conservation"]
+        self.assertTrue(c_pd_ok["supp_archive_enabled"])
+        self.assertEqual(c_pd_ok["partial_drops_not_in_supp_count"], 0)
+        self.assertEqual(c_pd_ok["partial_drops_in_supp_count"], 1)
+
+        # 5. `--ic-resolutions` + `--numbers-registry`: verified pass, mismatched/missing-key reject, malformed exit 2
+        ic_old = self.tmp / "ic_old.md"
+        ic_new = self.tmp / "ic_new.md"
+        ic_reg = self.tmp / "numbers.json"
+        ic_res_ok = self.tmp / "ic_ok.json"
+        ic_res_bad = self.tmp / "ic_bad.json"
+        ic_res_mal = self.tmp / "ic_mal.json"
+
+        ic_old.write_text(
+            "# T\n\n## Results\n\nAccuracy 84.1%, gain 3.2-fold, and sensitivity 71.0%.\n",
+            encoding="utf-8",
+        )
+        ic_new.write_text(
+            "# T\n\n## Results\n\nAccuracy 84.2%, gain 3.4-fold, and sensitivity 71.5%.\n",
+            encoding="utf-8",
+        )
+        ic_reg.write_text(
+            json.dumps({
+                "main": {"accuracy_frac": 0.84184, "gain": 3.4},
+                "sensitivity_pct": "71.52%",
+            }),
+            encoding="utf-8",
+        )
+        ic_res_ok.write_text(
+            json.dumps({
+                "resolutions": [
+                    {"id": "IC-1", "old": "84.1%", "new": "84.2%", "registry_key": "main.accuracy_frac"},
+                    {"id": "IC-2", "old": "3.2x", "new": "3.4x", "registry_key": "main/gain"},
+                    {"id": "IC-3", "old": "71.0%", "new": "71.5%", "registry_key": "sensitivity_pct"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        for flag in ("--strict-architect", "--strict-no-add"):
+            r_ic = self.run_ok(
+                PA_SCRIPTS / "audit_numbers.py", flag, "--json",
+                "--old", str(ic_old), "--new", str(ic_new),
+                "--ic-resolutions", str(ic_res_ok), "--numbers-registry", str(ic_reg),
+            )
+            c_ic = json.loads(r_ic.stdout)["conservation"]
+            self.assertEqual(c_ic["ic_resolved_removed_count"], 3)
+            self.assertEqual(c_ic["ic_resolutions_rejected_count"], 0)
+            self.assertEqual(c_ic["unaccounted_count"], 0)
+            self.assertTrue(all(x.get("registry_verified") for x in c_ic["ic_resolved_removed"]))
+            self.assertTrue(all(x.get("ic_resolved") and x.get("ic_registry_verified") for x in c_ic["added_or_mutated"]))
+
+        # Mismatched value and missing registry key are rejected -> strict mode exits 1
+        ic_res_bad.write_text(
+            json.dumps([
+                {"id": "IC-1", "old": "84.1%", "new": "84.2%", "registry_key": "main.missing_key"},
+                {"id": "IC-2", "old": "3.2x", "new": "3.4x", "registry_key": "sensitivity_pct"},
+            ]),
+            encoding="utf-8",
+        )
+        r_ic_bad = self.run_fail(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-architect", "--json",
+            "--old", str(ic_old), "--new", str(ic_new),
+            "--ic-resolutions", str(ic_res_bad), "--numbers-registry", str(ic_reg),
+            expect_in="ic_resolutions_rejected",
+        )
+        c_ic_bad = json.loads(r_ic_bad.stdout)["conservation"]
+        self.assertEqual(c_ic_bad["ic_resolutions_rejected_count"], 2)
+
+        # Malformed --ic-resolutions (missing required fields or invalid JSON) fails closed with exit 2
+        ic_res_mal.write_text(json.dumps([{"id": "IC-9", "old": "1", "new": "2"}]), encoding="utf-8")
+        r_mal1 = run_py(
+            PA_SCRIPTS / "audit_numbers.py",
+            "--old", str(ic_old), "--new", str(ic_new), "--ic-resolutions", str(ic_res_mal),
+        )
+        self.assertEqual(r_mal1.returncode, 2)
+        ic_res_mal.write_text("{not valid json", encoding="utf-8")
+        r_mal2 = run_py(
+            PA_SCRIPTS / "audit_numbers.py",
+            "--old", str(ic_old), "--new", str(ic_new), "--ic-resolutions", str(ic_res_mal),
+        )
+        self.assertEqual(r_mal2.returncode, 2)
+        bad_reg = self.tmp / "bad_reg.json"
+        bad_reg.write_text("{broken", encoding="utf-8")
+        r_mal3 = run_py(
+            PA_SCRIPTS / "audit_numbers.py",
+            "--old", str(ic_old), "--new", str(ic_new), "--numbers-registry", str(bad_reg),
+        )
+        self.assertEqual(r_mal3.returncode, 2)
 
 class TestPassportAndWorkflow(_BasePaperArchitectTest):
     # 8. Reverse Outline, Resumable Material Passport (flock concurrency + resume tampering), and REVISION_DIFF.md export
@@ -2179,6 +3129,102 @@ class TestPassportAndWorkflow(_BasePaperArchitectTest):
         self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_d), "--id", "T_RV", "--status", "approved")
         r_rev = self.run_ok(PA_SCRIPTS / "manifest_ops.py", "revert-section", "--run-dir", str(run_d), "--section", "results_02", "--force")
         self.assertIn("transfer_ledger.py mark --event received", r_rev.stdout + r_rev.stderr)
+
+    # 8c. Seventh-audit manifest_ops.py set-editable checks (--role backmatter, --role legend_ed alias,
+    #     repeatable --id, atomic write + manuscript_map.md update, add-section backmatter lock, and error cases)
+    def test_seventh_audit_manifest_ops_set_editable(self) -> None:
+        paths = self._write_synthetic_bundle()
+        run_d = self.tmp / "run_set_editable"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(paths["draft"]), "--supp", str(paths["supp"]),
+            "--refs", str(paths["refs"]), "--out", str(run_d),
+        )
+
+        # 1. --role backmatter false -> editable=False, lock_mode="locked"; back to true -> lock_mode="backmatter_lock"
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--role", "backmatter", "--editable", "false",
+        )
+        bm = next(s for s in self.load_manifest(run_d)["sections"] if s["role"] == "backmatter")
+        self.assertFalse(bm["editable"])
+        self.assertEqual(bm.get("lock_mode"), "locked")
+        self.assertNotIn("Backmatter lock (`backmatter_lock`)", (run_d / "context" / "manuscript_map.md").read_text(encoding="utf-8"))
+
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--role", "backmatter", "--editable", "true",
+        )
+        bm2 = next(s for s in self.load_manifest(run_d)["sections"] if s["role"] == "backmatter")
+        self.assertTrue(bm2["editable"])
+        self.assertEqual(bm2.get("lock_mode"), "backmatter_lock")
+        self.assertIn("Backmatter lock (`backmatter_lock`)", (run_d / "context" / "manuscript_map.md").read_text(encoding="utf-8"))
+
+        # 2. --role legend_ed alias resolves to figure_legends_ed
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--role", "legend_ed", "--editable", "false",
+        )
+        ed_sec = next(s for s in self.load_manifest(run_d)["sections"] if s["role"] == "figure_legends_ed")
+        self.assertFalse(ed_sec["editable"])
+
+        # 3. Repeatable --id + explicit --lock-mode + clearing lock_mode with 'none'
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--editable", "false",
+            "--id", "results_01", "--id", "results_02", "--lock-mode", "frozen_for_review",
+        )
+        m_ids = {s["id"]: s for s in self.load_manifest(run_d)["sections"]}
+        self.assertFalse(m_ids["results_01"]["editable"])
+        self.assertFalse(m_ids["results_02"]["editable"])
+        self.assertEqual(m_ids["results_01"].get("lock_mode"), "frozen_for_review")
+        self.assertEqual(m_ids["results_02"].get("lock_mode"), "frozen_for_review")
+
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--editable", "true",
+            "--id", "results_01", "--lock-mode", "none",
+        )
+        m_ids2 = {s["id"]: s for s in self.load_manifest(run_d)["sections"]}
+        self.assertTrue(m_ids2["results_01"]["editable"])
+        self.assertNotIn("lock_mode", m_ids2["results_01"])
+
+        # 4. add-section --role backmatter gets lock_mode="backmatter_lock"
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "add-section",
+            "--run-dir", str(run_d), "--source", "draft",
+            "--id", "backmatter_02", "--role", "backmatter", "--heading", "Acknowledgements",
+        )
+        bm_added = next(s for s in self.load_manifest(run_d)["sections"] if s["id"] == "backmatter_02")
+        self.assertEqual(bm_added.get("lock_mode"), "backmatter_lock")
+
+        # 5. Error cases (exit != 0, manifest unchanged)
+        before_bytes = (run_d / "manifest.json").read_bytes()
+        # Missing both --id and --role
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--editable", "false",
+            expect_in="requires at least one --id or --role",
+        )
+        # Unknown --id
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--editable", "false", "--id", "no_such_section",
+            expect_in="unknown section ID",
+        )
+        # Invalid --role
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--editable", "false", "--role", "bogus_role",
+            expect_in="invalid --role",
+        )
+        # Valid --role with zero matching sections (`archive` not present)
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--editable", "false", "--role", "archive",
+            expect_in="no sections matched",
+        )
+        self.assertEqual((run_d / "manifest.json").read_bytes(), before_bytes)
 
 
 class TestMultiComponentRegressions(_BasePaperArchitectTest):

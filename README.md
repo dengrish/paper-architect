@@ -7,19 +7,19 @@
 **Two-stage computational biology manuscript suite** for Antigravity (and Agent Skills–compatible coding agents), bundling two complementary slash commands in one plugin:
 
 - **`/paper-architect`** — Multi-agent **macro-structure, section-by-section presentation, cross-section result placement, figure–text alignment, and lossless `scidedense` statistical density** for computational biology Markdown manuscripts targeting *Nature*, *Science*, *Cell*, *PNAS*, *Nature Methods*, *Nature Biotechnology*, *Nature Communications*, *PLOS Computational Biology*, *Bioinformatics*, and *bioRxiv*.
-- **`/paper-polish`** — **3-pass idempotent sentence-level phrasing and voice polish** (Pre-Flight → clarity/consistency → natural scientific voice → deterministic + fresh-context diff audit) under a **strict zero-number-mutation lock** with persistent pre-edit backups.
+- **`/paper-polish`** — **3-pass idempotent sentence-level phrasing and voice polish** (Pre-Flight → clarity/consistency → natural scientific voice → deterministic + fresh-context sentence-cropped diff audit) with **`POST_ARCHITECT_RESTORE`** post-compression cadence restoration, archival `SUPPLEMENTARY*.md` Pass-2 protection, a **strict zero-number-mutation lock**, and persistent pre-edit backups.
 
-Both skills treat all empirical findings and numbers as **assumed correct** and share one canonical pair of zero-dependency verification scripts (`audit_numbers.py` and `check_integrity.py`).
+Both skills treat all empirical findings and numbers as **assumed correct** and share one canonical pair of zero-dependency verification scripts (`skills/paper-architect/scripts/audit_numbers.py` and `skills/paper-architect/scripts/check_integrity.py`).
 
 ---
 
 ## How It Works (5 Phases, 2 Human Gates)
 
-1. **Phase 0 — Discovery, Deterministic Split & Gate 1:** Discovers the manuscript bundle (`draft.md`, `SUPPLEMENTARY*.md`, `REFERENCES*.md`, pre-existing `CUT_FINDINGS.md`, `FIGURE_SPEC.md`, `COVER_LETTER.md`, local `verify_*.py`, and sibling `*.template.md`), splits into individually owned section files with **byte-exact SHA-256 round-trip verification** and immutable per-section baselines (`baseline_sections/`), extracts a **Paragraph-Level Reverse Outline** (`MONOLITH >200w`, `MONOLITH 9s+`, `1-SENT WALL`) plus one-off/undefined acronym diagnostics, assigns disjoint Figure Legend ownership, and initializes a resumable **Material Passport** (`passport.json`).
-2. **Phase 1 — Read-Only Diagnosis, Peer Negotiation & Gate 2:** Specialist section agents (`abstract`, `intro`, `results-1..K`, `discussion`, read-only `supp-curator`) diagnose their sections against computational biology rubrics and propose cross-section moves/promotions/demotions/cuts. `chief-editor` synthesizes a lean 4-section `MASTER_BLUEPRINT.md` (active venue row & altitude, word budgets & subheading spine, Canonical Glossary & claim ceilings, and Transfer Ledger).
-3. **Phase 2 — Phased Restructuring & Integrated `scidedense`:** Executes approved edits in strict narrative dependency waves (`Wave 1A: Results` → `Wave 1B: Abstract / Intro / Discussion` → `Wave 2: Methods / Supplement / Archive / References`, auto-settling unchanged targets via `transfer_ledger.py settle-unchanged`), pulling cross-section transfers strictly from immutable verbatim excerpts.
-4. **Phase 3 — Staged Assembly, Overseer Coherence & Approved Renumbering:** Reassembles into staged `assembled/` files (never touching live files yet), refreshes `reverse_outline_diff.md`, runs `chief-editor` coherence, runs optional bijection-verified citation & Supplementary Note renumbering (`renumber_manuscript.py`, syncing `--supp` & `--archive` while auto-skipping independent SI bibliographies), and locks staged audit hashes + `verify_shadow/`.
-5. **Phase 4 — Independent Audit, Anti-Churn Review & Safe Staged Apply:** A fresh read-only `integrity-auditor` runs **Layer A** deterministic gates (`audit_numbers.py --strict-architect`, `check_integrity.py`, `transfer_ledger.py verify --assembled`, local `verify_*.py`), **Layer B** adversarial mistake audit, and **Layer C** Before → After Anti-Churn & Improvement Review (with transfer-safe `revert-section` rollback). Only after `AUDIT-PASS` does `assemble_manuscript.py --apply-staged --write-revision-diff` write a private SHA-256-verified pre-apply backup (`~/.paper_architect_backups/`), atomically apply the exact audited bytes, print a standalone `--restore-backup` command (`--remove-created` / `--force` supported), and export **`REVISION_DIFF.md`** (section-scoped diffs, with automatic whole-file fallback after renumbering) with `FINAL_REVIEW.md` and Companion Sync Check embedded.
+1. **Phase 0 — Discovery, Deterministic Split & Gate 1:** Discovers the manuscript bundle (`draft.md`, `SUPPLEMENTARY*.md`, `REFERENCES*.md`, pre-existing `CUT_FINDINGS.md`, `FIGURE_SPEC.md`, `COVER_LETTER.md`, `numbers.json`, local `verify_*.py`, and sibling `*.template.md`), splits into individually owned section files with **byte-exact SHA-256 round-trip verification** and immutable per-section baselines (`baseline_sections/`), computes prose + whitespace `>60w` stats across all prose roles (including Backmatter & Supplement), defaults Backmatter to `editable: true` under **Backmatter Lock** (`manifest_ops.py set-editable` toggles any role/section), extracts a **Paragraph-Level Reverse Outline** (`MONOLITH >200w`, `MONOLITH 9s+`, `1-SENT WALL`) plus one-off/undefined acronym diagnostics, assigns disjoint Figure Legend ownership, and initializes a resumable **Material Passport** (`passport.json`).
+2. **Phase 1 — Read-Only Diagnosis, Peer Negotiation & Gate 2:** Specialist section agents (`abstract`, `intro`, `results-1..K`, `discussion`, read-only `supp-curator`) diagnose their sections against computational biology rubrics and propose cross-section moves/promotions/demotions/cuts. `chief-editor` synthesizes a lean 4-section `MASTER_BLUEPRINT.md` (active venue row & altitude, word budgets & subheading spine, Canonical Glossary & anti-inflation claim ceilings, and Transfer Ledger + optional Gate-2 `--ic-resolutions` against `numbers.json`).
+3. **Phase 2 — Phased Restructuring & Integrated `scidedense`:** Executes approved edits in strict narrative dependency waves (`Wave 1A: Results` → `Wave 1B: Abstract / Intro / Discussion` → `Wave 2: sharded methods / supp-tables / supp-notes / backmatter / archive / references`, auto-settling unchanged targets via `transfer_ledger.py settle-unchanged`), pulling cross-section transfers strictly from immutable verbatim excerpts under the **Shared 8-Point Semantic-Preservation & Anti-Inflation Contract** and a mandatory worker `git diff --word-diff=plain` self-check.
+4. **Phase 3 — Staged Assembly, Legend Harmonizer, Mandatory Word-Diff Coherence & Approved Renumbering:** Reassembles into staged `assembled/` files (never touching live files yet), auto-emits `context/reverse_outline_diff.md` and **`context/phase3_word_diff.md`**, runs a single-pass **Legend Harmonizer** (`200–255w` Main target, `>275w` warn / `300w` cap, uniform CI/IQR/test style, visual-encoding & title-to-panel fidelity), runs `chief-editor`'s mandatory 8-point word-diff & full-Supplement stale-panel/Guide/Companion coherence audit, runs optional fail-closed bijection-verified citation & Supplementary Note renumbering (`renumber_manuscript.py`, syncing `--supp` & `--archive` while auto-skipping independent SI bibliographies), and locks staged audit hashes + multi-study-ready `verify_shadow/` (`--shadow-subdir`).
+5. **Phase 4 — Independent Audit, Anti-Churn Review & Safe Staged Apply:** A fresh read-only `integrity-auditor` runs **Layer A** deterministic gates (`audit_numbers.py --strict-architect` with `--figure-spec`, opt-in `--ic-resolutions` + `--numbers-registry`, lexical-overlap collision warnings, and `NOT in supp` partial-drop gating via `--strict-partial-drops`; `check_integrity.py` with cadence/`POST_ARCHITECT_RESTORE` diagnostics; `transfer_ledger.py verify --assembled`; local `verify_*.py`), **Layer B** 6-point adversarial mistake & anti-inflation audit on `context/phase3_word_diff.md`, and **Layer C** Before → After Anti-Churn & Improvement Review (per-section `IMPROVED` / `HYGIENE-ONLY` / `NEUTRAL` / `REGRESSED` rows + compression trade-off & cadence audit, with transfer-safe `revert-section` rollback). Only after `AUDIT-PASS` does `assemble_manuscript.py --apply-staged --write-revision-diff` (with optional `--sync-companion-titles`) write a private SHA-256-verified pre-apply backup (`~/.paper_architect_backups/`), atomically apply the exact audited bytes, print a standalone `--restore-backup` command (`--remove-created` / `--force` supported), export **`REVISION_DIFF.md`** with `FINAL_REVIEW.md` and Companion Sync Check embedded, and emit the `/paper-polish` Handoff Block (`POST_ARCHITECT_RESTORE` signal).
 
 ---
 
@@ -54,8 +54,8 @@ When installed, `/paper-polish` delegates Pass 1 to [`sciwrite`](https://github.
 
 ## Recommended 2-Stage Workflow (Both Bundled)
 
-1. **`/paper-architect`** — Macro-structure, section presentation, cross-section result transfer, figure–text alignment, and lossless `scidedense` statistical density rebalancing.
-2. **`/paper-polish`** — Uses `/paper-architect`'s Final Editorial Report Handoff Block (or runs standalone on an already-structured draft) to polish sentence rhythm, consistency, and natural scientific voice under a strict zero-number-mutation lock and persistent backup (`~/.local/share/paper-polish/backups/`).
+1. **`/paper-architect`** — Macro-structure, section presentation, cross-section result transfer, figure–text & legend alignment, and lossless `scidedense` statistical density rebalancing under the Shared 8-Point Semantic-Preservation & Anti-Inflation Contract.
+2. **`/paper-polish`** — Consumes `/paper-architect`'s Final Editorial Report Handoff Block (triggering **`POST_ARCHITECT_RESTORE`** on Main Body whenever post-compression cadence scars exist, while hard-banning `humanizer` Pass 2 on archival `SUPPLEMENTARY*.md`), or runs standalone on an already-structured draft, to polish sentence rhythm, consistency, and natural scientific voice using shared sibling scripts (`../paper-architect/scripts/`), sentence-cropped Layer B diffs, a strict zero-number-mutation lock, and persistent backups (`~/.local/share/paper-polish/backups/`).
 
 ---
 
@@ -70,32 +70,33 @@ paper-architect/
     ├── paper-architect/
     │   ├── SKILL.md                           # 5-phase Coordinator runbook
     │   ├── references/
-    │   │   ├── editorial_protocol.md          # Swarm Turn-1 checklist, Role→Rubric ownership map, briefs & fallback
-    │   │   ├── scidedense_rules.md            # Lossless density governance & Hard Invariants
+    │   │   ├── editorial_protocol.md          # Swarm Turn-1, 8-Point Shared Contract, Wave-2 sharding, Briefs A–G & fallback
+    │   │   ├── scidedense_rules.md            # Lossless density governance, Anti-Inflation & Anti-Wall rules
     │   │   ├── venue_profiles.md              # Nature/Science/Cell/PLOS caps, 3 archetypes & Altitude check
     │   │   └── sections/                      # Gold-standard comp-bio rubrics (Mensh & Kording,
     │   │       ├── abstract.md                #   Swales CARS, Gopen & Swan, Schimel, Rougier)
     │   │       ├── introduction.md
     │   │       ├── results.md
     │   │       ├── discussion.md
+    │   │       ├── figure_legends.md          # 200–255w Main discipline, 1-use acronym ban & Phase-3 Legend Harmonizer
     │   │       ├── methods.md
     │   │       ├── supplement.md
     │   │       ├── references.md
-    │   │       └── tables_backmatter.md
+    │   │       └── tables_backmatter.md       # Data-Cell Immutability Lock & default-editable Backmatter Lock
     │   ├── scripts/                           # Stdlib-only deterministic Python CLI suite
     │   │   ├── _pa_shared.py                  # Shared locks, atomic I/O & BOM/YAML/fence line scanner
-    │   │   ├── split_manuscript.py            # Fence/YAML/blockquote-safe splitter + Reverse Outline
-    │   │   ├── assemble_manuscript.py         # Staged apply, persistent backups/restore, verify_shadow & REVISION_DIFF.md
-    │   │   ├── manifest_ops.py                # Atomic reorder / add-section / add-source / revert-section
+    │   │   ├── split_manuscript.py            # Fence/YAML/blockquote-safe splitter, all-role >60w & Backmatter Lock
+    │   │   ├── assemble_manuscript.py         # phase3_word_diff.md, multi-study verify_shadow, --sync-companion-titles & backups
+    │   │   ├── manifest_ops.py                # Atomic reorder / add-section / add-source / set-editable / revert-section
     │   │   ├── transfer_ledger.py             # Lock-safe cross-section transfer tracker & verifier
     │   │   ├── passport.py                    # Resumable checkpoint state & external-tamper guard
-    │   │   ├── renumber_manuscript.py         # Bijection-verified citation & Supplementary Note renumberer
-    │   │   ├── audit_numbers.py               # Shared numeric conservation & --strict-architect / --strict-no-add blocker
-    │   │   └── check_integrity.py             # Shared citations, xrefs, markup, tables, {{placeholders}} & hygiene
+    │   │   ├── renumber_manuscript.py         # Fail-closed bijection-verified citation & Supplementary Note renumberer
+    │   │   ├── audit_numbers.py               # Shared numeric conservation (--figure-spec, --ic-resolutions, collision warnings)
+    │   │   └── check_integrity.py             # Shared citations, xrefs, cadence/POST_ARCHITECT_RESTORE, legends/backmatter & hygiene
     │   └── tests/
     │       └── test_paper_architect_scripts.py # Automated regression & packaging test suite (both skills)
     └── paper-polish/
-        └── SKILL.md                           # 3-pass idempotent phrasing & voice orchestrator (uses shared scripts)
+        └── SKILL.md                           # 3-pass idempotent phrasing, POST_ARCHITECT_RESTORE & voice orchestrator (shared scripts)
 ```
 
 ---

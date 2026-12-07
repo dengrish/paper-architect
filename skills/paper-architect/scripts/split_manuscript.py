@@ -222,8 +222,17 @@ def split_legend_block(
     return chunks
 
 
+NON_PROSE_ROLES = frozenset({
+    "references",
+    "tables",
+    "tables_header",
+    "tables_ed",
+    "tables_ed_header",
+})
+
+
 def raw_prose_stats(text: str, role: str = "") -> dict:
-    """Compute YAML/fence/comment-safe word, sentence, >60w, parenthetical, and number stats for non-body sections."""
+    """Compute YAML/fence/comment-safe word, sentence, >60w (count_words & whitespace), parenthetical, and number stats for non-body sections."""
     raw_lines = text.splitlines()
     paras: list[str] = []
     table_cell_texts: list[str] = []
@@ -258,16 +267,19 @@ def raw_prose_stats(text: str, role: str = "") -> dict:
 
     joined = " ".join(paras)
     words = ci.count_words(joined) + ci.count_words(" ".join(table_cell_texts))
-    track_prose_metrics = role in ("methods", "figure_legends_main", "figure_legends_ed", "")
+    track_prose_metrics = role not in NON_PROSE_ROLES
     sents = 0
     nums = 0
     content_parens = 0
     max_w = 0
     gt60 = 0
+    ws_max_w = 0
+    ws_gt60 = 0
     for para in paras:
         clean_p = ci.BARE_URL_RE.sub(" ", ci.MD_LINK_TEXT_RE.sub(r"\1", para))
         for s in ci.split_sentences(clean_p):
             w = ci.count_words(s)
+            ws_w = len(s.split())
             if w > 0:
                 sents += 1
                 nums += ci._count_inline_numbers(s)
@@ -278,11 +290,17 @@ def raw_prose_stats(text: str, role: str = "") -> dict:
                         max_w = w
                     if w > 60:
                         gt60 += 1
+                    if ws_w > ws_max_w:
+                        ws_max_w = ws_w
+                    if ws_w > 60:
+                        ws_gt60 += 1
     return {
         "words": words,
         "sentences": sents,
         "max_sentence_words": max_w,
         "sentences_gt_60w": gt60,
+        "ws_max_sentence_words": ws_max_w,
+        "ws_sentences_gt_60w": ws_gt60,
         "numbers": nums,
         "numbers_per_sentence": round(nums / max(sents, 1), 2) if sents else 0.0,
         "content_parens": content_parens if track_prose_metrics else 0,
@@ -377,6 +395,17 @@ def section_metrics(text: str, role: str) -> dict:
         d = _safe_body_density(text, role)
         paras = _extract_prose_paragraphs(text)
         max_para_w = max((ci.count_words(p) for p in paras), default=0)
+        ws_max_w = 0
+        ws_gt60 = 0
+        for p in paras:
+            clean_p = ci.BARE_URL_RE.sub(" ", ci.MD_LINK_TEXT_RE.sub(r"\1", p))
+            for s in ci.split_sentences(clean_p):
+                if ci.count_words(s) > 0:
+                    ws_w = len(s.split())
+                    if ws_w > ws_max_w:
+                        ws_max_w = ws_w
+                    if ws_w > 60:
+                        ws_gt60 += 1
         crowded = (
             role != "abstract"
             and d["body_sentences"] >= 5
@@ -391,6 +420,8 @@ def section_metrics(text: str, role: str) -> dict:
             "mean_sentence_words": d["mean_sentence_words"],
             "max_sentence_words": d["body_max_sentence_words"],
             "sentences_gt_60w": len(d["body_sentences_gt_60w"]),
+            "ws_max_sentence_words": ws_max_w,
+            "ws_sentences_gt_60w": ws_gt60,
             "numbers": d["body_numbers"],
             "numbers_per_sentence": d["numbers_per_sentence"],
             "content_parens": d["content_parens"],
@@ -413,6 +444,8 @@ def section_metrics(text: str, role: str) -> dict:
         "mean_sentence_words": round(rs["words"] / max(rs["sentences"], 1), 1) if rs["sentences"] else 0.0,
         "max_sentence_words": rs["max_sentence_words"],
         "sentences_gt_60w": rs["sentences_gt_60w"],
+        "ws_max_sentence_words": rs["ws_max_sentence_words"],
+        "ws_sentences_gt_60w": rs["ws_sentences_gt_60w"],
         "numbers": rs["numbers"],
         "numbers_per_sentence": rs["numbers_per_sentence"],
         "content_parens": rs["content_parens"],
@@ -556,7 +589,12 @@ def _emit_section(
     records.append(rec)
 
 
-def split_draft_file(draft_path: Path, sec_dir: Path, alloc: _UniqueAllocator) -> list[dict]:
+def split_draft_file(
+    draft_path: Path,
+    sec_dir: Path,
+    alloc: _UniqueAllocator,
+    lock_backmatter: bool = False,
+) -> list[dict]:
     raw_text = ps.read_utf8_exact(draft_path)
     lines = raw_text.splitlines(keepends=True)
     h2s = scan_headings(lines, level=2, skip_yaml=True)
@@ -736,7 +774,9 @@ def split_draft_file(draft_path: Path, sec_dir: Path, alloc: _UniqueAllocator) -
             cnt = role_counters.get(role, 0) + 1
             role_counters[role] = cnt
             slug = slugify(h2_title)
-            num_pref = "06_backmatter" if role == "backmatter" else "06_other"
+            is_bm = role == "backmatter"
+            num_pref = "06_backmatter" if is_bm else "06_other"
+            bm_extra = {"lock_mode": "locked" if lock_backmatter else "backmatter_lock"} if is_bm else None
             add_sec(
                 f"{role}_{cnt:02d}",
                 f"{num_pref}_{cnt:02d}_{slug}.md",
@@ -744,7 +784,8 @@ def split_draft_file(draft_path: Path, sec_dir: Path, alloc: _UniqueAllocator) -
                 h2_title,
                 h2_idx,
                 block_end,
-                editable=(role != "backmatter"),
+                editable=(not lock_backmatter) if is_bm else True,
+                extra=bm_extra,
             )
 
     # Detect unheaded Nature-style Introduction sitting inside ## Abstract
@@ -1008,6 +1049,12 @@ def render_manuscript_map(manifest: dict) -> str:
     )
     if flag_notes:
         lines.append(f"**Layout flags:** {'; '.join(flag_notes)}")
+    bm_locked = [s["id"] for s in secs if s.get("lock_mode") == "backmatter_lock" and s.get("editable")]
+    if bm_locked:
+        lines.append(
+            f"**Backmatter lock (`backmatter_lock`):** {', '.join(f'`{x}`' for x in bm_locked)} "
+            f"(editable for prose/splits/spelling; protect URLs, DOIs, paths, accessions & placeholders)"
+        )
     one_offs = manifest.get("one_off_acronyms", [])
     if one_offs:
         oo_s = ", ".join(f"{x['acronym']} ({x['uses']}x)" for x in one_offs[:12])
@@ -1035,10 +1082,13 @@ def render_manuscript_map(manifest: dict) -> str:
         mp_disp = str(m["max_paragraph_words"]) if m.get("max_paragraph_words") else "—"
         pps_val = m.get("parens_per_sentence")
         pps_disp = "—" if pps_val is None else f"{pps_val:.2f}"
+        gt60_cw = m["sentences_gt_60w"]
+        gt60_ws = m.get("ws_sentences_gt_60w", gt60_cw)
+        gt60_disp = f"{gt60_cw} (ws:{gt60_ws})" if gt60_ws > gt60_cw else str(gt60_cw)
         lines.append(
             f"| `{s['id']}` | {s['role']} | {h_short} | {m['words']} | {p_disp} | {mp_disp} | "
             f"{m['numbers_per_sentence']:.2f} | {pps_disp} | "
-            f"{m['sentences_gt_60w']} | {'YES' if m['crowded'] else 'no'} | {xref_str} | `{s['file']}` |"
+            f"{gt60_disp} | {'YES' if m['crowded'] else 'no'} | {xref_str} | `{s['file']}` |"
         )
 
     lines.extend(["", "## Results <-> Figure, Legend & Table Pairing (Disjoint Ownership)", ""])
@@ -1234,6 +1284,11 @@ def main() -> int:
     ap.add_argument("--figure-spec", default=None, help="Optional read-only FIGURE_SPEC.md file")
     ap.add_argument("--out", required=True, help="Output run directory (created if missing)")
     ap.add_argument("--overwrite", action="store_true", help="Clean and overwrite an existing run directory containing manifest.json")
+    ap.add_argument(
+        "--lock-backmatter",
+        action="store_true",
+        help="Hard-lock backmatter sections (editable=False) instead of default editable backmatter_lock mode",
+    )
     ap.add_argument("--no-verify", action="store_true", help="Skip automatic SHA-256 round-trip check")
     args = ap.parse_args()
 
@@ -1340,7 +1395,7 @@ def main() -> int:
         "baseline_sha256": ps.sha256_file(draft_path),
         "is_new": False,
     })
-    all_sections.extend(split_draft_file(draft_path, sec_dir, alloc))
+    all_sections.extend(split_draft_file(draft_path, sec_dir, alloc, lock_backmatter=args.lock_backmatter))
 
     # 2. Supplements
     for idx, supp_path in enumerate(supp_paths, start=1):

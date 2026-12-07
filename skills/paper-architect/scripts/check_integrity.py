@@ -236,8 +236,10 @@ XREF_SINGULAR_RE = re.compile(
 )
 
 # Advisory parenthetical acronym detector (`(AUC)`, `(RNA-seq)`, `(FDR: 5%)`, `[O/E]`)
+# Require explicit operator (`=`, `≤`, `≥`, `<`, `>`, `~`, `±`, `*`, `:`) or closing delim after `ACR`;
+# disallow bare space + digits so database accessions like `(PHROG 37889)` never register as definitions.
 ACR_DEF_RE = re.compile(
-    r"[\(\[]([A-Za-z][A-Za-z0-9\-/]{1,12})(?=[\)\];,]|:(?!\d)|\s+(?:[≤≥=<>~±\d\*]|versus\b|vs\b))"
+    r"[\(\[]([A-Za-z][A-Za-z0-9\-/]{1,12})(?=[\)\];,]|:(?!\d)|\s+(?:[≤≥=<>~±\*]|versus\b|vs\b))"
 )
 
 PVAL_RE = re.compile(
@@ -613,6 +615,12 @@ INLINE_NON_BODY_PARA_RE = re.compile(
 )
 
 
+_STRUCTURAL_INLINE_SKIP_RE = re.compile(
+    r"^(?:!\[|\{\{\s*(?:compfig|fig|figure|table)\s*:)",
+    re.IGNORECASE,
+)
+
+
 def _fenced_div_step(s: str, div_depth: int) -> tuple[bool, int]:
     """Track nested Pandoc fenced divs (`::::` containing `:::`). Returns `(is_div_line_or_inside, new_depth)`."""
     if FENCED_DIV_OPEN_RE.match(s):
@@ -629,6 +637,7 @@ def iter_paragraphs(
     body_only: bool = False,
     skip_heading_re: re.Pattern[str] = NON_BODY_HEADING_RE,
     ignore_leading_h3_non_body: bool = False,
+    section_check: bool = False,
 ) -> list[tuple[int, str]]:
     """
     Group consecutive prose lines into paragraphs, returning (start_line_1based, joined_text).
@@ -636,8 +645,11 @@ def iter_paragraphs(
     When `body_only=True`, excludes sections matching `skip_heading_re` (default: Methods/Legends/
     Back-matter/References), Pandoc fenced figure divs (`:::figure ... :::`), standalone display
     math blocks (`$$...$$`), inline figure/table legends, table footnotes, and author affiliation lines.
+    When `section_check=True`, bypasses non-body heading (except embedded `## References`) and
+    inline legend/backmatter filters so Backmatter and Figure Legend chunks are audited accurately.
     """
     clean = strip_yaml_frontmatter(text)
+    eff_skip_re = REFERENCES_HEADING_RE if (body_only and section_check) else skip_heading_re
     paras: list[tuple[int, str]] = []
     buf: list[str] = []
     start_line = 0
@@ -652,7 +664,12 @@ def iter_paragraphs(
         nonlocal buf, start_line, in_blockquote, in_display_math
         if buf:
             joined = " ".join(buf)
-            if not (body_only and INLINE_NON_BODY_PARA_RE.match(joined)):
+            skip_inline = (
+                bool(_STRUCTURAL_INLINE_SKIP_RE.match(joined))
+                if section_check
+                else bool(INLINE_NON_BODY_PARA_RE.match(joined))
+            )
+            if not (body_only and skip_inline):
                 paras.append((start_line, joined))
             buf = []
             start_line = 0
@@ -699,7 +716,7 @@ def iter_paragraphs(
         if body_only and dd_count >= 2 and s.startswith("$$") and s.endswith("$$") and len(s) >= 4:
             flush()
             continue
-        is_h, new_skip = _update_skip_level(ln, skip_level, skip_heading_re)
+        is_h, new_skip = _update_skip_level(ln, skip_level, eff_skip_re)
         if is_h:
             flush()
             if body_only:
@@ -739,9 +756,18 @@ def iter_paragraphs(
     return paras
 
 
-def body_lines_with_numbers(text: str, ignore_leading_h3_non_body: bool = False) -> list[tuple[int, str]]:
+def body_lines_with_numbers(
+    text: str,
+    ignore_leading_h3_non_body: bool = False,
+    section_check: bool = False,
+) -> list[tuple[int, str]]:
     """Return (1-based start_line, paragraph_text) for body prose."""
-    return iter_paragraphs(text, body_only=True, ignore_leading_h3_non_body=ignore_leading_h3_non_body)
+    return iter_paragraphs(
+        text,
+        body_only=True,
+        ignore_leading_h3_non_body=ignore_leading_h3_non_body,
+        section_check=section_check,
+    )
 
 
 HTML_INLINE_TAG_RE = re.compile(
@@ -758,41 +784,96 @@ def count_words(s: str) -> int:
     return sum(1 for tok in plain.split() if _HAS_WORD_CHAR_RE.search(tok))
 
 
-def _parse_valid_cite_group(grp: str, before: str, after: str = "") -> list[int] | None:
-    """Validate and expand a numeric citation bracket group; return None for numeric intervals/dates/padded brackets."""
-    if not grp or grp[0].isspace() or grp[-1].isspace():
-        return None
-    if re.fullmatch(r"[1-9]\d{0,2}(?:,\d{3}){1,6}", grp) or (
-        re.search(r"(?<!\d)[1-9]\d{0,2}(?:,\d{3}){1,6}(?!\d)", grp) and re.search(r",\s+|[–\-]", grp)
-    ):
-        return None
-    parts = re.split(r"\s*,\s*", grp.strip())
-    expanded: list[int] = []
-    endpoints: list[int] = []
-    for part in parts:
-        rng = re.split(r"\s*[–\-]\s*", part)
-        if len(rng) == 2 and rng[0].isdigit() and rng[1].isdigit():
-            if len(rng[0]) > 4 or len(rng[1]) > 4 or (len(rng[0]) > 1 and rng[0].startswith("0")) or (len(rng[1]) > 1 and rng[1].startswith("0")):
-                return None
-            a, b = int(rng[0]), int(rng[1])
-            if not (0 < a <= b <= 500 and (b - a) <= 50):
-                return None
-            expanded.extend(range(a, b + 1))
-            endpoints.extend([a, b])
-        elif len(rng) == 1 and rng[0].isdigit():
-            if len(rng[0]) > 4 or (len(rng[0]) > 1 and rng[0].startswith("0")):
-                return None
-            n = int(rng[0])
-            if not (0 < n <= 500):
-                return None
-            expanded.append(n)
-            endpoints.append(n)
-        else:
-            return None
+_THOUSANDS_SINGLE_RE = re.compile(r"[1-9]\d{0,2}(?:,\d{3}){1,6}")
+_THOUSANDS_RANGE_RE = re.compile(r"[1-9]\d{0,2}(?:,\d{3}){1,6}\s*[–\-]\s*[1-9]\d{0,2}(?:,\d{3}){1,6}")
+_THOUSANDS_ITEM_RE = re.compile(r"^[1-9]\d{0,2}(?:,\d{3}){1,6}(?:\s*[–\-]\s*[1-9]\d{0,2}(?:,\d{3}){1,6})?$")
+_WORD_ATTACHED_BEFORE_RE = re.compile(r"[A-Za-z0-9\*_\)\"'”’.,;:]$")
+_COUNT_BRACKET_KEY_EQ_RE = re.compile(
+    r"(?:^|[,;(:|\s])(`?)[\*_]?([A-Za-z][A-Za-z0-9_/\-]*)\1[\*_]?\s*=\s*([A-Za-z][^.=;()\n]{0,42})\s+$"
+)
+_COUNT_BRACKET_LEGEND_RE = re.compile(
+    r"(?:^|[,;(:\s])(?:Flags?|Keys?|Legends?|Columns?|Subsets?|Regimes?)\s*:\s*[^.\n]{0,48}\s+$",
+    re.IGNORECASE,
+)
+_COUNT_BRACKET_SLASH_ACR_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9\-]*/[A-Z]{2,8}\s+$")
+_COUNT_BRACKET_CV_TAG_RE = re.compile(r"(?<![A-Za-z0-9])(?:LOPO|LOGO|LOSO|LOOCV|LOO)\s+$")
+
+
+def _is_thousands_formatted_group(grp: str, before: str, max_ref: int | None = None) -> bool:
+    """Return True if `grp` is a thousands-formatted integer, range, or array rather than a numeric citation list."""
+    if "," not in grp:
+        return False
+    # (a) Any 3-digit chunk after a comma with a leading zero (`[1,005]`, `[10,000]`, `[1,000–2,000]`, `[1,000, 2,000]`)
+    if re.search(r",\s*0\d{2}(?!\d)", grp):
+        return True
+    # Pure thousands range (`[1,200–1,450]`, `[1,100–102,200]`)
+    if _THOUSANDS_RANGE_RE.fullmatch(grp):
+        return True
+    th_limit = max_ref if max_ref is not None else 500
+    # Spaced comma array containing thousands-formatted elements (`[1,200, 1,450]`, `[500, 1,200]`)
+    if re.search(r",\s+", grp) and re.search(r"(?<!\d)[1-9]\d{0,2}(?:,\d{3}){1,6}(?!\d)", grp):
+        spaced_items = re.split(r",\s+", grp)
+        if all(_THOUSANDS_ITEM_RE.match(it) for it in spaced_items):
+            return True
+        flat_vals = [int(x) for x in re.findall(r"\d+", grp)]
+        if any(v > th_limit for v in flat_vals) or any(
+            flat_vals[i] >= flat_vals[i + 1] for i in range(len(flat_vals) - 1)
+        ):
+            return True
+    # Single unspaced thousands-shape bracket (`[1,234]`, `[234,100]`, `[39,101,102]`, `[141,142]`):
+    # reject when any chunk exceeds `max_ref` (or 500), when standalone (`before` empty), or when
+    # space-preceded and non-ascending (never rejecting valid ascending citation lists like `[39,101,102]` or `[141,142]`).
+    if _THOUSANDS_SINGLE_RE.fullmatch(grp):
+        vals = [int(c) for c in grp.split(",")]
+        if any(v > th_limit for v in vals):
+            return True
+        if not before.strip():
+            return True
+        is_attached = bool(_WORD_ATTACHED_BEFORE_RE.search(before))
+        is_ascending = all(vals[i] < vals[i + 1] for i in range(len(vals) - 1))
+        if not is_attached and not is_ascending:
+            return True
+    return False
+
+
+def _is_non_citation_bracket_context(grp: str, endpoints: list[int], before: str, after: str) -> bool:
+    """Return True if surrounding context shows `[grp]` is a math span, CI/IQR/median interval, or count-label bracket."""
     if re.search(r"(?:\\in|∈|∉|⊂|⊆|\\times|[=≈~×+])\s*\$?\s*$", before) or (
         before.endswith("$") and after.startswith("$")
     ):
-        return None
+        return True
+    if len(endpoints) == 1 and before and before[-1].isspace():
+        n_str = str(endpoints[0])
+        m_eq = _COUNT_BRACKET_KEY_EQ_RE.search(before)
+        if m_eq:
+            is_code_key, key_tok, rhs_lbl = bool(m_eq.group(1)), m_eq.group(2), m_eq.group(3).strip()
+            if (
+                key_tok.endswith(n_str)
+                or "/" in rhs_lbl
+                or (
+                    is_code_key
+                    and len(rhs_lbl.split()) <= 4
+                    and not re.search(
+                        r"\b(?:studies|papers|refs?\.?|et\s+al\.?|models?|methods?)\s*$",
+                        rhs_lbl,
+                        re.IGNORECASE,
+                    )
+                )
+            ):
+                return True
+        if _COUNT_BRACKET_LEGEND_RE.search(before) and not re.search(
+            r"\b(?:refs?\.?|et\s+al\.?|see|cf\.?)\s+$", before, re.IGNORECASE
+        ):
+            return True
+        if _COUNT_BRACKET_SLASH_ACR_RE.search(before):
+            return True
+        m_cv = _COUNT_BRACKET_CV_TAG_RE.search(before)
+        if m_cv:
+            pre_cv = before[: m_cv.start()]
+            if re.search(r"(?:^|[=:/(|,]\s*(?:[A-Za-z0-9\-/]+\s+){0,4})$", pre_cv) or (
+                after and after[0] in ",;)|"
+            ):
+                return True
     if "," in grp or "–" in grp or "-" in grp:
         if len(endpoints) == 2 and endpoints[0] <= endpoints[1]:
             if re.search(
@@ -804,24 +885,64 @@ def _parse_valid_cite_group(grp: str, before: str, after: str = "") -> list[int]
                 before,
                 re.IGNORECASE,
             ):
-                return None
+                return True
             m_prev = re.search(
                 r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)[\*_`$]{0,2}(-?(?:[1-9]\d{0,2}(?:,\d{3}){1,6}|\d+)(?:\.\d+)?)(?:[A-Za-zµμ%°/]{1,6})?[\*_`$]{0,2}(?:\s*(?:±|\\pm)\s*\d+(?:\.\d+)?)?[\*_`$]{0,2}(?:\s+[A-Za-zµμ%°/]{1,12})?\s+$",
                 before,
             )
             if m_prev and endpoints[0] <= float(m_prev.group(1).replace(",", "")) <= endpoints[1]:
-                pre_num = before[:m_prev.start()]
+                pre_num = before[: m_prev.start()]
                 if re.search(
                     r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)[\*_]{0,2}(?:median|mean|average|IQR|CI|CIs|PI|CrI|HDI|HPD)[\*_]{0,2}(?:\s*\([^)\n]{1,20}\))?(?:\s+[A-Za-z\-]+){0,3}\s*(?:[=:,~]\s*)?$",
                     pre_num,
                     re.IGNORECASE,
                 ):
-                    return None
+                    return True
+    return False
+
+
+def _parse_valid_cite_group(
+    grp: str,
+    before: str,
+    after: str = "",
+    max_ref: int | None = None,
+) -> list[int] | None:
+    """Validate and expand a numeric citation bracket group; return None for numeric intervals/thousands/count labels/padded brackets."""
+    if not grp or grp[0].isspace() or grp[-1].isspace():
+        return None
+    if _is_thousands_formatted_group(grp, before, max_ref=max_ref):
+        return None
+    id_limit = max(500, max_ref) if max_ref is not None else 500
+    parts = re.split(r"\s*,\s*", grp.strip())
+    expanded: list[int] = []
+    endpoints: list[int] = []
+    for part in parts:
+        rng = re.split(r"\s*[–\-]\s*", part)
+        if len(rng) == 2 and rng[0].isdigit() and rng[1].isdigit():
+            if len(rng[0]) > 4 or len(rng[1]) > 4 or (len(rng[0]) > 1 and rng[0].startswith("0")) or (len(rng[1]) > 1 and rng[1].startswith("0")):
+                return None
+            a, b = int(rng[0]), int(rng[1])
+            if not (0 < a < b <= id_limit and (b - a) <= 50):
+                return None
+            expanded.extend(range(a, b + 1))
+            endpoints.extend([a, b])
+        elif len(rng) == 1 and rng[0].isdigit():
+            if len(rng[0]) > 4 or (len(rng[0]) > 1 and rng[0].startswith("0")):
+                return None
+            n = int(rng[0])
+            if not (0 < n <= id_limit):
+                return None
+            expanded.append(n)
+            endpoints.append(n)
+        else:
+            return None
+    if _is_non_citation_bracket_context(grp, endpoints, before, after):
+        return None
     return expanded
 
 
-def _strip_citations_preserving_intervals(text: str) -> str:
-    """Strip numeric citation brackets `[1]`, `[1, 2]`, `[3–5]` without stripping inline code, math brackets, `[0, 1]`, `[1,005]`, `[41,198]`, `[1,200, 1,450]`, `[001]`, `[1–100]`, `[2020–2024]`, `CI/PI/CrI: [12, 18]`, `Median 45 ms [32, 58]`, or padded `[ 1 ]`."""
+def _strip_citations_preserving_intervals(text: str, max_ref: int | None = None) -> str:
+    """Strip numeric citation brackets `[1]`, `[1, 2]`, `[3–5]`, `[39,101,102]`, `[4–7,49,105–132]` without stripping inline code, math brackets, `[0, 1]`, `[1,005]`, `[1,200, 1,450]`, `[1,000–2,000]`, `[001]`, `[1–100]`, `[2020–2024]`, `CI/PI/CrI: [12, 18]`, `Median 45 ms [32, 58]`, `LOPO [23]`, or padded `[ 1 ]`."""
     protected_spans = sorted(_code_and_math_spans(text))
     span_starts = [s for s, _ in protected_spans]
 
@@ -831,8 +952,8 @@ def _strip_citations_preserving_intervals(text: str) -> str:
         if idx >= 0 and pos < protected_spans[idx][1]:
             return m.group(0)
         before = text[max(0, m.start() - 60):m.start()]
-        after = text[m.end():m.end() + 2]
-        return "" if _parse_valid_cite_group(m.group(1), before, after) is not None else m.group(0)
+        after = text[m.end():m.end() + 24]
+        return "" if _parse_valid_cite_group(m.group(1), before, after, max_ref=max_ref) is not None else m.group(0)
     return CITE_GROUP_RE.sub(repl, text)
 
 
@@ -961,8 +1082,16 @@ def _heading_map(text: str) -> list[tuple[int, str]]:
     return out
 
 
-def compute_density(text: str, ignore_leading_h3_non_body: bool = False) -> dict:
-    lines = body_lines_with_numbers(text, ignore_leading_h3_non_body=ignore_leading_h3_non_body)
+def compute_density(
+    text: str,
+    ignore_leading_h3_non_body: bool = False,
+    section_check: bool = False,
+) -> dict:
+    lines = body_lines_with_numbers(
+        text,
+        ignore_leading_h3_non_body=ignore_leading_h3_non_body,
+        section_check=section_check,
+    )
     headings = _heading_map(text)
     total_words = 0
     total_sents = 0
@@ -976,6 +1105,11 @@ def compute_density(text: str, ignore_leading_h3_non_body: bool = False) -> dict
     sents_3plus_parens = 0
     sents_4plus_parens = 0
     sents_3plus_pvals = 0
+    short_le20_count = 0
+    short_le14_count = 0
+    choppy_le18_triplets = 0
+    uniform_runs = 0
+    heavy_total_paren_sents = 0
     sec_stats: dict[tuple[int, str], dict] = {}
     h_idx = 0
 
@@ -985,11 +1119,13 @@ def compute_density(text: str, ignore_leading_h3_non_body: bool = False) -> dict
         sec_key = headings[h_idx] if (headings and headings[h_idx][0] <= line_no) else (1, "(preamble)")
         st = sec_stats.setdefault(sec_key, {"words": 0, "sents": 0, "nums": 0, "parens": 0})
         clean_ln = BARE_URL_RE.sub(" ", MD_LINK_TEXT_RE.sub(r"\1", ln))
+        para_lens: list[int] = []
         for s in split_sentences(clean_ln):
             w = count_words(s)
             if w == 0:
                 continue
             total_sents += 1
+            para_lens.append(w)
             n_cnt = _count_inline_numbers(s)
             all_p = re.findall(r"\(([^)]*)\)", s)
             p_all = len(all_p)
@@ -1003,6 +1139,12 @@ def compute_density(text: str, ignore_leading_h3_non_body: bool = False) -> dict
             st["sents"] += 1
             st["nums"] += n_cnt
             st["parens"] += p_cnt
+            if w <= 20:
+                short_le20_count += 1
+            if w <= 14:
+                short_le14_count += 1
+            if p_all >= 3:
+                heavy_total_paren_sents += 1
             if w > max_len:
                 max_len = w
             if pv_cnt > max_pvals:
@@ -1025,9 +1167,36 @@ def compute_density(text: str, ignore_leading_h3_non_body: bool = False) -> dict
                     "preview": s[:95] + ("..." if len(s) > 95 else ""),
                 })
 
+        # Within-paragraph cadence diagnostics:
+        # (a) maximal runs of >=3 consecutive sentences <=18w
+        n_p = len(para_lens)
+        i = 0
+        while i < n_p:
+            if para_lens[i] <= 18:
+                j = i
+                while j < n_p and para_lens[j] <= 18:
+                    j += 1
+                if j - i >= 3:
+                    choppy_le18_triplets += 1
+                i = j
+            else:
+                i += 1
+        # (b) maximal non-overlapping runs of >=4 consecutive sentences within ±4w of each other (band <=8w)
+        i = 0
+        while i <= n_p - 4:
+            if max(para_lens[i : i + 4]) - min(para_lens[i : i + 4]) <= 8:
+                j = i + 4
+                while j < n_p and max(para_lens[i : j + 1]) - min(para_lens[i : j + 1]) <= 8:
+                    j += 1
+                uniform_runs += 1
+                i = j
+            else:
+                i += 1
+
     mean_w = round(total_words / max(total_sents, 1), 1)
     parens_per_s = round(content_parens / max(total_sents, 1), 2)
     nums_per_s = round(total_nums / max(total_sents, 1), 2)
+    pct_short_le20 = round(100.0 * short_le20_count / total_sents, 1) if total_sents else 0.0
     crowded_sections = []
     for (s_line, s_title), st in sorted(sec_stats.items()):
         if st["sents"] >= 5 and not re.match(r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:abstract|summary)\b", s_title, re.IGNORECASE):
@@ -1060,10 +1229,15 @@ def compute_density(text: str, ignore_leading_h3_non_body: bool = False) -> dict
         "max_pvals_in_sentence": max_pvals,
         "dense_trigger_sentences": dense_sents,
         "crowded_sections": crowded_sections,
+        "pct_short_le20": pct_short_le20,
+        "short_le14_count": short_le14_count,
+        "choppy_le18_triplets": choppy_le18_triplets,
+        "uniform_runs": uniform_runs,
+        "heavy_total_paren_sents": heavy_total_paren_sents,
     }
 
 
-def parse_citations(text: str) -> list[int]:
+def parse_citations(text: str, max_ref: int | None = None) -> list[int]:
     # Discover Markdown reference-link definitions `[N]: <url>` across the whole file
     # (including under ## References) before masking embedded ## References prose.
     no_yaml = strip_yaml_frontmatter(text)
@@ -1090,8 +1264,8 @@ def parse_citations(text: str) -> list[int]:
     out: list[int] = []
     for m in CITE_GROUP_RE.finditer(clean):
         before = clean[max(0, m.start() - 60):m.start()]
-        after = clean[m.end():m.end() + 2]
-        expanded = _parse_valid_cite_group(m.group(1), before, after)
+        after = clean[m.end():m.end() + 24]
+        expanded = _parse_valid_cite_group(m.group(1), before, after, max_ref=max_ref)
         if expanded is not None:
             out.extend(expanded)
     return out
@@ -1190,8 +1364,15 @@ def check_citations(
     old_refs_text: str | None = None,
     archive_text: str | None = None,
 ) -> dict:
-    old_c = parse_citations(old_text)
-    new_c = parse_citations(new_text)
+    eff_old_refs = old_refs_text if old_refs_text is not None else _extract_embedded_refs_text(old_text)
+    eff_new_refs = refs_text if refs_text is not None else _extract_embedded_refs_text(new_text)
+    old_ref_map = _extract_ref_entry_map(eff_old_refs) if eff_old_refs else {}
+    new_ref_map = _extract_ref_entry_map(eff_new_refs) if eff_new_refs else {}
+    new_max_ref = max(new_ref_map.keys()) if new_ref_map else None
+    old_max_ref = max(old_ref_map.keys()) if old_ref_map else new_max_ref
+
+    old_c = parse_citations(old_text, max_ref=old_max_ref)
+    new_c = parse_citations(new_text, max_ref=new_max_ref)
 
     old_seen = set(old_c)
     new_seen = set(new_c)
@@ -1277,10 +1458,6 @@ def check_citations(
     def _ref_body_matches(old_body: str, new_body: str) -> bool:
         return _ref_match_score(old_body, new_body) > 0.0
 
-    eff_old_refs = old_refs_text if old_refs_text is not None else _extract_embedded_refs_text(old_text)
-    eff_new_refs = refs_text if refs_text is not None else _extract_embedded_refs_text(new_text)
-    old_ref_map = _extract_ref_entry_map(eff_old_refs) if eff_old_refs else {}
-    new_ref_map = _extract_ref_entry_map(eff_new_refs) if eff_new_refs else {}
     # Verify 1-to-1 reference-body bijection per-element across ALL old cited refs present in `old_ref_map`
     # using exact/DOI pre-passes + Kuhn's maximum-cardinality bipartite matching (prioritizing same-slot &
     # highest-similarity edges) so greedy slot stealing cannot cause false BLOCKERs while deleting one of
@@ -1353,7 +1530,7 @@ def check_citations(
 
     archived_in_cut: list[int] = []
     if dropped and archive_text:
-        arch_cites = set(parse_citations(archive_text))
+        arch_cites = set(parse_citations(archive_text, max_ref=new_max_ref or old_max_ref))
         arch_norm = _norm_ref(archive_text)
         arch_ref_map = _extract_ref_entry_map(archive_text)
         still_dropped: list[int] = []
@@ -1981,19 +2158,13 @@ _ACR_STOPWORDS = frozenset({
 })
 
 
-def _matches_expansion(prev_words: list[str], base: str) -> bool:
-    """Lightweight advisory check that `base` plausibly abbreviates the preceding phrase."""
-    content = [w for w in prev_words if w not in _ACR_STOPWORDS]
-    if not content:
-        return False
-    local = content[-6:]
-    parts = [p.lower() for p in re.split(r"[-/]", base) if len(p) >= 2]
-    if base.lower() in local or any(len(p) >= 4 and any(w.startswith(p) for w in local) for p in parts):
-        return True
-    base_letters = re.sub(r"([A-Z]{2,4})/\1$", r"\1", base)
-    letters = [ch.lower() for ch in base_letters if ch.isalpha()]
-    if not letters:
-        return False
+def _match_letter_seq(
+    prev_words: list[str],
+    base: str,
+    letters: list[str],
+    min_c_inits: int,
+) -> bool:
+    """Greedy left-to-right scan preferring word initials over internal letters."""
     span = max(len(letters) + 4, 8)
     for start_wi, sw in enumerate(prev_words):
         if len(prev_words) - start_wi > span or not sw.startswith(letters[0]):
@@ -2003,12 +2174,10 @@ def _matches_expansion(prev_words: list[str], base: str) -> bool:
             is_latin_in = sw == "in" and start_wi + 1 < len(prev_words) and prev_words[start_wi + 1] in ("situ", "vitro", "vivo", "silico")
             if not (is_the or is_latin_in):
                 continue
-        # Simple greedy left-to-right scan preferring word initials over internal letters
         wi, ci, c_inits, last_wi = start_wi, 0, 0, start_wi
         matched = True
         for li, ch in enumerate(letters):
             found = False
-            # Prefer matching as the initial of the current or a later word first
             for wj in range(wi + (1 if ci > 0 else 0), len(prev_words)):
                 if prev_words[wj][0] == ch:
                     if prev_words[wj] not in _ACR_STOPWORDS:
@@ -2022,8 +2191,43 @@ def _matches_expansion(prev_words: list[str], base: str) -> bool:
             if not found:
                 matched = False
                 break
-        if matched and c_inits >= min(len(letters), 2) and last_wi >= len(prev_words) - 2:
+        if matched and c_inits >= min_c_inits and last_wi >= len(prev_words) - 2:
             return True
+    return False
+
+
+def _matches_expansion(prev_words: list[str], base: str, allow_transposition: bool = True) -> bool:
+    """Lightweight advisory check that `base` plausibly abbreviates the preceding phrase."""
+    content = [w for w in prev_words if w not in _ACR_STOPWORDS]
+    if not content:
+        return False
+    local = content[-6:]
+    parts = [p.lower() for p in re.split(r"[-/]", base) if len(p) >= 2]
+    # Allow compound sub-part matches (`Protenix-MSA` -> `protenix`) and strictly longer prefix expansions
+    # (`probabilistic (PROB)`), while rejecting verbatim exact-token echoes (`PHROG ... (PHROG)`).
+    if len(parts) >= 2 and any(len(p) >= 4 and any(w.startswith(p) for w in local) for p in parts):
+        return True
+    base_low = base.lower()
+    if len(base_low) >= 4 and any(w.startswith(base_low) and len(w) > len(base_low) for w in local):
+        return True
+    base_letters = re.sub(r"([A-Z]{2,4})/\1$", r"\1", base)
+    letters = [ch.lower() for ch in base_letters if ch.isalpha()]
+    if not letters:
+        return False
+    if _match_letter_seq(prev_words, base, letters, min(len(letters), 2)):
+        return True
+    # Allow 1 adjacent-letter transposition for >=4-letter pure `(ACR)` definitions
+    # (e.g., `Prokaryotic Virus Remote Homologous Groups (PHROG)` via `H`/`R` swap),
+    # requiring high content-word-initial coverage (>=75%, min 3) so false positives stay blocked.
+    if allow_transposition and len(letters) >= 4:
+        strict_inits = max(3, (len(letters) * 3 + 3) // 4)
+        for ti in range(len(letters) - 1):
+            if letters[ti] == letters[ti + 1]:
+                continue
+            swapped = list(letters)
+            swapped[ti], swapped[ti + 1] = swapped[ti + 1], swapped[ti]
+            if _match_letter_seq(prev_words, base, swapped, strict_inits):
+                return True
     return False
 
 
@@ -2046,13 +2250,20 @@ def extract_defined_acronyms(text: str) -> dict[str, int]:
             base = acr[:-1]
         else:
             base = acr
+        echo_tokens = {acr, base}
+        if sum(1 for c in base if c.isupper()) >= 2:
+            echo_tokens.add(base + "s")
+            if acr.endswith("s") and len(acr) >= 3:
+                echo_tokens.add(acr[:-1])
         prev_words = [
             part.lower()
             for tok in re.findall(r"[A-Za-z]+", prefix)
+            if tok not in echo_tokens
             for part in re.split(r"(?<=[a-z])(?=[A-Z])", tok)
             if part
         ][-12:]
-        if prev_words and _matches_expansion(prev_words, base):
+        is_pure_def = bool(re.match(r"[\)\]]", clean[m.end() :]))
+        if prev_words and _matches_expansion(prev_words, base, allow_transposition=is_pure_def):
             defs.setdefault(acr, m.start())
     return defs
 
@@ -3043,6 +3254,7 @@ def count_prose_spelling(word: str, prose: str) -> int:
 def _iter_prose_lines(
     text: str,
     body_only: bool = False,
+    section_check: bool = False,
 ) -> list[tuple[int, str]]:
     """Yield `(1-based line_no, raw_line)` outside code fences, fenced divs, display math, tables, non-body sections, and inline captions."""
     out: list[tuple[int, str]] = []
@@ -3053,6 +3265,7 @@ def _iter_prose_lines(
     in_para = False
     in_blockquote = False
     in_display_math = False
+    eff_skip_re = REFERENCES_HEADING_RE if (body_only and section_check) else NON_BODY_HEADING_RE
 
     def reset_para() -> None:
         nonlocal in_inline_non_body, in_para, in_blockquote
@@ -3096,7 +3309,7 @@ def _iter_prose_lines(
             reset_para()
             continue
         if body_only:
-            is_h, skip_level = _update_skip_level(ln, skip_level, NON_BODY_HEADING_RE)
+            is_h, skip_level = _update_skip_level(ln, skip_level, eff_skip_re)
             if is_h or s_strip.startswith("#"):
                 reset_para()
                 continue
@@ -3115,7 +3328,7 @@ def _iter_prose_lines(
                 in_inline_non_body = False
                 in_para = False
             s_unquoted = re.sub(r"^>\s?", "", s_strip)
-            if not in_para and INLINE_NON_BODY_PARA_RE.match(s_unquoted):
+            if not section_check and not in_para and INLINE_NON_BODY_PARA_RE.match(s_unquoted):
                 in_inline_non_body = True
                 in_para = True
                 continue
@@ -3126,11 +3339,11 @@ def _iter_prose_lines(
     return out
 
 
-def count_em_dashes_prose(text: str, body_only: bool = False) -> tuple[int, list[int]]:
+def count_em_dashes_prose(text: str, body_only: bool = False, section_check: bool = False) -> tuple[int, list[int]]:
     clean = strip_references_section(strip_yaml_frontmatter(text))
     total = 0
     lines: list[int] = []
-    for i, ln in _iter_prose_lines(clean, body_only=body_only):
+    for i, ln in _iter_prose_lines(clean, body_only=body_only, section_check=section_check):
         c = _mask_inline_code(ln, "").count("—")
         if c:
             total += c
@@ -3138,19 +3351,114 @@ def count_em_dashes_prose(text: str, body_only: bool = False) -> tuple[int, list
     return total, lines
 
 
+_MAIN_FIG_LEGEND_HEADING_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:main\s+)?figure\s+legends?\b",
+    re.IGNORECASE,
+)
+_NON_MAIN_LEGEND_HEADING_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:extended\s+data|supplementary|supporting|references|bibliography)\b",
+    re.IGNORECASE,
+)
+_MAIN_FIG_LEGEND_EMPH_RE = re.compile(
+    r"^(?:\*{1,3}|_{1,3})(?:Figure|Fig\.?)\s+(\d+)(?:\*{1,3}|_{1,3})?\s*[.:|—–]",
+    re.IGNORECASE,
+)
+_MAIN_FIG_LEGEND_PLAIN_RE = re.compile(
+    r"^(?:Figure|Fig\.?)\s+(\d+)\s*[.:|—–]",
+    re.IGNORECASE,
+)
+
+
+def check_main_figure_legends(text: str) -> dict:
+    """Audit Main figure legend word counts (whitespace-delimited): soft warn 276–300w (>275w), hard fail >300w."""
+    clean = strip_yaml_frontmatter(text)
+    legends: list[dict] = []
+    crowded: list[dict] = []
+    over_cap: list[dict] = []
+    fence_char: str | None = None
+    in_main_legend_sec = False
+    in_excluded_sec = False
+    buf: list[str] = []
+    start_line = 0
+
+    def flush_leg() -> None:
+        nonlocal buf, start_line
+        if not buf:
+            return
+        para = " ".join(buf)
+        buf = []
+        ln_no = start_line
+        start_line = 0
+        if in_excluded_sec:
+            return
+        m = _MAIN_FIG_LEGEND_EMPH_RE.match(para)
+        if not m and in_main_legend_sec:
+            m = _MAIN_FIG_LEGEND_PLAIN_RE.match(para)
+        if not m:
+            return
+        fig_num = int(m.group(1))
+        ws_words = len(HTML_INLINE_TAG_RE.sub("", para).split())
+        entry = {"figure": f"Fig. {fig_num}", "line": ln_no, "words": ws_words}
+        legends.append(entry)
+        if ws_words > 300:
+            over_cap.append(entry)
+        elif ws_words > 275:
+            crowded.append(entry)
+
+    for idx, ln in enumerate(clean.splitlines(), 1):
+        s = ln.strip()
+        is_fence, fence_char = _fence_toggle(ln, fence_char)
+        if is_fence or fence_char is not None:
+            flush_leg()
+            continue
+        if not s:
+            flush_leg()
+            continue
+        mh = re.match(r"^[ \t]{0,3}(#{1,3})\s+(.+?)\s*$", ln)
+        if mh:
+            flush_leg()
+            lvl = len(mh.group(1))
+            sec = _clean_heading_text(mh.group(2))
+            if lvl <= 2:
+                in_main_legend_sec = bool(_MAIN_FIG_LEGEND_HEADING_RE.match(sec))
+                in_excluded_sec = bool(_NON_MAIN_LEGEND_HEADING_RE.match(sec))
+            continue
+        if s.startswith("#") or s.startswith("|") or _HR_RE.match(s) or MD_REF_DEF_RE.match(ln):
+            flush_leg()
+            continue
+        if not buf:
+            start_line = idx
+        buf.append(s)
+    flush_leg()
+    return {
+        "legends": legends,
+        "crowded_276_300w": crowded,
+        "over_300w": over_cap,
+    }
+
+
 def check_hygiene(
     old_text: str,
     new_text: str,
     is_preflight: bool = False,
     ignore_leading_h3_non_body: bool = False,
+    section_check: bool = False,
 ) -> dict:
     old_em, _ = count_em_dashes_prose(old_text, body_only=False)
     new_em, new_em_lines = count_em_dashes_prose(new_text, body_only=False)
-    old_body_em, _ = count_em_dashes_prose(old_text, body_only=True)
-    new_body_em, new_body_em_lines = count_em_dashes_prose(new_text, body_only=True)
+    old_body_em, _ = count_em_dashes_prose(old_text, body_only=True, section_check=section_check)
+    new_body_em, new_body_em_lines = count_em_dashes_prose(new_text, body_only=True, section_check=section_check)
 
-    density = compute_density(new_text, ignore_leading_h3_non_body=ignore_leading_h3_non_body)
-    old_density = density if is_preflight else compute_density(old_text, ignore_leading_h3_non_body=ignore_leading_h3_non_body)
+    density = compute_density(
+        new_text,
+        ignore_leading_h3_non_body=ignore_leading_h3_non_body,
+        section_check=section_check,
+    )
+    old_density = density if is_preflight else compute_density(
+        old_text,
+        ignore_leading_h3_non_body=ignore_leading_h3_non_body,
+        section_check=section_check,
+    )
 
     new_no_yaml = strip_yaml_frontmatter(new_text)
     base_prose = strip_non_prose(strip_references_section(new_no_yaml))
@@ -3176,8 +3484,8 @@ def check_hygiene(
 
     ai_hits = []
     # Phrase-level AI tells across joined body paragraphs (catches wrapped patterns without flagging Methods/Legends/Refs
-    # or standard Markdown `---` section horizontal rules).
-    for line_no, para in iter_paragraphs(new_text, body_only=True):
+    # or standard Markdown `---` section horizontal rules; audits full section prose when `section_check=True`).
+    for line_no, para in iter_paragraphs(new_text, body_only=True, section_check=section_check):
         clean_p = _mask_inline_code(MD_LINK_RE.sub(" ", para), " ")
         for kind, pat in AI_TELL_PATTERNS:
             for m in pat.finditer(clean_p):
@@ -3196,11 +3504,25 @@ def check_hygiene(
 
     spaced_en_cnt = 0
     spaced_en_lines: list[int] = []
-    for line_no, para in iter_paragraphs(new_text, body_only=True):
+    for line_no, para in iter_paragraphs(new_text, body_only=True, section_check=section_check):
         c_en = _mask_inline_code(para, "code").count(" – ")
         if c_en:
             spaced_en_cnt += c_en
             spaced_en_lines.append(line_no)
+
+    new_leg = check_main_figure_legends(new_text)
+    old_leg = new_leg if is_preflight else check_main_figure_legends(old_text)
+    old_over_map = {x["figure"]: x["words"] for x in old_leg["over_300w"]}
+    new_over_300w = [
+        x for x in new_leg["over_300w"]
+        if x["figure"] not in old_over_map or x["words"] > old_over_map[x["figure"]]
+    ]
+    main_legends = {
+        "legends": new_leg["legends"],
+        "crowded_276_300w": new_leg["crowded_276_300w"],
+        "over_300w": new_leg["over_300w"],
+        "new_over_300w": new_over_300w,
+    }
 
     return {
         "em_dashes_old": old_em,
@@ -3222,6 +3544,7 @@ def check_hygiene(
         "new_markup_unbalanced": newly_unbal,
         "malformed_tables": new_tbl,
         "new_malformed_tables": newly_tbl,
+        "main_figure_legends": main_legends,
     }
 
 
@@ -3230,8 +3553,44 @@ def preflight_recommendations(hyg: dict, has_supp: bool, first_heading: str = ""
     n_gt60 = len(d["body_sentences_gt_60w"])
     n_trig = len(d["dense_trigger_sentences"])
 
+    crowded = d.get("crowded_sections", [])
+    fh = first_heading or hyg.get("_first_heading", "")
+    is_standalone_abstract = bool(fh and re.match(r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:abstract|summary)\b", fh, re.IGNORECASE))
+    high_density = (
+        (d["body_sentences"] >= 5 and not is_standalone_abstract and d.get("numbers_per_sentence", 0.0) > 4.5)
+        or bool(crowded)
+        or (d["body_sentences"] >= 5 and d["parens_per_sentence"] > 1.50)
+        or d["sents_4plus_parens"] >= 12
+        or d["sents_3plus_pvals"] >= 12
+    )
+
+    pct_le20 = d.get("pct_short_le20", 0.0)
+    choppy_triplets = d.get("choppy_le18_triplets", 0)
+    unif_runs = d.get("uniform_runs", 0)
+    heavy_tot_p = d.get("heavy_total_paren_sents", 0)
+    post_architect_restore = (
+        not high_density
+        and d["body_sentences"] >= 5
+        and not is_standalone_abstract
+        and (
+            (d["mean_sentence_words"] < 25.0 and pct_le20 >= 40.0)
+            or choppy_triplets >= 2
+            or unif_runs >= 2
+        )
+    )
+    restore_summary = (
+        f"mean {d['mean_sentence_words']}w, {pct_le20}% <=20w, {d.get('short_le14_count', 0)} <=14w, "
+        f"{choppy_triplets} choppy <=18w triplet(s), {unif_runs} uniform run(s), {heavy_tot_p} >=3-paren sent(s)"
+    )
+
     if d["mean_sentence_words"] > 36.0 or n_gt60 >= 3:
         p1 = f"FULL (mean {d['mean_sentence_words']}w, {n_gt60} sentence(s) >60w)"
+    elif post_architect_restore:
+        sp_note = f"; also fix {len(hyg['mixed_uk_us_spelling'])} mixed UK/US spelling pair(s)" if hyg["mixed_uk_us_spelling"] else ""
+        p1 = (
+            f"POST_ARCHITECT_RESTORE ({restore_summary}; target Main Body cadence restoration, "
+            f"compression-scar repair, and framing-repeat audit without re-running full /paper-architect splitting{sp_note})"
+        )
     elif hyg["mixed_uk_us_spelling"]:
         p1 = f"SURGICAL (mechanically lean; fix {len(hyg['mixed_uk_us_spelling'])} mixed UK/US spelling pair(s) & concrete defects; zero lateral rewrites)"
     else:
@@ -3242,6 +3601,17 @@ def preflight_recommendations(hyg: dict, has_supp: bool, first_heading: str = ""
     if body_em > 0 or body_spaced_en >= 3 or len(hyg["ai_tell_hits"]) >= 3:
         en_note = f", {body_spaced_en} spaced en-dashes" if body_spaced_en > 0 else ""
         p2 = f"FULL ({body_em} body em-dashes{en_note}, {len(hyg['ai_tell_hits'])} AI-tell hits)"
+    elif post_architect_restore:
+        extra = []
+        if body_spaced_en > 0:
+            extra.append(f"{body_spaced_en} spaced en-dash(es)")
+        if hyg["ai_tell_hits"]:
+            extra.append(f"{len(hyg['ai_tell_hits'])} AI-tell hit(s)")
+        ex_note = f"; also fix {', '.join(extra)}" if extra else ""
+        p2 = (
+            f"POST_ARCHITECT_RESTORE ({restore_summary}; Main Body cadence restoration, compression-scar repair, "
+            f"and framing-repeat audit only — skip archival Supplement{ex_note})"
+        )
     elif body_spaced_en > 0 or len(hyg["ai_tell_hits"]) > 0:
         parts = []
         if body_spaced_en > 0:
@@ -3254,16 +3624,6 @@ def preflight_recommendations(hyg: dict, has_supp: bool, first_heading: str = ""
         nb_note = f"; {non_body_em} in Methods/Legends" if non_body_em > 0 else ""
         p2 = f"SURGICAL_OR_SKIP (0 body em/spaced-en dashes{nb_note}, 0 regex AI-tell hits; scan body for structural tells on first polish, or touched paragraphs only on repeat runs)"
 
-    crowded = d.get("crowded_sections", [])
-    fh = first_heading or hyg.get("_first_heading", "")
-    is_standalone_abstract = bool(fh and re.match(r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:abstract|summary)\b", fh, re.IGNORECASE))
-    high_density = (
-        (d["body_sentences"] >= 5 and not is_standalone_abstract and d.get("numbers_per_sentence", 0.0) > 4.5)
-        or bool(crowded)
-        or (d["body_sentences"] >= 5 and d["parens_per_sentence"] > 1.50)
-        or d["sents_4plus_parens"] >= 12
-        or d["sents_3plus_pvals"] >= 12
-    )
     if high_density:
         supp_note = "" if has_supp else " (no companion Supplement detected yet)"
         arch_adv = (
@@ -3274,10 +3634,18 @@ def preflight_recommendations(hyg: dict, has_supp: bool, first_heading: str = ""
     else:
         arch_adv = None
 
+    cadence_adv = (
+        f"POST_ARCHITECT_RESTORE ({restore_summary}; Main Body cadence restoration, compression-scar repair, "
+        f"and framing-repeat audit without re-running full /paper-architect splitting)"
+        if post_architect_restore
+        else None
+    )
+
     return {
         "pass1_sciwrite": p1,
         "pass2_humanizer": p2,
         "structure_density_advisory": arch_adv,
+        "cadence_restore_advisory": cadence_adv,
     }
 
 
@@ -3385,6 +3753,7 @@ def main() -> int:
         new_text,
         is_preflight=is_single_file_mode,
         ignore_leading_h3_non_body=args.section_check,
+        section_check=args.section_check,
     )
     _hmap = _heading_map(new_text)
     first_heading = _hmap[0][1] if (len(_hmap) == 1) else ""
@@ -3559,6 +3928,21 @@ def main() -> int:
         ai_slice = hyg["ai_tell_hits"] if args.show_all else hyg["ai_tell_hits"][:8]
         warnings.append(f"Potential AI tells/rules ({len(hyg['ai_tell_hits'])}): {ai_slice}")
 
+    mleg = hyg.get("main_figure_legends", {})
+    if mleg.get("over_300w"):
+        over_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in mleg["over_300w"])
+        new_over = mleg.get("new_over_300w", [])
+        if args.section_check or args.preflight:
+            blockers.append(f"Main figure legend(s) exceed 300w hard cap: {over_fmt}")
+        elif new_over:
+            new_over_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in new_over)
+            blockers.append(f"Main figure legend(s) exceed 300w hard cap: {new_over_fmt}")
+        else:
+            preexisting.append(f"Main figure legend(s) exceed 300w hard cap (pre-existing): {over_fmt}")
+    if mleg.get("crowded_276_300w"):
+        crowd_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in mleg["crowded_276_300w"])
+        warnings.append(f"Main figure legend(s) crowded (276–300w; >275w warning, 300w hard cap): {crowd_fmt}")
+
     verdict = "FAIL" if blockers else ("PASS_WITH_WARNINGS" if (warnings or preexisting) else "PASS")
     report = {
         "mode": "section_check" if args.section_check else ("preflight" if args.preflight else "audit"),
@@ -3589,7 +3973,8 @@ def main() -> int:
         print(f"=== {hdr} ===")
         if is_single_file_mode:
             print(f"Density:    {d['body_words']:,} body words | {d['body_sentences']} sents (mean {d['mean_sentence_words']}w, max {d['body_max_sentence_words']}w, >60w: {len(d['body_sentences_gt_60w'])}) | {d['body_numbers']} nums ({d['numbers_per_sentence']}/sent; >4.5 secs: {len(d['crowded_sections'])})")
-            print(f"            {d['content_parens']} content parens ({d['parens_per_sentence']}/sent; >=3: {d['sents_3plus_parens']}, >=4: {d['sents_4plus_parens']}; {d['total_parens']} total) | >=3 P-vals: {d['sents_3plus_pvals']} (max {d['max_pvals_in_sentence']})")
+            print(f"            {d['content_parens']} content parens ({d['parens_per_sentence']}/sent; >=3: {d['sents_3plus_parens']}, >=4: {d['sents_4plus_parens']}; {d['total_parens']} total, >=3 total: {d['heavy_total_paren_sents']}) | >=3 P-vals: {d['sents_3plus_pvals']} (max {d['max_pvals_in_sentence']})")
+            print(f"Cadence:    <=20w: {d['pct_short_le20']}% | <=14w: {d['short_le14_count']} | choppy <=18w triplets: {d['choppy_le18_triplets']} | uniform runs: {d['uniform_runs']}")
         else:
             print(
                 f"Density:    {od['body_words']:,} -> {d['body_words']:,} body words ({d['body_words'] - od['body_words']:+,}) | "
@@ -3597,7 +3982,13 @@ def main() -> int:
             )
             print(
                 f"            nums/sent {od['numbers_per_sentence']} -> {d['numbers_per_sentence']} (>4.5 secs: {len(od['crowded_sections'])} -> {len(d['crowded_sections'])}) | "
-                f"content parens {od['content_parens']} ({od['parens_per_sentence']}/sent) -> {d['content_parens']} ({d['parens_per_sentence']}/sent; >=4: {d['sents_4plus_parens']}) | >=3 P-vals: {d['sents_3plus_pvals']}"
+                f"content parens {od['content_parens']} ({od['parens_per_sentence']}/sent) -> {d['content_parens']} ({d['parens_per_sentence']}/sent; >=4: {d['sents_4plus_parens']}; >=3 total: {d['heavy_total_paren_sents']}) | >=3 P-vals: {d['sents_3plus_pvals']}"
+            )
+            print(
+                f"Cadence:    <=20w: {od['pct_short_le20']}% -> {d['pct_short_le20']}% | "
+                f"<=14w: {od['short_le14_count']} -> {d['short_le14_count']} | "
+                f"choppy <=18w triplets: {od['choppy_le18_triplets']} -> {d['choppy_le18_triplets']} | "
+                f"uniform runs: {od['uniform_runs']} -> {d['uniform_runs']}"
             )
         print(f"Citations:  {cites['old_unique']} -> {cites['new_unique']} unique ({cites['new_total_mentions']} mentions)"
               + (f" | refs={cites['refs_total']}" if cites["refs_total"] is not None else ""))
@@ -3647,6 +4038,8 @@ def main() -> int:
             print(f"  Pass 2 (humanizer):  {recs['pass2_humanizer']}")
             if recs.get("structure_density_advisory"):
                 print(f"  Structure / density: {recs['structure_density_advisory']}")
+            if recs.get("cadence_restore_advisory"):
+                print(f"  Cadence restore:     {recs['cadence_restore_advisory']}")
             _print_density_hotspots("High Numeric-Density Sections", "Dense Trigger Sentences", 20)
         if blockers:
             print("\nBLOCKERS (NEW REGRESSIONS):")
