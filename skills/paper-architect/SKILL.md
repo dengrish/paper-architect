@@ -107,42 +107,102 @@ Load references progressively per the Role → Rubric table in
    Figure/Legend pairings + `unassigned_legends`, active venue/archetype/spelling/
    `verify_*.py`/Backmatter Lock settings, Wave-2 sharding mode, opt-in `IC-*`
    reconciliation policy against `numbers.json`, sequential renumbering policy,
-   optional `--sync-companion-titles`, and **Apply mode**: live staged apply
-   with automatic persistent backup vs. dry-run `--export-staged` +
-   `REVISION_DIFF.md`). On approval (skip only on explicit autonomous runs):
+   optional `--sync-companion-titles`, **Apply mode** [live staged apply with
+   automatic persistent backup vs. dry-run `--export-staged` +
+   `REVISION_DIFF.md`], and the explicit **Restructuring Mode & Figure Renumber
+   Policy**):
+   - **`spine-locked` (`--figure-renumber-policy locked`):** Keep current Results
+     section count, order, and figure spine; focus on intra-section
+     presentation, framing, monolith splits, and SI organization.
+   - **`merge-and-demote`** *(recommended default whenever Main `>3,200w` or
+     draft contains off-story tangents; `--figure-renumber-policy locked` unless
+     approved)*: Actively merge thin/overlapping sections
+     (`manifest_ops.py merge-sections`), split overloaded sections
+     (`manifest_ops.py split-section`), and demote off-story paragraphs to
+     Supplement/Extended Data (`transfer_ledger.py demote-paragraph` /
+     `execute-demotion`) while keeping rendered Main Figure order intact unless
+     approved.
+   - **`full-rearchitecture` (`--figure-renumber-policy allowed`):** Full
+     freedom to reorder/merge/split Results sections and propose Main/ED Figure
+     reorganization at Gate 2.
+
+   On approval (skip only on explicit autonomous runs):
    ```bash
    python3 "<skill_dir>/scripts/passport.py" set-phase --run-dir "$PA_RUN" \
      --phase gate_1_confirmed --venue "<venue>" --archetype "<archetype>" \
-     --spelling "<uk|us>" --renumber-policy "<locked|allowed>"
+     --spelling "<uk|us>" --renumber-policy "<locked|allowed>" \
+     --restructure-mode "<spine-locked|merge-and-demote|full-rearchitecture>" \
+     --figure-renumber-policy "<locked|allowed>"
    ```
 
-### Phase 1 — Wave 1 Diagnosis, Negotiation & Gate 2
+### Phase 1 — Wave 1 Diagnosis, Story Triage, Negotiation & Two-Option Gate 2
 1. Run the **Turn-1 Swarm Creation Sequence** in
    [references/editorial_protocol.md](./references/editorial_protocol.md)
    (spawn only roles present in `manifest.json`, print `open_board`, end Turn 1).
 2. Wave 1 workers diagnose read-only and negotiate transfers (max 2 exchanges).
-   `chief-editor` writes `"$PA_RUN/MASTER_BLUEPRINT.md"` per Brief A (including
-   any proposed `verify_*.py` heading-anchor updates and pre-assigned temporary
-   citation IDs for restored `CUT_FINDINGS.md` citations), registers transfers
-   via `transfer_ledger.py propose` (`--allow-new-target` for planned Gate-2
-   new sections), and posts `@coordinator [BLUEPRINT]`. Advance
+   Under the **anti-turf-inertia mandate** (Brief B), every `results-1..K`
+   worker tags **every** paragraph in its section as `CORE`, `CONDENSE`, or
+   `DEMOTE_TO_SUPP` and explicitly states whether its section should stand
+   alone, merge into an adjacent section, or split into two. `chief-editor`
+   writes `"$PA_RUN/MASTER_BLUEPRINT.md"` per Brief A—including the
+   **Paragraph-Level Story Triage** table for Main Results & Discussion,
+   **Two-Option Gate 2** (**Option A — Preserve Section/Figure Spine** vs.
+   **Option B — Bold Restructure**, required whenever `--restructure-mode` is
+   `merge-and-demote` or `full-rearchitecture`), any proposed `verify_*.py`
+   heading-anchor updates, and pre-assigned temporary citation IDs for restored
+   `CUT_FINDINGS.md` citations—registers partial moves via
+   `transfer_ledger.py propose` and whole-paragraph demotions/moves/cuts via
+   `transfer_ledger.py demote-paragraph` (which runs an automatic citation,
+   display-anchor, and acronym ripple scan; pass `--allow-new-target` for
+   planned Gate-2 new sections):
+   ```bash
+   python3 "<skill_dir>/scripts/transfer_ledger.py" demote-paragraph \
+     --run-dir "$PA_RUN" --id "<T-ID>" --from "<src_id>" --to "<dst_id>" \
+     (--paragraph <N> | --match "<pattern>") --summary "..." \
+     [--kind demote_to_supp|move|cut_to_archive] [--allow-new-target] [--json]
+   ```
+   `chief-editor` then posts `@coordinator [BLUEPRINT]`. Advance
    `phase_1_blueprint_ready`.
 3. **Gate 2 (User Approval):** Present an executive summary + links to
    `"$PA_RUN/MASTER_BLUEPRINT.md"` and `transfer_ledger.py render --run-dir
-   "$PA_RUN"`, and end turn without `swarm_wait`. After approval:
-   - Run approved `manifest_ops.py` mutations (`reorder` / `add-section` /
-     `add-source` / `set-editable`, always passing `--run-dir "$PA_RUN"`; use
-     `manifest_ops.py set-editable --run-dir "$PA_RUN" --editable true|false
-     --id <sec_id>` or `--role <role>` to lock/unlock `backmatter`, `legend_ed`,
-     etc.). For a brand-new
-     `CUT_FINDINGS.md`, run **both**
-     `add-source --run-dir "$PA_RUN" --kind archive --path <dir>/CUT_FINDINGS.md`
-     AND `add-section --run-dir "$PA_RUN" --source archive --id <dst_id> --role archive --heading "<title>"`
-     for each approved `cut_to_archive` target (if loaded via `--archive`, run
-     **only** `add-section`). For a brand-new `SUPPLEMENTARY.md`, `add-source
-     --kind supplement` registers `source_id = supp_01`; when adding an H3 item
-     inside an H2 container, pass `--content-file <tmp_file>` (safe for
-     multiline content; or `$'### ...\n\n...'`) and `--after <sec_id>`.
+   "$PA_RUN"` (which prints each `demote-paragraph` ripple summary). Whenever
+   `--restructure-mode` is `merge-and-demote` or `full-rearchitecture`,
+   **explicitly ask the author to choose Option A (Preserve Section/Figure
+   Spine), Option B (Bold Restructure), or a hybrid** before executing Gate-2
+   mutations and waking Wave 1A. End turn without `swarm_wait`. After approval:
+   - Run approved `manifest_ops.py` mutations (always passing `--run-dir
+     "$PA_RUN"`):
+     - **Merge thin/overlapping sections** (keeps `baseline_sections/` intact,
+       records `merged_from`, updates `owned_legend_sections`, and optionally
+       repoints ledger entries):
+       ```bash
+       python3 "<skill_dir>/scripts/manifest_ops.py" merge-sections \
+         --run-dir "$PA_RUN" --into "<dst_id>" --from "<src_id>" [--from ...] \
+         [--heading "..."] [--keep-subheadings] [--repoint-transfers]
+       ```
+     - **Split an overloaded section** (inserts `<dst_id>` immediately after
+       `<src_id>`, records `split_from`, and reassigns `owned_legend_sections`
+       between halves):
+       ```bash
+       python3 "<skill_dir>/scripts/manifest_ops.py" split-section \
+         --run-dir "$PA_RUN" --id "<src_id>" --new-id "<dst_id>" \
+         --heading "..." (--after-paragraph <N> | --at-pattern "<regex>") \
+         [--heading-level <2|3>]
+       ```
+     - **`reorder` / `add-section` / `add-source` / `set-editable`:** Use
+       `manifest_ops.py set-editable --run-dir "$PA_RUN" --editable true|false
+       --id <sec_id>` or `--role <role>` to lock/unlock `backmatter`,
+       `legend_ed`, etc. For a brand-new `CUT_FINDINGS.md`, run **both**
+       `add-source --run-dir "$PA_RUN" --kind archive --path <dir>/CUT_FINDINGS.md`
+       AND `add-section --run-dir "$PA_RUN" --source archive --id <dst_id> --role archive --heading "<title>"`
+       for each approved `cut_to_archive` target (if loaded via `--archive`, run
+       **only** `add-section`). For a brand-new `SUPPLEMENTARY.md`, `add-source
+       --kind supplement` registers `source_id = supp_01`; when adding an H3
+       item inside an H2 container, pass `--content-file <tmp_file>` (safe for
+       multiline content; or `$'### ...\n\n...'`) and `--after <sec_id>`.
+   - If the author selected a hybrid requiring additional whole-paragraph
+     demotions, register them with `transfer_ledger.py demote-paragraph` before
+     deciding T-IDs.
    - If the author approved any opt-in `IC-*` numeric reconciliations against
      `numbers.json`, write the audited JSON manifest (`id`, `old`, `new`,
      `registry_key`) to `"$PA_RUN/ic_resolutions.json"` for Phase 4
@@ -152,7 +212,10 @@ Load references progressively per the Role → Rubric table in
      any finding—never auto-cut).
    - Lock Blueprint SHA-256: `passport.py set-phase --run-dir "$PA_RUN" --phase
      gate_2_approved --blueprint-path "$PA_RUN/MASTER_BLUEPRINT.md"`.
-   - `kill` read-only `supp-curator`.
+   - `kill` read-only `supp-curator` (and any Wave-1 `results-*` worker whose
+     section was completely absorbed by `merge-sections`; assign any newly
+     created `split-section` ID to an existing or newly added `results-*`
+     worker before waking Wave 1A).
 
 ### Phase 2 — Phased Restructuring & Integrated `scidedense`
 Coordinator owns all wave transitions and assigns every editable section per
@@ -160,16 +223,27 @@ the §2 Ownership Map in [references/editorial_protocol.md](./references/editori
 (never use `@all` for Wave 1A; skip sections already in `completed_sections` on
 resume; enable per-worker `passport.py mark-section` only when `>15` editable
 sections):
-1. **Wave 1A (`@results` only):** Include any post-`reorder` changes to
-   `owned_legend_sections` in the wakeup message. Workers edit owned files +
-   owned legends, pull strictly from `verbatim_excerpt`, mark `T-ID`s, run the
-   mandatory `git diff --word-diff=plain` 8-Point Contract self-check and
+1. **Wave 1A (`@results` only):** Include any post-`reorder`/`merge-sections`/
+   `split-section` updates to section assignments and `owned_legend_sections`
+   in the wakeup message. For approved whole-paragraph demotions originating in
+   an owned section, workers run atomic extraction first (removes the exact
+   paragraph from `source_section` and marks `sent`):
+   ```bash
+   python3 "<skill_dir>/scripts/transfer_ledger.py" execute-demotion \
+     --run-dir "$PA_RUN" --id "<T-ID>" --agent "<worker_name>"
+   ```
+   Workers then edit remaining owned files + owned legends, pull strictly from
+   `verbatim_excerpt`, mark remaining `T-ID`s, run the mandatory
+   `git diff --word-diff=plain` 8-Point Contract self-check and
    `check_integrity.py --section-check` (auditing legends directly), and post
    `@coordinator [done]` with finalized opening/closing sentences. Advance
    `phase_2_wave1a_done`.
 2. **Wave 1B (`@abstract`, `@intro`, `@discussion`, plus final `results-K`
-   closing synthesis if `combined_results_discussion`):** Align against
-   finalized Results under Pre-Trim Conservation and the Shared 8-Point Contract
+   closing synthesis if `combined_results_discussion`):** Run
+   `transfer_ledger.py execute-demotion` first for any approved whole-paragraph
+   demotions originating in an owned section (e.g., off-story Discussion
+   paragraphs), then align against finalized Results under Pre-Trim
+   Conservation and the Shared 8-Point Contract
    (including any assigned `owned_legend_sections` or `role == "other"` H2s per
    §2; run word-diff 8-point self-check + `--section-check`). After Wave 1B,
    skim any demoted first-use acronyms so Wave-2 Methods (and Methods-only
@@ -197,8 +271,10 @@ sections):
 
 ### Phase 3 — Staged Assembly, Legend Harmonizer, Mandatory Word-Diff Coherence & Approved Renumbering
 1. Assemble staged outputs (auto-refreshes `context/reverse_outline_assembled.md`,
-   `context/reverse_outline_diff.md`, AND **`context/phase3_word_diff.md`**;
-   live files untouched):
+   `context/reverse_outline_diff.md`, AND **`context/phase3_word_diff.md`**—handling
+   `merged_from` composite baselines from `baseline_sections/` and `split_from`
+   labels cleanly so merged/split sections show true surgical deltas; live files
+   untouched):
    ```bash
    python3 "<skill_dir>/scripts/assemble_manuscript.py" \
      --run-dir "$PA_RUN" --check-ledger

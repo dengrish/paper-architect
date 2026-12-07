@@ -20,6 +20,7 @@ Tracks every cross-section result transfer (`move`, `demote_to_supp`,
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from collections import Counter
@@ -34,6 +35,31 @@ import audit_numbers as an
 import check_integrity as ci
 
 VALID_KINDS = ("move", "demote_to_supp", "promote_to_main", "copy_promote", "cut_to_archive")
+DEMOTE_VALID_KINDS = ("demote_to_supp", "move", "cut_to_archive")
+
+_HEADING_LINE_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+\S")
+_INLINE_CAPTION_LINE_RE = re.compile(
+    r"^[ \t]{0,3}(?:\*{1,2}|_{1,2})(?:(?:Extended\s+Data|ED|Supplementary|Supporting|Supp\.?)\s+)?"
+    r"(?:Fig(?:ure)?\.?|Table)\s+S?\d+[A-Za-z]?(?:\*{1,2}|_{1,2})?\s*[.:|—–]",
+    re.IGNORECASE,
+)
+_NON_ANCHOR_ROLES = frozenset({
+    "figure_legends_main",
+    "figure_legends_ed",
+    "tables",
+    "tables_header",
+    "tables_ed",
+    "tables_ed_header",
+    "references",
+})
+_ACR_SKIP_SHORT = frozenset({"IN", "ON", "AT", "TO", "OF", "BY", "IS", "IT", "AS", "NO", "AM", "PM"})
+_ED_SHORT_RE = re.compile(r"\bED\s+(Fig(?:ure)?s?\.?|Tables?)\b", re.IGNORECASE)
+_FALLBACK_XREF_RE = re.compile(
+    r"\b((?:Extended\s+Data\s+|Supplementary\s+|Supporting\s+|Supp\.?\s*)?"
+    r"(?:Figs?\.?|Figures?|Tables?|Notes?))\s+(S?\d+)\b",
+    re.IGNORECASE,
+)
+_FALLBACK_CITE_RE = re.compile(r"\[(\d+(?:\s*[,–\-]\s*\d+)*)\](?!\()")
 
 
 def _ledger_lock(run_dir: Path, exclusive: bool):
@@ -434,6 +460,631 @@ def verify_ledger(
         return ok, msgs
 
 
+def _format_ripple_brief(ripples: dict) -> str:
+    """Format a compact one-line summary of citation, display-anchor, and acronym ripples."""
+    parts: list[str] = []
+    uniq_c = ripples.get("unique_citations") or []
+    if uniq_c:
+        parts.append(f"unique cites: [{', '.join(str(c) for c in uniq_c)}]")
+    sole_d = ripples.get("sole_display_anchors") or []
+    if sole_d:
+        parts.append(f"sole anchors: {', '.join(sole_d)}")
+    first_only = [x for x in (ripples.get("first_display_anchors") or []) if x not in sole_d]
+    if first_only:
+        parts.append(f"first anchors: {', '.join(first_only)}")
+    orph_a = ripples.get("orphaned_acronyms") or []
+    if orph_a:
+        parts.append(f"orphaned acronyms: {', '.join(orph_a)}")
+    if not parts:
+        return "no citation, display-anchor, or acronym ripples"
+    return " | ".join(parts)
+
+
+def _display_sort_key(label: str) -> tuple[str, int, str]:
+    m = re.match(r"^(.*\S)\s+(\d+)$", label)
+    if m:
+        return (m.group(1), int(m.group(2)), label)
+    return (label, 0, label)
+
+
+def _parse_body_paragraphs(norm_text: str) -> list[tuple[int, int, str]]:
+    """
+    Parse LF-normalized section text (without leading BOM) into blank-line-separated body
+    paragraphs `[(start_char, end_char, para_text), ...]`, separating leading/internal Markdown
+    ATX headings (`^#{1,6}\\s+...`), YAML frontmatter, standalone HTML comment blocks, and
+    horizontal rules while keeping fenced code blocks and tables intact.
+    """
+    lines = norm_text.splitlines(keepends=True)
+    if not lines:
+        return []
+
+    offsets: list[int] = []
+    pos = 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln)
+
+    start_idx = ps.yaml_frontmatter_end_line(lines)
+    paragraphs: list[tuple[int, int, str]] = []
+    blk_start: int | None = None
+    blk_end: int = 0
+    fence_char: str | None = None
+    in_comment = False
+
+    def flush() -> None:
+        nonlocal blk_start, blk_end
+        if blk_start is not None:
+            raw_blk = norm_text[blk_start:blk_end].rstrip("\n")
+            if raw_blk.strip() and not ci._HR_RE.match(raw_blk.strip()):
+                if not re.fullmatch(r"\s*<!--[\s\S]*?-->\s*", raw_blk):
+                    paragraphs.append((blk_start, blk_start + len(raw_blk), raw_blk))
+            blk_start = None
+            blk_end = 0
+
+    for idx in range(start_idx, len(lines)):
+        ln = lines[idx]
+        ln_no_eol = ln.rstrip("\n")
+        ln_s = ln_no_eol.strip()
+        line_st = offsets[idx]
+        line_en = line_st + len(ln)
+
+        if in_comment:
+            end_c = ln_no_eol.find("-->")
+            if end_c != -1:
+                in_comment = False
+                tail = ln_no_eol[end_c + 3 :].strip()
+                if tail and not _HEADING_LINE_RE.match(tail) and not ci._HR_RE.match(tail):
+                    if blk_start is None:
+                        blk_start = line_st
+                    blk_end = line_en
+            continue
+
+        is_fence, next_fence = ci._fence_toggle(ln_no_eol, fence_char)
+        if fence_char is not None:
+            if blk_start is None:
+                blk_start = line_st
+            blk_end = line_en
+            fence_char = next_fence
+            continue
+        if is_fence:
+            if blk_start is None:
+                blk_start = line_st
+            blk_end = line_en
+            fence_char = next_fence
+            continue
+
+        if not ln_s:
+            flush()
+            continue
+
+        if ln_s.startswith("<!--"):
+            end_c = ln_s.find("-->", 4)
+            if end_c == -1:
+                flush()
+                in_comment = True
+                continue
+            if not ln_s[end_c + 3 :].strip():
+                flush()
+                continue
+
+        if _HEADING_LINE_RE.match(ln_no_eol) or ci._HR_RE.match(ln_s):
+            flush()
+            continue
+
+        if blk_start is None:
+            blk_start = line_st
+        blk_end = line_en
+
+    flush()
+    return paragraphs
+
+
+def _select_paragraph(
+    paragraphs: list[tuple[int, int, str]],
+    paragraph_num: int | None,
+    match_pattern: str | None,
+) -> tuple[int, int, int, str]:
+    """Select exactly one 1-based body paragraph by index or unique regex/substring match."""
+    if not paragraphs:
+        raise ValueError("source section contains 0 body paragraphs.")
+
+    if paragraph_num is not None:
+        if paragraph_num < 1 or paragraph_num > len(paragraphs):
+            raise ValueError(
+                f"--paragraph {paragraph_num} is out of range (source section has {len(paragraphs)} body paragraph(s): 1..{len(paragraphs)})."
+            )
+        st, en, txt = paragraphs[paragraph_num - 1]
+        return paragraph_num, st, en, txt
+
+    if match_pattern is None or not match_pattern:
+        raise ValueError("--match pattern must be non-empty.")
+
+    hits: list[int] = []
+    try:
+        rx = re.compile(match_pattern)
+    except re.error:
+        rx = None
+
+    if rx is not None:
+        hits = [i for i, (_, _, txt) in enumerate(paragraphs) if rx.search(txt)]
+    if not hits:
+        # Fallback to exact literal substring match (handles unescaped brackets/parens like `95% CI [82%, 86%]`)
+        hits = [i for i, (_, _, txt) in enumerate(paragraphs) if match_pattern in txt]
+
+    if len(hits) == 0:
+        raise ValueError(
+            f"--match {match_pattern!r} matched 0 of {len(paragraphs)} body paragraph(s)."
+        )
+    if len(hits) > 1:
+        matched_nums = ", ".join(f"¶{i + 1}" for i in hits)
+        raise ValueError(
+            f"--match {match_pattern!r} matched {len(hits)} paragraphs ({matched_nums}); refine pattern to uniquely select 1 paragraph."
+        )
+    idx = hits[0]
+    st, en, txt = paragraphs[idx]
+    return idx + 1, st, en, txt
+
+
+def _extract_citations_safe(text: str, ref_def_tail: str = "") -> list[int]:
+    """Extract numeric citation IDs using check_integrity.parse_citations (with safe regex fallback)."""
+    probe = f"{text}\n\n{ref_def_tail}" if ref_def_tail else text
+    if hasattr(ci, "parse_citations"):
+        return ci.parse_citations(probe)
+    out: list[int] = []
+    for m in _FALLBACK_CITE_RE.finditer(text):
+        for part in re.split(r"\s*,\s*", m.group(1).strip()):
+            rng = re.split(r"\s*[–\-]\s*", part)
+            if len(rng) == 2 and rng[0].isdigit() and rng[1].isdigit():
+                a, b = int(rng[0]), int(rng[1])
+                if 0 < a < b <= 500 and (b - a) <= 50:
+                    out.extend(range(a, b + 1))
+            elif len(rng) == 1 and rng[0].isdigit():
+                n = int(rng[0])
+                if 0 < n <= 500:
+                    out.append(n)
+    return out
+
+
+def _strip_inline_caption_lines(text: str) -> str:
+    """Mask inline figure/table caption paragraphs (`**Fig. 1 | ...**`) so they don't hide orphaned display anchors."""
+    kept: list[str] = []
+    for ln in text.splitlines(keepends=True):
+        if _INLINE_CAPTION_LINE_RE.match(ln):
+            kept.append("\n" if ln.endswith("\n") else "")
+        else:
+            kept.append(ln)
+    return "".join(kept)
+
+
+def _extract_display_mentions(text: str, strip_inline_captions: bool = False) -> list[str]:
+    """Extract canonical display-item mentions (Fig. K, Extended Data Fig. K, Supplementary Table/Fig./Note K, etc.)."""
+    work = _strip_inline_caption_lines(text) if strip_inline_captions else text
+    work = _ED_SHORT_RE.sub(r"Extended Data \1", work)
+    if hasattr(ci, "extract_xref_bases"):
+        bases = ci.extract_xref_bases(work)
+    else:
+        bases = set()
+        for m in _FALLBACK_XREF_RE.finditer(work):
+            pref = ci.canonical_xref_prefix(m.group(1)) if hasattr(ci, "canonical_xref_prefix") else m.group(1).strip()
+            num_raw = m.group(2)
+            if num_raw.startswith(("S", "s")):
+                num = int(num_raw[1:])
+                if pref == "Fig.":
+                    pref = "Supplementary Fig."
+                elif pref == "Table":
+                    pref = "Supplementary Table"
+                elif pref == "Note":
+                    pref = "Supplementary Note"
+            else:
+                num = int(num_raw)
+            bases.add(f"{pref} {num}")
+    return sorted(bases, key=_display_sort_key)
+
+
+def _mask_text_for_acronym_usage(text: str) -> str:
+    """Clean and mask code, math, template tokens, HTML tags, and advisories while preserving character offsets."""
+    clean = ci._clean_for_acronyms(text)
+    cm_spans = ci._code_and_math_spans(clean)
+    if cm_spans:
+        buf = list(clean)
+        for cs, ce in cm_spans:
+            for k in range(cs, ce):
+                if buf[k] != "\n":
+                    buf[k] = " "
+        clean = "".join(buf)
+    return ci._mask_non_acronym_markup(clean, preserve_len=True)
+
+
+def _scan_paragraph_ripples(
+    run_dir: Path,
+    manifest: dict,
+    src_sec_id: str,
+    src_norm_text: str,
+    para_start: int,
+    para_end: int,
+    para_text: str,
+) -> dict:
+    """
+    Run the 3-way structural ripple scan across all sections of the same source in `manifest['sections']`:
+      1. Citation ripple (`all_citations`, `unique_citations`)
+      2. Display-item ripple (`all_display_mentions`, `sole_display_anchors`, `first_display_anchors`)
+      3. Acronym ripple (`orphaned_acronyms`)
+    """
+    sec_by_id = {s["id"]: s for s in manifest.get("sections", [])}
+    src_meta = sec_by_id[src_sec_id]
+    source_id = src_meta["source_id"]
+    src_role = src_meta.get("role", "")
+    same_source_secs = [s for s in manifest.get("sections", []) if s.get("source_id") == source_id]
+    src_idx = next(i for i, s in enumerate(same_source_secs) if s["id"] == src_sec_id)
+
+    # Split same-source sections into strictly earlier vs strictly later lists
+    earlier_secs = same_source_secs[:src_idx]
+    later_secs = same_source_secs[src_idx + 1 :]
+
+    def _read_sec(s: dict) -> str:
+        p = run_dir / s["file"]
+        if not p.is_file():
+            return ""
+        raw = ps.read_utf8_exact(p)
+        if raw.startswith("\ufeff"):
+            raw = raw[1:]
+        return raw.replace("\r\n", "\n")
+
+    earlier_texts: list[tuple[dict, str]] = [(s, _read_sec(s)) for s in earlier_secs]
+    later_texts: list[tuple[dict, str]] = [(s, _read_sec(s)) for s in later_secs]
+
+    # Preserve Markdown reference-link definitions `[N]: <url>` from across the source so reference links
+    # aren't miscounted as numeric citations when scanning individual sections or the isolated paragraph.
+    ref_def_lines: list[str] = []
+    if hasattr(ci, "MD_REF_DEF_RE"):
+        for txt in [src_norm_text] + [t for _, t in earlier_texts + later_texts if t]:
+            for ln in txt.splitlines():
+                if ci.MD_REF_DEF_RE.match(ln):
+                    ref_def_lines.append(ln)
+    ref_def_tail = "\n".join(ref_def_lines)
+
+    src_before = src_norm_text[:para_start]
+    src_after = src_norm_text[para_end:]
+    src_remaining = src_before + "\n\n" + src_after
+
+    # 1. Citation ripple
+    para_cites = _extract_citations_safe(para_text, ref_def_tail=ref_def_tail)
+    all_citations = sorted(set(para_cites))
+    other_cites: set[int] = set(_extract_citations_safe(src_remaining, ref_def_tail=ref_def_tail))
+    for s, txt in earlier_texts + later_texts:
+        if s.get("role") == "references" or not txt:
+            continue
+        other_cites.update(_extract_citations_safe(txt, ref_def_tail=ref_def_tail))
+    unique_citations = [c for c in all_citations if c not in other_cites]
+
+    # 2. Display-item ripple (exclude figure legends, tables, and references as anchors when demoting from prose)
+    strip_caps = src_role not in _NON_ANCHOR_ROLES
+    all_display_mentions = _extract_display_mentions(para_text, strip_inline_captions=False)
+    before_xrefs: set[str] = set()
+    after_xrefs: set[str] = set()
+    if all_display_mentions:
+        before_xrefs.update(_extract_display_mentions(src_before, strip_inline_captions=strip_caps))
+        after_xrefs.update(_extract_display_mentions(src_after, strip_inline_captions=strip_caps))
+        for s, txt in earlier_texts:
+            if not txt:
+                continue
+            if strip_caps and s.get("role") in _NON_ANCHOR_ROLES:
+                continue
+            if s.get("role") == "references":
+                continue
+            before_xrefs.update(_extract_display_mentions(txt, strip_inline_captions=strip_caps))
+        for s, txt in later_texts:
+            if not txt:
+                continue
+            if strip_caps and s.get("role") in _NON_ANCHOR_ROLES:
+                continue
+            if s.get("role") == "references":
+                continue
+            after_xrefs.update(_extract_display_mentions(txt, strip_inline_captions=strip_caps))
+
+    sole_display_anchors = [x for x in all_display_mentions if x not in before_xrefs and x not in after_xrefs]
+    first_display_anchors = [x for x in all_display_mentions if x not in before_xrefs]
+
+    # 3. Acronym ripple: definitions inside para whose acronym is used downstream without an earlier definition
+    para_defs = ci.extract_defined_acronyms(para_text) if hasattr(ci, "extract_defined_acronyms") else {}
+    orphaned_acronyms: list[str] = []
+    if para_defs:
+        before_non_ref = "\n\n".join(
+            [txt for s, txt in earlier_texts if s.get("role") != "references" and txt] + [src_before]
+        )
+        later_non_ref = "\n\n".join(
+            [src_after] + [txt for s, txt in later_texts if s.get("role") != "references" and txt]
+        )
+        earlier_defs = ci.extract_defined_acronyms(before_non_ref) if before_non_ref.strip() else {}
+        later_defs = ci.extract_defined_acronyms(later_non_ref) if later_non_ref.strip() else {}
+        later_masked = _mask_text_for_acronym_usage(later_non_ref) if later_non_ref.strip() else ""
+
+        for acr in sorted(para_defs.keys()):
+            variants = ci.acr_usage_variants(acr) if hasattr(ci, "acr_usage_variants") else [acr]
+            if any(v in _ACR_SKIP_SHORT for v in (ci.acr_variants(acr) if hasattr(ci, "acr_variants") else [acr])):
+                continue
+            if any(v in earlier_defs for v in variants):
+                continue
+            if not later_masked:
+                continue
+            later_redef_pos = min((later_defs[v] for v in variants if v in later_defs), default=None)
+            pat = re.compile(rf"(?<![A-Za-z0-9_])(?:{'|'.join(re.escape(v) for v in variants)})(?![A-Za-z0-9_])")
+            used_bare_later = False
+            for m in pat.finditer(later_masked):
+                if m.start() > 0 and later_masked[m.start() - 1] == "-":
+                    if re.search(r"[A-Z][A-Za-z0-9]*-$", later_masked[max(0, m.start() - 30) : m.start()]):
+                        continue
+                if later_redef_pos is not None:
+                    if m.start() + 5 >= later_redef_pos:
+                        continue
+                    between = later_masked[m.end() : later_redef_pos]
+                    if (later_redef_pos - m.start()) <= 45 and not re.search(r"[.!?;:]|\n[ \t]*\n", between):
+                        continue
+                used_bare_later = True
+                break
+            if used_bare_later:
+                orphaned_acronyms.append(acr)
+
+    word_count = ci.count_words(para_text) if hasattr(ci, "count_words") else len(para_text.split())
+    return {
+        "word_count": word_count,
+        "all_citations": all_citations,
+        "unique_citations": unique_citations,
+        "all_display_mentions": all_display_mentions,
+        "sole_display_anchors": sole_display_anchors,
+        "first_display_anchors": first_display_anchors,
+        "orphaned_acronyms": orphaned_acronyms,
+    }
+
+
+def demote_paragraph(
+    run_dir: Path,
+    tid: str,
+    source_section: str,
+    target_section: str,
+    summary: str,
+    kind: str = "demote_to_supp",
+    paragraph_num: int | None = None,
+    match_pattern: str | None = None,
+    allow_new_target: bool = False,
+) -> tuple[bool, dict | None, list[str]]:
+    """
+    Select an exact body paragraph from `source_section` (without mutating the file), run the
+    3-way structural ripple scan across the source, and register the transfer in `transfer_ledger.json`.
+    """
+    if kind not in DEMOTE_VALID_KINDS:
+        return False, None, [f"ERROR: invalid --kind '{kind}'; expected one of: {', '.join(DEMOTE_VALID_KINDS)}."]
+
+    with _ledger_lock(run_dir, exclusive=True):
+        manifest_p = run_dir / "manifest.json"
+        if not manifest_p.is_file():
+            return False, None, [f"ERROR: manifest.json missing in {run_dir}."]
+        manifest = ps.load_json(manifest_p)
+        sec_by_id = {s["id"]: s for s in manifest["sections"]}
+        src_by_id = {s["id"]: s for s in manifest["sources"]}
+
+        ep_err = _validate_transfer_endpoints(
+            kind,
+            source_section,
+            target_section,
+            sec_by_id,
+            src_by_id,
+            allow_new_target=allow_new_target,
+            check_source=True,
+        )
+        if ep_err:
+            return False, None, [f"ERROR: {ep_err}"]
+
+        src_meta = sec_by_id[source_section]
+        if src_meta.get("editable") is False:
+            return False, None, [
+                f"ERROR: source section '{source_section}' is read-only (editable=False) and cannot be demoted from."
+            ]
+
+        src_path = run_dir / src_meta["file"]
+        if not src_path.is_file():
+            return False, None, [f"ERROR: source section file missing on disk: {src_path}"]
+
+        ledger = load_ledger(run_dir)
+        if any(t["id"] == tid for t in ledger["transfers"]):
+            return False, None, [f"ERROR: transfer ID '{tid}' already exists."]
+
+        raw_src = ps.read_utf8_exact(src_path)
+        src_no_bom = raw_src[1:] if raw_src.startswith("\ufeff") else raw_src
+        src_norm = src_no_bom.replace("\r\n", "\n")
+
+        paragraphs = _parse_body_paragraphs(src_norm)
+        try:
+            para_idx, p_st, p_en, excerpt = _select_paragraph(paragraphs, paragraph_num, match_pattern)
+        except ValueError as exc:
+            return False, None, [f"ERROR: {exc}"]
+
+        ripples = _scan_paragraph_ripples(
+            run_dir,
+            manifest,
+            source_section,
+            src_norm,
+            p_st,
+            p_en,
+            excerpt,
+        )
+        num_counts = extract_excerpt_counts(excerpt)
+        tpl_counts = extract_excerpt_template_counts(excerpt)
+
+        rec = {
+            "id": tid,
+            "kind": kind,
+            "source_section": source_section,
+            "target_section": target_section,
+            "paragraph_index": para_idx,
+            "summary": summary,
+            "status": "proposed",
+            "verbatim_excerpt": excerpt,
+            "extracted_numbers": sorted(num_counts.keys()),
+            "extracted_number_counts": num_counts,
+            "extracted_template_tokens": tpl_counts,
+            "ripples": ripples,
+            "sent_by": None,
+            "sent_at": None,
+            "received_by": None,
+            "received_at": None,
+            "created_at": ps.now_iso(),
+        }
+        ledger["transfers"].append(rec)
+        save_ledger(run_dir, ledger)
+
+    msgs = [
+        f"Proposed demotion {tid} ({kind}: {source_section} ¶{para_idx} -> {target_section}; "
+        f"-{ripples['word_count']}w, {len(num_counts)} unique number(s), {sum(num_counts.values())} occurrence(s))",
+        f"  Citations:       all={ripples['all_citations']} | unique_to_paragraph={ripples['unique_citations']}",
+        f"  Display anchors: all={ripples['all_display_mentions']} | sole={ripples['sole_display_anchors']} | first={ripples['first_display_anchors']}",
+        f"  Orphan acronyms: {ripples['orphaned_acronyms']}",
+    ]
+    return True, rec, msgs
+
+
+def _is_valid_boundary_before(before: str) -> bool:
+    if not before:
+        return True
+    if not before.endswith("\n"):
+        return False
+    if before.endswith("\n\n"):
+        return True
+    prev_line = before[:-1].rsplit("\n", 1)[-1]
+    ps_trim = prev_line.strip()
+    return (
+        not ps_trim
+        or bool(_HEADING_LINE_RE.match(prev_line))
+        or bool(ci._HR_RE.match(ps_trim))
+        or ps_trim.endswith("-->")
+        or ps_trim in ("---", "...")
+    )
+
+
+def _is_valid_boundary_after(after: str) -> bool:
+    if not after or after == "\n":
+        return True
+    if not after.startswith("\n"):
+        return False
+    if after.startswith("\n\n"):
+        return True
+    next_line = after[1:].split("\n", 1)[0]
+    ns_trim = next_line.strip()
+    return (
+        not ns_trim
+        or bool(_HEADING_LINE_RE.match(next_line))
+        or bool(ci._HR_RE.match(ns_trim))
+        or ns_trim.startswith("<!--")
+    )
+
+
+def _remove_unique_paragraph(raw_text: str, excerpt: str) -> tuple[bool, str, str]:
+    """
+    Atomically remove the unique exact paragraph `excerpt` from `raw_text`, cleaning double blank lines
+    without touching headings, other paragraphs, BOM, or CRLF/LF line endings.
+    Returns `(ok, updated_text, error_or_status)`.
+    """
+    has_bom = raw_text.startswith("\ufeff")
+    body = raw_text[1:] if has_bom else raw_text
+    eol = "\r\n" if "\r\n" in body else "\n"
+    norm_text = body.replace("\r\n", "\n")
+    excerpt_norm = excerpt.replace("\r\n", "\n").strip("\n")
+
+    if not excerpt_norm.strip():
+        return False, raw_text, "transfer has an empty verbatim_excerpt."
+
+    first_ln = excerpt_norm.split("\n", 1)[0]
+    if _HEADING_LINE_RE.match(first_ln):
+        return False, raw_text, "refusing to remove a Markdown heading line via execute-demotion."
+
+    count = norm_text.count(excerpt_norm)
+    if count == 0:
+        return False, raw_text, "exact verbatim_excerpt was not found in source section working file."
+    if count > 1:
+        return False, raw_text, f"exact verbatim_excerpt matched {count} locations in source section (must be unique)."
+
+    st = norm_text.find(excerpt_norm)
+    en = st + len(excerpt_norm)
+    before = norm_text[:st]
+    after = norm_text[en:]
+
+    if not (_is_valid_boundary_before(before) and _is_valid_boundary_after(after)):
+        return False, raw_text, "verbatim_excerpt does not align cleanly to whole paragraph boundaries in source section."
+
+    if not before.strip():
+        new_norm = after.lstrip("\n")
+    elif not after.strip():
+        new_norm = before.rstrip("\n") + "\n"
+    else:
+        new_norm = before.rstrip("\n") + "\n\n" + after.lstrip("\n")
+
+    new_body = new_norm.replace("\n", eol)
+    updated = ("\ufeff" + new_body) if has_bom else new_body
+    return True, updated, "ok"
+
+
+def execute_demotion(run_dir: Path, tid: str, agent: str) -> tuple[bool, list[str]]:
+    """
+    Post-Gate-2 execution helper: verify transfer is `approved` and not yet `sent`, verify exact
+    `verbatim_excerpt` appears uniquely at paragraph boundaries in `source_section`, atomically
+    remove that paragraph from `sections/<source_section>`, and mark the transfer `sent`.
+    """
+    with _ledger_lock(run_dir, exclusive=True):
+        manifest_p = run_dir / "manifest.json"
+        if not manifest_p.is_file():
+            return False, [f"ERROR: manifest.json missing in {run_dir}."]
+        manifest = ps.load_json(manifest_p)
+        sec_by_id = {s["id"]: s for s in manifest["sections"]}
+
+        ledger = load_ledger(run_dir)
+        rec = next((t for t in ledger.get("transfers", []) if t["id"] == tid), None)
+        if rec is None:
+            return False, [f"ERROR: transfer ID '{tid}' not found."]
+        if rec.get("status") != "approved":
+            return False, [
+                f"ERROR: transfer '{tid}' has status '{rec.get('status')}', expected 'approved' (Gate-2 approval required)."
+            ]
+        if rec.get("sent_by"):
+            return False, [
+                f"ERROR: transfer '{tid}' is already marked SENT by '{rec.get('sent_by')}'."
+            ]
+        if rec.get("kind") == "copy_promote":
+            return False, [
+                f"ERROR: transfer '{tid}' has kind 'copy_promote'; execute-demotion cannot remove source provenance."
+            ]
+
+        src_sec = rec["source_section"]
+        if src_sec not in sec_by_id:
+            return False, [f"ERROR: source section '{src_sec}' not found in manifest.json."]
+        src_meta = sec_by_id[src_sec]
+        if src_meta.get("editable") is False:
+            return False, [
+                f"ERROR: source section '{src_sec}' is read-only (editable=False) and cannot be mutated."
+            ]
+        src_path = run_dir / src_meta["file"]
+        if not src_path.is_file():
+            return False, [f"ERROR: source section file missing on disk: {src_path}"]
+
+        raw_src = ps.read_utf8_exact(src_path)
+        excerpt = rec.get("verbatim_excerpt", "")
+        ok, updated_text, reason = _remove_unique_paragraph(raw_src, excerpt)
+        if not ok:
+            return False, [f"ERROR: cannot execute demotion '{tid}' on '{src_sec}': {reason}"]
+
+        ps.atomic_write_bytes(src_path, updated_text.encode("utf-8"))
+        rec["sent_by"] = agent
+        rec["sent_at"] = ps.now_iso()
+        save_ledger(run_dir, ledger)
+
+    w_cnt = (rec.get("ripples") or {}).get("word_count")
+    if w_cnt is None:
+        w_cnt = ci.count_words(excerpt) if hasattr(ci, "count_words") else len(excerpt.split())
+    return True, [
+        f"Executed demotion {tid}: removed paragraph (-{w_cnt}w) from '{src_sec}' and marked SENT by {agent} "
+        f"(target '{rec['target_section']}' still awaits landing + mark --event received)."
+    ]
+
+
 def render_markdown(run_dir: Path) -> str:
     with _ledger_lock(run_dir, exclusive=False):
         ledger = load_ledger(run_dir)
@@ -444,6 +1095,7 @@ def render_markdown(run_dir: Path) -> str:
         "| T-ID | Kind | Source | Target | Status | Sent By | Received By | Numbers | Summary |",
         "|---|---|---|---|---|---|---|---:|---|",
     ]
+    ripple_lines: list[str] = []
     for t in transfers:
         summary_esc = " ".join(t["summary"].splitlines()).replace("|", "\\|")
         n_nums = len(t.get("extracted_number_counts") or t.get("extracted_numbers", []))
@@ -454,6 +1106,15 @@ def render_markdown(run_dir: Path) -> str:
             f"**{t['status']}** | {t.get('sent_by') or '—'} | {t.get('received_by') or '—'} | "
             f"{tok_col} | {summary_esc} |"
         )
+        ripples = t.get("ripples")
+        if isinstance(ripples, dict):
+            wc = ripples.get("word_count", 0)
+            ripple_lines.append(
+                f"- **`{t['id']}`** (`{t['source_section']}` -> `{t['target_section']}`, -{wc}w): "
+                f"{_format_ripple_brief(ripples)}"
+            )
+    if ripple_lines:
+        lines.extend(["", "**Demotion Ripple Summary:**", *ripple_lines])
     return "\n".join(lines) + "\n"
 
 
@@ -503,6 +1164,34 @@ def main() -> int:
 
     p_ren = sub.add_parser("render", help="Render Transfer Ledger as a Markdown table")
     p_ren.add_argument("--run-dir", required=True)
+
+    p_dem = sub.add_parser(
+        "demote-paragraph",
+        help="Propose a paragraph demotion with automatic 3-way citation, display-anchor, and acronym ripple scan",
+    )
+    p_dem.add_argument("--run-dir", required=True)
+    p_dem.add_argument("--id", required=True, help="Unique transfer ID, e.g. T01")
+    p_dem.add_argument("--from", dest="source_section", required=True)
+    p_dem.add_argument("--to", dest="target_section", required=True)
+    sel_grp = p_dem.add_mutually_exclusive_group(required=True)
+    sel_grp.add_argument("--paragraph", type=int, default=None, help="1-based body paragraph index in source section")
+    sel_grp.add_argument("--match", dest="match_pattern", default=None, help="Regex or literal substring uniquely matching 1 body paragraph")
+    p_dem.add_argument("--summary", required=True)
+    p_dem.add_argument("--kind", default="demote_to_supp", choices=DEMOTE_VALID_KINDS)
+    p_dem.add_argument(
+        "--allow-new-target",
+        action="store_true",
+        help="Allow --to to reference a planned new section ID not yet in manifest.json",
+    )
+    p_dem.add_argument("--json", dest="as_json", action="store_true", help="Print structured JSON summary including ripples")
+
+    p_exec = sub.add_parser(
+        "execute-demotion",
+        help="Post-Gate-2 execution helper: atomically remove an approved transfer's paragraph from source_section and mark SENT",
+    )
+    p_exec.add_argument("--run-dir", required=True)
+    p_exec.add_argument("--id", required=True)
+    p_exec.add_argument("--agent", required=True)
 
     args = ap.parse_args()
     run_dir = Path(args.run_dir).resolve()
@@ -669,6 +1358,50 @@ def main() -> int:
     if args.cmd == "render":
         print(render_markdown(run_dir), end="")
         return 0
+
+    if args.cmd == "demote-paragraph":
+        ok, rec, msgs = demote_paragraph(
+            run_dir=run_dir,
+            tid=args.id,
+            source_section=args.source_section,
+            target_section=args.target_section,
+            summary=args.summary,
+            kind=args.kind,
+            paragraph_num=args.paragraph,
+            match_pattern=args.match_pattern,
+            allow_new_target=args.allow_new_target,
+        )
+        if not ok or rec is None:
+            for m in msgs:
+                print(m, file=sys.stderr)
+            return 1
+        if args.as_json:
+            payload = {
+                "id": rec["id"],
+                "kind": rec["kind"],
+                "source_section": rec["source_section"],
+                "target_section": rec["target_section"],
+                "paragraph_index": rec["paragraph_index"],
+                "summary": rec["summary"],
+                "status": rec["status"],
+                "word_count": rec["ripples"]["word_count"],
+                "extracted_numbers": rec["extracted_numbers"],
+                "extracted_number_counts": rec["extracted_number_counts"],
+                "extracted_template_tokens": rec["extracted_template_tokens"],
+                "ripples": rec["ripples"],
+            }
+            print(json.dumps(payload, indent=2))
+        else:
+            for m in msgs:
+                print(m)
+        return 0
+
+    if args.cmd == "execute-demotion":
+        ok, msgs = execute_demotion(run_dir=run_dir, tid=args.id, agent=args.agent)
+        stream = sys.stdout if ok else sys.stderr
+        for m in msgs:
+            print(m, file=stream)
+        return 0 if ok else 1
 
     return 0
 

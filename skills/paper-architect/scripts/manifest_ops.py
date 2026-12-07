@@ -13,6 +13,12 @@ Subcommands:
   - `set-editable`: toggle `editable` (`true`/`false`) by `--id` (repeatable) and/or `--role`
     (e.g. `backmatter`, `legend_ed`, `figure_legends_ed`) with atomic write and validation.
   - `revert-section`: safely restore one section to its Phase-0 baseline bytes.
+  - `merge-sections`: atomically merge one or more editable prose sections into a target
+    section (`--into`), preserving baseline snapshots, updating legend ownership / stats /
+    passport / manuscript_map, and guarding or repointing Transfer Ledger references.
+  - `split-section`: atomically split an editable prose section into two sequential sections
+    by paragraph count (`--after-paragraph`) or regex (`--at-pattern`), keeping fenced code
+    and tables intact, reassigning legend ownership, and refreshing manifest / passport / map.
 
 All mutations use `fcntl.flock` + atomic `os.replace()`.
 """
@@ -28,6 +34,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import _pa_shared as ps
+import check_integrity as ci
 import split_manuscript as sm
 
 
@@ -121,6 +128,178 @@ ROLE_ALIASES: dict[str, str] = {
     "legends_ed": "figure_legends_ed",
     "legends_main": "figure_legends_main",
 }
+
+PROSE_BODY_ROLES = frozenset({
+    "results", "methods", "discussion", "intro", "introduction",
+    "supplement", "archive", "other",
+})
+
+_OWNERSHIP_LIST_KEYS = (
+    "owned_legend_sections",
+    "readonly_legend_sections",
+    "readonly_table_sections",
+    "figure_spec_slices",
+)
+
+_ATX_HEADING_LINE_RE = re.compile(r"^([ \t]{0,3})(#{1,6})([ \t]+)(.+?)$")
+
+_ROLE_FILE_PREFIX: dict[str, str] = {
+    "intro": "02",
+    "introduction": "02",
+    "results": "03",
+    "discussion": "04",
+    "methods": "05",
+    "supplement": "08",
+    "archive": "10",
+    "other": "06",
+}
+
+
+def _canon_prose_role(role: str) -> str:
+    return "intro" if role == "introduction" else role
+
+
+def _default_heading_level(role: str) -> int:
+    return 3 if role in ("results", "methods", "supplement") else 2
+
+
+def _replace_leading_heading(text: str, new_heading: str, default_level: int, eol: str) -> str:
+    """Replace the leading ATX Markdown heading text while preserving its heading prefix (`## ` / `### `)."""
+    has_bom = text.startswith("\ufeff")
+    body = text[1:] if has_bom else text
+    raw_lines = body.splitlines(keepends=True)
+    first_idx = 0
+    while first_idx < len(raw_lines) and not raw_lines[first_idx].strip():
+        first_idx += 1
+    if first_idx < len(raw_lines):
+        ln = raw_lines[first_idx]
+        m_h = _ATX_HEADING_LINE_RE.match(ln.rstrip("\r\n"))
+        if m_h:
+            line_eol = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "")
+            raw_lines[first_idx] = f"{m_h.group(1)}{m_h.group(2)}{m_h.group(3)}{new_heading}{line_eol}"
+            res = "".join(raw_lines)
+            return ("\ufeff" + res) if has_bom else res
+    prefix = "#" * default_level
+    trimmed = body.lstrip("\r\n")
+    res = f"{prefix} {new_heading}{eol}{eol}{trimmed}" if trimmed else f"{prefix} {new_heading}{eol}"
+    return ("\ufeff" + res) if has_bom else res
+
+
+def _strip_leading_heading(text: str) -> str:
+    """Strip an optional leading Markdown heading line (`^#{1,6}\\s+.*$`) and immediate blank lines."""
+    body = text.lstrip("\ufeff")
+    raw_lines = body.splitlines(keepends=True)
+    idx = 0
+    while idx < len(raw_lines) and not raw_lines[idx].strip():
+        idx += 1
+    if idx < len(raw_lines) and _ATX_HEADING_LINE_RE.match(raw_lines[idx].rstrip("\r\n")):
+        idx += 1
+        while idx < len(raw_lines) and not raw_lines[idx].strip():
+            idx += 1
+    return "".join(raw_lines[idx:]).strip("\r\n")
+
+
+def _split_heading_and_blocks(
+    text: str,
+) -> tuple[bool, str, str, str | None, int | None, list[str]]:
+    """
+    Separate optional UTF-8 BOM, leading ATX heading line (if present before body content),
+    and blank-line-delimited body blocks while keeping fenced code blocks, Markdown tables,
+    and multi-line HTML comments intact.
+    """
+    has_bom = text.startswith("\ufeff")
+    body = text[1:] if has_bom else text
+    eol = "\r\n" if "\r\n" in body else "\n"
+    raw_lines = body.splitlines(keepends=True)
+
+    first_idx = 0
+    while first_idx < len(raw_lines) and not raw_lines[first_idx].strip():
+        first_idx += 1
+
+    pre_heading = ""
+    leading_heading_line: str | None = None
+    leading_heading_level: int | None = None
+    body_start = 0
+
+    if first_idx < len(raw_lines):
+        m_h = _ATX_HEADING_LINE_RE.match(raw_lines[first_idx].rstrip("\r\n"))
+        if m_h:
+            pre_heading = "".join(raw_lines[:first_idx])
+            leading_heading_line = raw_lines[first_idx]
+            leading_heading_level = len(m_h.group(2))
+            body_start = first_idx + 1
+
+    fence_char: str | None = None
+    in_comment = False
+    blocks: list[str] = []
+    cur_lines: list[str] = []
+
+    for ln in raw_lines[body_start:]:
+        s = ln.rstrip("\r\n")
+        if fence_char is not None:
+            cur_lines.append(ln)
+            _, fence_char = ci._fence_toggle(s, fence_char)
+            continue
+        if in_comment:
+            cur_lines.append(ln)
+            if "-->" in s:
+                _, in_comment = ps._strip_line_html_comments(s, True)
+            continue
+        toggled, new_fence = ci._fence_toggle(s, None)
+        if toggled:
+            fence_char = new_fence
+            cur_lines.append(ln)
+            continue
+        if not s.strip():
+            if cur_lines:
+                blocks.append("".join(cur_lines).rstrip("\r\n"))
+                cur_lines = []
+            continue
+        if "<!--" in s:
+            _, in_comment = ps._strip_line_html_comments(s, False)
+        cur_lines.append(ln)
+
+    if cur_lines:
+        blocks.append("".join(cur_lines).rstrip("\r\n"))
+
+    return has_bom, eol, pre_heading, leading_heading_line, leading_heading_level, blocks
+
+
+def _refresh_layout_flags(manifest: dict) -> None:
+    flags = manifest.get("layout_flags")
+    if not isinstance(flags, dict):
+        return
+    secs = manifest.get("sections", [])
+    flags["has_unheaded_intro"] = any(s.get("has_unheaded_intro") for s in secs)
+    flags["has_separate_discussion"] = any(s.get("role") == "discussion" for s in secs)
+    flags["combined_results_discussion"] = any(s.get("combined_results_discussion") for s in secs)
+    flags["has_template_tokens"] = any(
+        (s.get("metrics") or {}).get("template_tokens", 0) > 0 for s in secs
+    )
+
+
+def _invalidate_passport_sections(run_dir: Path, sec_ids: set[str]) -> None:
+    """Remove absorbed or invalidated section IDs from passport.json checkpoints if present."""
+    if not sec_ids or not (run_dir / "passport.json").is_file():
+        return
+    import passport as pp
+    with pp._passport_lock(run_dir, exclusive=True):
+        pdata = pp.load_passport(run_dir)
+        changed = False
+        comp = pdata.get("completed_sections")
+        if isinstance(comp, dict):
+            for sid in sec_ids:
+                if sid in comp:
+                    comp.pop(sid, None)
+                    changed = True
+        sec_hashes = pdata.get("section_hashes")
+        if isinstance(sec_hashes, dict):
+            for sid in sec_ids:
+                if sid in sec_hashes:
+                    sec_hashes.pop(sid, None)
+                    changed = True
+        if changed:
+            pp.save_passport(run_dir, pdata)
 
 
 def cmd_add_section(
@@ -516,6 +695,492 @@ def cmd_revert_section(run_dir: Path, sec_id: str, force: bool = False) -> int:
         return 0
 
 
+def cmd_merge_sections(
+    run_dir: Path,
+    into_id: str,
+    from_ids: list[str],
+    heading: str | None = None,
+    keep_subheadings: bool = False,
+    repoint_transfers: bool = False,
+) -> int:
+    """Atomically merge one or more editable prose sections into `<into_id>`."""
+    into_clean = into_id.strip()
+    if not into_clean:
+        print("ERROR: --into must be a non-empty section ID.", file=sys.stderr)
+        return 1
+    cleaned_from: list[str] = []
+    for raw_sid in from_ids:
+        sid = raw_sid.strip()
+        if not sid:
+            print("ERROR: --from must specify non-empty section IDs.", file=sys.stderr)
+            return 1
+        cleaned_from.append(sid)
+    if not cleaned_from:
+        print("ERROR: merge-sections requires at least one --from section ID.", file=sys.stderr)
+        return 1
+    if len(cleaned_from) != len(set(cleaned_from)):
+        print("ERROR: duplicate section IDs in --from.", file=sys.stderr)
+        return 1
+    if into_clean in cleaned_from:
+        print(f"ERROR: --into section '{into_clean}' cannot also appear in --from.", file=sys.stderr)
+        return 1
+    new_heading: str | None = None
+    if heading is not None:
+        new_heading = heading.strip()
+        if not new_heading:
+            print("ERROR: --heading must be non-empty when provided.", file=sys.stderr)
+            return 1
+
+    from_set = set(cleaned_from)
+
+    with _manifest_lock(run_dir):
+        try:
+            manifest = _load_manifest(run_dir)
+        except FileNotFoundError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        secs = manifest.get("sections", [])
+        by_id = {s["id"]: s for s in secs}
+
+        if into_clean not in by_id:
+            print(f"ERROR: unknown --into section ID '{into_clean}'.", file=sys.stderr)
+            return 1
+        missing_from = [sid for sid in cleaned_from if sid not in by_id]
+        if missing_from:
+            print(f"ERROR: unknown --from section ID(s): {', '.join(missing_from)}.", file=sys.stderr)
+            return 1
+
+        dst_sec = by_id[into_clean]
+        src_secs = [by_id[sid] for sid in cleaned_from]
+        all_involved = [dst_sec, *src_secs]
+
+        dst_source = dst_sec.get("source_id")
+        for s in src_secs:
+            if s.get("source_id") != dst_source:
+                print(
+                    f"ERROR: section '{s['id']}' belongs to source '{s.get('source_id')}', "
+                    f"which differs from --into '{into_clean}' source '{dst_source}'.",
+                    file=sys.stderr,
+                )
+                return 1
+
+        for s in all_involved:
+            if not s.get("editable"):
+                print(
+                    f"ERROR: section '{s['id']}' is not editable (editable=False); cannot merge.",
+                    file=sys.stderr,
+                )
+                return 1
+
+        for s in all_involved:
+            raw_role = s.get("role", "")
+            if raw_role not in PROSE_BODY_ROLES:
+                print(
+                    f"ERROR: cannot merge section '{s['id']}' with non-body/structural role '{raw_role}'.",
+                    file=sys.stderr,
+                )
+                return 1
+
+        norm_roles = {_canon_prose_role(s["role"]) for s in all_involved}
+        if len(norm_roles) > 1 and norm_roles != {"results", "discussion"}:
+            print(
+                f"ERROR: incompatible roles for merge ({', '.join(sorted(norm_roles))}); "
+                f"only same-role merges or results+discussion are allowed.",
+                file=sys.stderr,
+            )
+            return 1
+
+        dst_path = run_dir / dst_sec["file"]
+        src_paths: list[Path] = []
+        if not dst_path.is_file():
+            print(f"ERROR: section file missing on disk for '{into_clean}': {dst_path}", file=sys.stderr)
+            return 1
+        for s in src_secs:
+            sp = run_dir / s["file"]
+            if not sp.is_file():
+                print(f"ERROR: section file missing on disk for '{s['id']}': {sp}", file=sys.stderr)
+                return 1
+            src_paths.append(sp)
+
+        # Build merged text in memory before mutating any state on disk
+        dst_text = ps.read_utf8_exact(dst_path)
+        has_bom = dst_text.startswith("\ufeff")
+        dst_body_full = dst_text[1:] if has_bom else dst_text
+        eol = "\r\n" if "\r\n" in dst_body_full else "\n"
+
+        if new_heading is not None:
+            dst_body_full = _replace_leading_heading(
+                dst_body_full,
+                new_heading,
+                default_level=_default_heading_level(dst_sec["role"]),
+                eol=eol,
+            )
+
+        merged_body = dst_body_full.rstrip("\r\n")
+        for sp in src_paths:
+            src_text = ps.read_utf8_exact(sp)
+            if keep_subheadings:
+                src_chunk = src_text.lstrip("\ufeff").strip("\r\n")
+            else:
+                src_chunk = _strip_leading_heading(src_text)
+            if src_chunk:
+                src_chunk = re.sub(r"\r\n|\n", eol, src_chunk)
+                merged_body = f"{merged_body}{eol}{eol}{src_chunk}" if merged_body else src_chunk
+
+        merged_text = (("\ufeff" if has_bom else "") + merged_body + eol) if merged_body else ("\ufeff" if has_bom else "")
+
+        repointed_ids: list[str] = []
+
+        def _commit_merge(ledger: dict | None = None, ledger_changed: bool = False) -> None:
+            ps.atomic_write_bytes(dst_path, merged_text.encode("utf-8"))
+
+            if new_heading is not None:
+                dst_sec["heading"] = new_heading
+
+            merged_from: list[str] = list(dst_sec.get("merged_from") or [])
+            merged_from_files: list[str] = list(dst_sec.get("merged_from_files") or [])
+            for s in src_secs:
+                sid = s["id"]
+                if sid not in merged_from:
+                    merged_from.append(sid)
+                for prev_id in (s.get("merged_from") or []):
+                    if prev_id not in merged_from:
+                        merged_from.append(prev_id)
+                b_rel = s.get("baseline_section_file")
+                if b_rel and b_rel not in merged_from_files:
+                    merged_from_files.append(b_rel)
+                for prev_f in (s.get("merged_from_files") or []):
+                    if prev_f and prev_f not in merged_from_files:
+                        merged_from_files.append(prev_f)
+            dst_sec["merged_from"] = merged_from
+            dst_sec["merged_from_files"] = merged_from_files
+
+            if norm_roles == {"results", "discussion"}:
+                dst_sec["combined_results_discussion"] = True
+
+            # Merge/deduplicate any direct per-section legend/context ownership fields if present
+            for k in _OWNERSHIP_LIST_KEYS:
+                if any(k in s for s in all_involved):
+                    merged_vals: list[str] = []
+                    for s in all_involved:
+                        for item in (s.get(k) or []):
+                            if item not in merged_vals:
+                                merged_vals.append(item)
+                    dst_sec[k] = merged_vals
+            if "owned_legend_sections" in dst_sec and "readonly_legend_sections" in dst_sec:
+                owned_s = set(dst_sec["owned_legend_sections"])
+                dst_sec["readonly_legend_sections"] = [
+                    x for x in dst_sec["readonly_legend_sections"] if x not in owned_s
+                ]
+
+            dst_sec["metrics"] = sm.section_metrics(merged_text, dst_sec["role"])
+            dst_sec["preview"] = sm.first_prose_preview(merged_text)
+
+            manifest["sections"] = [s for s in secs if s["id"] not in from_set]
+            _refresh_layout_flags(manifest)
+
+            if ledger is not None and ledger_changed:
+                tl.save_ledger(run_dir, ledger)
+
+            _save_manifest(run_dir, manifest)
+
+            # Delete absorbed working files in sections/ ONLY (never touch baseline_sections/ or baseline/)
+            sections_dir = (run_dir / "sections").resolve()
+            dst_resolved = dst_path.resolve()
+            for sp in src_paths:
+                sp_res = sp.resolve()
+                if ps.is_rel_path(sp_res, sections_dir) and sp_res != dst_resolved:
+                    sp.unlink(missing_ok=True)
+
+        ledger_p = run_dir / "transfer_ledger.json"
+        if ledger_p.is_file():
+            import transfer_ledger as tl
+            with tl._ledger_lock(run_dir, exclusive=True):
+                ledger = tl.load_ledger(run_dir)
+                active_hits: list[dict] = []
+                for t in ledger.get("transfers", []):
+                    if t.get("status") == "rejected":
+                        continue
+                    if t.get("source_section") in from_set or t.get("target_section") in from_set:
+                        active_hits.append(t)
+
+                if active_hits and not repoint_transfers:
+                    desc = ", ".join(
+                        f"{t['id']} ({t.get('source_section')} -> {t.get('target_section')}, {t.get('status')})"
+                        for t in active_hits
+                    )
+                    print(
+                        f"ABORT: absorbed section(s) appear in transfer_ledger.json: {desc}. "
+                        f"Pass --repoint-transfers to repoint them to '{into_clean}', or reject/resolve them first.",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                self_collisions: list[str] = []
+                repoint_plan: list[tuple[dict, str, str]] = []
+                if active_hits and repoint_transfers:
+                    for t in active_hits:
+                        old_src = t.get("source_section")
+                        old_dst = t.get("target_section")
+                        new_src = into_clean if old_src in from_set else old_src
+                        new_dst = into_clean if old_dst in from_set else old_dst
+                        if new_src == new_dst:
+                            self_collisions.append(
+                                f"{t['id']} ({old_src} -> {old_dst}, status={t.get('status')})"
+                            )
+                        else:
+                            repoint_plan.append((t, new_src, new_dst))
+                    if self_collisions:
+                        print(
+                            f"ABORT: repointing transfer(s) into '{into_clean}' would create active self-transfer "
+                            f"collision(s): {', '.join(self_collisions)}. Reject or resolve before merging.",
+                            file=sys.stderr,
+                        )
+                        return 1
+
+                ledger_changed = False
+                for t, new_src, new_dst in repoint_plan:
+                    t["source_section"] = new_src
+                    t["target_section"] = new_dst
+                    repointed_ids.append(t["id"])
+                    ledger_changed = True
+
+                _commit_merge(ledger=ledger, ledger_changed=ledger_changed)
+        else:
+            _commit_merge(ledger=None, ledger_changed=False)
+
+        # Update passport.json (drop absorbed sections and invalidate dst checkpoint)
+        _invalidate_passport_sections(run_dir, from_set | {into_clean})
+
+        repoint_note = f" | repointed transfers: {', '.join(repointed_ids)}" if repointed_ids else ""
+        print(
+            f"MERGED SECTIONS [{dst_source}]: {', '.join(cleaned_from)} -> {into_clean} "
+            f"({dst_sec['metrics']['words']}w){repoint_note}"
+        )
+        return 0
+
+
+def cmd_split_section(
+    run_dir: Path,
+    src_id: str,
+    new_id: str,
+    heading: str,
+    after_paragraph: int | None = None,
+    at_pattern: str | None = None,
+    heading_level: int | None = None,
+) -> int:
+    """Atomically split an editable prose section into `<src_id>` + `<new_id>`."""
+    src_clean = src_id.strip()
+    new_clean = new_id.strip()
+    new_heading = heading.strip()
+    if not src_clean:
+        print("ERROR: --id must be a non-empty section ID.", file=sys.stderr)
+        return 1
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", new_clean):
+        print(
+            f"ERROR: invalid --new-id '{new_id}'; must match [A-Za-z0-9_-]+ (1-128 chars).",
+            file=sys.stderr,
+        )
+        return 1
+    if not new_heading:
+        print("ERROR: --heading must be non-empty.", file=sys.stderr)
+        return 1
+    if (after_paragraph is None) == (at_pattern is None):
+        print("ERROR: split-section requires exactly one of --after-paragraph or --at-pattern.", file=sys.stderr)
+        return 1
+    if heading_level is not None and heading_level not in (2, 3):
+        print(f"ERROR: --heading-level must be 2 or 3, got {heading_level}.", file=sys.stderr)
+        return 1
+
+    compiled_pat: re.Pattern[str] | None = None
+    if at_pattern is not None:
+        try:
+            compiled_pat = re.compile(at_pattern)
+        except re.error as exc:
+            print(f"ERROR: invalid --at-pattern regex '{at_pattern}': {exc}", file=sys.stderr)
+            return 1
+
+    with _manifest_lock(run_dir):
+        try:
+            manifest = _load_manifest(run_dir)
+        except FileNotFoundError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+
+        secs = manifest.get("sections", [])
+        src_idx = next((i for i, s in enumerate(secs) if s["id"] == src_clean), None)
+        if src_idx is None:
+            print(f"ERROR: unknown section ID '{src_clean}'.", file=sys.stderr)
+            return 1
+        if any(s["id"] == new_clean for s in secs):
+            print(f"ERROR: --new-id '{new_clean}' already exists in manifest.json.", file=sys.stderr)
+            return 1
+
+        src_sec = secs[src_idx]
+        if not src_sec.get("editable"):
+            print(
+                f"ERROR: section '{src_clean}' is not editable (editable=False); cannot split.",
+                file=sys.stderr,
+            )
+            return 1
+        raw_role = src_sec.get("role", "")
+        if raw_role not in PROSE_BODY_ROLES:
+            print(
+                f"ERROR: section '{src_clean}' has non-splittable role '{raw_role}'.",
+                file=sys.stderr,
+            )
+            return 1
+
+        src_path = run_dir / src_sec["file"]
+        if not src_path.is_file():
+            print(f"ERROR: section file missing on disk for '{src_clean}': {src_path}", file=sys.stderr)
+            return 1
+
+        src_text = ps.read_utf8_exact(src_path)
+        has_bom, eol, pre_heading, leading_heading_line, leading_heading_level, blocks = _split_heading_and_blocks(
+            src_text
+        )
+
+        if len(blocks) < 2:
+            print(
+                f"ERROR: section '{src_clean}' has only {len(blocks)} body paragraph/block(s); "
+                f"at least 2 are required to split.",
+                file=sys.stderr,
+            )
+            return 1
+
+        if after_paragraph is not None:
+            if after_paragraph < 1 or after_paragraph >= len(blocks):
+                print(
+                    f"ERROR: --after-paragraph {after_paragraph} out of range for '{src_clean}' "
+                    f"(must satisfy 1 <= N < {len(blocks)}).",
+                    file=sys.stderr,
+                )
+                return 1
+            split_idx = after_paragraph
+        else:
+            assert compiled_pat is not None
+            match_indices = [i for i, blk in enumerate(blocks) if compiled_pat.search(blk)]
+            if not match_indices:
+                print(
+                    f"ERROR: --at-pattern '{at_pattern}' did not match any body paragraph in '{src_clean}'.",
+                    file=sys.stderr,
+                )
+                return 1
+            if match_indices[0] == 0:
+                print(
+                    f"ERROR: --at-pattern '{at_pattern}' matched paragraph 0 (first paragraph) in '{src_clean}'; "
+                    f"split requires match at index >= 1 so both halves are non-empty.",
+                    file=sys.stderr,
+                )
+                return 1
+            split_idx = match_indices[0]
+
+        first_blocks = blocks[:split_idx]
+        second_blocks = blocks[split_idx:]
+
+        first_body = (eol + eol).join(first_blocks)
+        if leading_heading_line is not None:
+            first_text = pre_heading + leading_heading_line.rstrip("\r\n") + eol + eol + first_body + eol
+        else:
+            first_text = first_body + eol
+        if has_bom:
+            first_text = "\ufeff" + first_text
+
+        if heading_level is not None:
+            new_lvl = heading_level
+        elif leading_heading_level is not None:
+            new_lvl = leading_heading_level
+        else:
+            new_lvl = _default_heading_level(raw_role)
+
+        second_body = (eol + eol).join(second_blocks)
+        new_text = f"{'#' * new_lvl} {new_heading}{eol}{eol}{second_body}{eol}"
+
+        existing_files = {Path(s["file"]).name for s in secs}
+        sec_dir = run_dir / "sections"
+        if sec_dir.is_dir():
+            existing_files |= {p.name for p in sec_dir.iterdir() if p.is_file()}
+        m_pfx = re.match(r"^(\d{2})_", Path(src_sec["file"]).name)
+        prefix_num = m_pfx.group(1) if m_pfx else _ROLE_FILE_PREFIX.get(raw_role, "06")
+        base_fname = f"{prefix_num}_{new_clean}_{sm.slugify(new_heading, 28)}.md"
+        fname = _unique_sec_fname(base_fname, existing_files)
+        new_path = sec_dir / fname
+
+        src_metrics = sm.section_metrics(first_text, raw_role)
+        new_metrics = sm.section_metrics(new_text, raw_role)
+
+        new_rec: dict = {
+            "id": new_clean,
+            "source_id": src_sec["source_id"],
+            "file": f"sections/{fname}",
+            "role": raw_role,
+            "heading": new_heading,
+            "start_line": 0,
+            "end_line": 0,
+            "editable": bool(src_sec.get("editable", True)),
+            "is_new": True,
+            "split_from": src_clean,
+            "metrics": new_metrics,
+            "preview": sm.first_prose_preview(new_text),
+        }
+        if "lock_mode" in src_sec:
+            new_rec["lock_mode"] = src_sec["lock_mode"]
+        if "combined_results_discussion" in src_sec:
+            new_rec["combined_results_discussion"] = src_sec["combined_results_discussion"]
+        if "supp_kind" in src_sec:
+            new_rec["supp_kind"] = src_sec["supp_kind"]
+
+        # If direct per-section owned_legend_sections is present on src_sec, partition it by figure citations
+        if isinstance(src_sec.get("owned_legend_sections"), list):
+            lid_to_fkey = {s["id"]: s["figure_key"] for s in secs if s.get("figure_key")}
+            src_xc = src_metrics.get("xref_counts", {})
+            new_xc = new_metrics.get("xref_counts", {})
+            src_owned: list[str] = []
+            new_owned: list[str] = []
+            src_ro: list[str] = list(src_sec.get("readonly_legend_sections") or [])
+            new_ro: list[str] = []
+            for lid in src_sec["owned_legend_sections"]:
+                fkey = lid_to_fkey.get(lid)
+                c1 = src_xc.get(fkey, 0) if fkey else 0
+                c2 = new_xc.get(fkey, 0) if fkey else 0
+                if c2 > c1:
+                    new_owned.append(lid)
+                    if c1 > 0 and lid not in src_ro:
+                        src_ro.append(lid)
+                else:
+                    src_owned.append(lid)
+                    if c2 > 0 and lid not in new_ro:
+                        new_ro.append(lid)
+            src_sec["owned_legend_sections"] = src_owned
+            new_rec["owned_legend_sections"] = new_owned
+            if "readonly_legend_sections" in src_sec:
+                src_sec["readonly_legend_sections"] = [x for x in src_ro if x not in set(src_owned)]
+                new_rec["readonly_legend_sections"] = [x for x in new_ro if x not in set(new_owned)]
+
+        # Atomically write both section files (rolls back on partial failure)
+        ps.atomic_write_batch([
+            (new_path, new_text.encode("utf-8")),
+            (src_path, first_text.encode("utf-8")),
+        ])
+
+        src_sec["metrics"] = src_metrics
+        src_sec["preview"] = sm.first_prose_preview(first_text)
+        secs.insert(src_idx + 1, new_rec)
+        manifest["sections"] = secs
+        _refresh_layout_flags(manifest)
+        _save_manifest(run_dir, manifest)
+
+        _invalidate_passport_sections(run_dir, {src_clean})
+
+        print(
+            f"SPLIT SECTION [{src_sec['source_id']}]: {src_clean} ({len(first_blocks)} ¶, {src_metrics['words']}w) "
+            f"-> {new_clean} ({len(second_blocks)} ¶, {new_metrics['words']}w, sections/{fname})"
+        )
+        return 0
+
+
 def main() -> int:
     ps.configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="Safe atomic manifest.json mutations for paper-architect.")
@@ -555,6 +1220,24 @@ def main() -> int:
     p_rev.add_argument("--run-dir", required=True)
     p_rev.add_argument("--section", required=True, help="Section ID from manifest.json")
     p_rev.add_argument("--force", action="store_true", help="Revert even if section has approved incoming transfers")
+
+    p_mg = sub.add_parser("merge-sections", help="Atomically merge one or more prose sections into a target section")
+    p_mg.add_argument("--run-dir", required=True)
+    p_mg.add_argument("--into", dest="into_id", required=True, help="Destination section ID that absorbs --from sections")
+    p_mg.add_argument("--from", dest="from_ids", action="append", required=True, help="Source section ID to merge into --into (repeatable)")
+    p_mg.add_argument("--heading", default=None, help="Optional replacement heading text for --into (preserves ##/### prefix)")
+    p_mg.add_argument("--keep-subheadings", action="store_true", help="Keep leading Markdown headings of absorbed --from sections instead of stripping")
+    p_mg.add_argument("--repoint-transfers", action="store_true", help="Atomically repoint active transfer_ledger.json references from absorbed IDs to --into")
+
+    p_sp = sub.add_parser("split-section", help="Atomically split a prose section into two sequential sections")
+    p_sp.add_argument("--run-dir", required=True)
+    p_sp.add_argument("--id", dest="src_id", required=True, help="Existing section ID to split")
+    p_sp.add_argument("--new-id", dest="new_id", required=True, help="New section ID inserted immediately after --id")
+    p_sp.add_argument("--heading", required=True, help="Heading text for the new second section")
+    p_sp_mode = p_sp.add_mutually_exclusive_group(required=True)
+    p_sp_mode.add_argument("--after-paragraph", type=int, default=None, help="1-based count of body paragraphs to keep in --id")
+    p_sp_mode.add_argument("--at-pattern", default=None, help="Regex matching the first paragraph of the new section (must match index >= 1)")
+    p_sp.add_argument("--heading-level", type=int, choices=(2, 3), default=None, help="Optional heading level (2 or 3) for the new section")
 
     args = ap.parse_args()
     run_dir = Path(args.run_dir).resolve()
@@ -596,6 +1279,27 @@ def main() -> int:
 
     if args.cmd == "revert-section":
         return cmd_revert_section(run_dir, args.section, force=args.force)
+
+    if args.cmd == "merge-sections":
+        return cmd_merge_sections(
+            run_dir,
+            into_id=args.into_id,
+            from_ids=args.from_ids,
+            heading=args.heading,
+            keep_subheadings=args.keep_subheadings,
+            repoint_transfers=args.repoint_transfers,
+        )
+
+    if args.cmd == "split-section":
+        return cmd_split_section(
+            run_dir,
+            src_id=args.src_id,
+            new_id=args.new_id,
+            heading=args.heading,
+            after_paragraph=args.after_paragraph,
+            at_pattern=args.at_pattern,
+            heading_level=args.heading_level,
+        )
 
     return 0
 

@@ -22,12 +22,26 @@
 
 ---
 
+## Macro-Structural & Paragraph-Level Story Triage *(Run BEFORE Sentence-Level Cuts)*
+
+Do not default to within-section line tightening when whole paragraphs are off-story or section boundaries are broken. Respect the Gate-1 `--restructure-mode` and `--figure-renumber-policy` locked in `passport.json` / `MASTER_BLUEPRINT.md` §1:
+- **`spine-locked` (`--figure-renumber-policy locked`):** Keep current Results section count, order, and figure spine; focus on intra-section presentation, framing, monolith splits, and SI organization.
+- **`merge-and-demote` *(recommended default whenever Main `>3,200w` or draft contains off-story tangents)*:** Actively merge thin/overlapping sections (`manifest_ops.py merge-sections`), split overloaded sections (`manifest_ops.py split-section`), and demote off-story paragraphs to Supplement/Extended Data (`transfer_ledger.py demote-paragraph` / `execute-demotion`) while keeping rendered Main Figure order intact unless approved.
+- **`full-rearchitecture` (`--figure-renumber-policy allowed`):** Full freedom to reorder/merge/split Results sections and propose Main/ED Figure reorganization at Gate 2.
+
+In Phase 1, every `results-1..K` worker tags **every** body paragraph (and `chief-editor` compiles Main Results & Discussion into `MASTER_BLUEPRINT.md` §4):
+- **`CORE`:** Essential to the central thesis—retain in Main Text and polish to Rule-1 clarity.
+- **`CONDENSE`:** Keep a 1-sentence qualitative takeaway + Supplement pointer in Main; relocate secondary numbers/details via Transfer Ledger.
+- **`DEMOTE_TO_SUPP`:** Whole off-story tangent or secondary audit—register via `transfer_ledger.py demote-paragraph` (which extracts the verbatim paragraph without editing `sections/` and scans citation, display-anchor, and acronym ripples automatically for Gate-2 Option B review), then atomically remove and mark `sent` post-Gate-2 via `transfer_ledger.py execute-demotion`.
+
+---
+
 ## Panel Focus, Anchors & Triage (Rule 1 / Rule 2 / Rule 3)
 
 - **Multi-Panel Focus & Main-Figure Gravity:**
   - **0–3 Main-panel subsections:** Anchor on **1–2 Core Headline Results** with full Rule-1 numbers (`~2.5–4.0 nums/sent`).
-  - **≥4 Main-panel subsections:** Choose in `MASTER_BLUEPRINT.md` between **(a)** logging secondary panels as advisory Extended Data moves (keeping crisp qualitative walkthroughs without breaking existing panel letters) OR **(b)** keeping **1 primary quantified contrast per retained panel** and routing sensitivity checks, ablations, secondary splits, and refuted alternatives to Supplement.
-  - Every retained Main/Extended Data panel letter keeps a coherent Main-Text anchor, and sole/first-appearance citations or display items stay locked unless paired with approved `renumber_manuscript.py` renumbering **or** a Gate-2-approved `cut_to_archive` (logged with Cut Ripple notes).
+  - **≥4 Main-panel subsections:** Choose in `MASTER_BLUEPRINT.md` between **(a)** logging secondary panels as advisory Extended Data moves (keeping crisp qualitative walkthroughs without breaking existing panel letters when `--figure-renumber-policy locked`, or proposing figure reorganization when `--figure-renumber-policy allowed`) OR **(b)** keeping **1 primary quantified contrast per retained panel** and routing sensitivity checks, ablations, secondary splits, and refuted alternatives to Supplement.
+  - Every retained Main/Extended Data panel letter keeps a coherent Main-Text anchor, and sole/first-appearance citations or display items stay locked unless paired with approved `renumber_manuscript.py` renumbering, Gate-2-approved `demote-paragraph` / figure rearchitecture, **or** a Gate-2-approved `cut_to_archive` (logged with Cut Ripple notes).
 - **Rule 1 — KEEP in Main Text:** Primary effect size + primary `*P*`-value (or `95% CI`) per headline claim; anchor denominators, coverage fractions (`58/104`), `"from X to Y"` baselines, and direct contrast pairs (`64.2% vs. 41.8%`) once per claim; **falsifications, caveats, and null bounds on retained claims/controls** (`0 of 12`, `0/8 vs 13/70`, `*P* = 0.41 NS`, borderline `0.05–0.10` `*P*`/CI, wide `95% CI`s, primary-threshold nulls, sub-chance ranges, selection baselines, protocol qualifiers); headline range + omnibus `*P*` when compressing `≥3` subgroup stats; and **≤1 explicit Supplement pointer per de-densified paragraph** (never stack identical pointers).
 - **Rule 2 — RELOCATE (`demote_to_supp` or `move` via Transfer Ledger):** Sensitivity analyses, hyperparameter sweeps, ablation ladders, refuted alternatives, ruled-out confounders, secondary subgroup splits (leave a 1-sentence qualitative takeaway stating direction, null/`NS` status, caveat, and exact Supplement pointer); parallel replicate estimates; secondary metrics/alternate splits for the same test; redundant subgroup `n` when parent denominator is stated; intermediate pipeline/QC cutoffs (`-> Methods`/Supplement); per-subgroup `*P*`-values when `≥3` stack in one sentence (keep 1–2 omnibus/primary `*P*`-values).
 - **Rule 3 — DROP ONLY IF Purely Redundant:** Exact immediate same-file, Legend, Table, or Methods duplicates **only** when the dropped token still appears elsewhere in Main, Supplement, or Methods so `audit_numbers.py --strict-architect` exits `0` (never drop a derived percentage like `80.0%` from `16 of 20 (80.0%)` unless `80.0%` already appears elsewhere).

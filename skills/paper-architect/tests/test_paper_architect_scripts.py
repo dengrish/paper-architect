@@ -416,6 +416,39 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
         self.assertIn("--lock-backmatter", skill_txt)
         self.assertIn("set-editable", skill_txt)
         self.assertIn("legend-harmonizer", ep_txt)
+        # v1.5.0 structural restructuring CLI/doc sync checks
+        readme_txt = (PA_REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        scid_txt = (PA_REFS / "scidedense_rules.md").read_text(encoding="utf-8")
+        for tok in (
+            "merge-sections", "split-section", "demote-paragraph", "execute-demotion",
+            "--restructure-mode", "--figure-renumber-policy", "--repoint-transfers",
+            "--keep-subheadings", "--after-paragraph", "--at-pattern", "--heading-level",
+            "merged_from", "split_from",
+        ):
+            self.assertIn(tok, skill_txt, msg=f"Missing v1.5.0 token {tok!r} in SKILL.md")
+            self.assertIn(tok, ep_txt, msg=f"Missing v1.5.0 token {tok!r} in editorial_protocol.md")
+        for tok in (
+            "merge-sections", "split-section", "demote-paragraph", "execute-demotion",
+            "--restructure-mode", "--figure-renumber-policy", "merged_from", "split_from",
+        ):
+            self.assertIn(tok, readme_txt, msg=f"Missing v1.5.0 token {tok!r} in README.md")
+        for tok in (
+            "merge-sections", "split-section", "demote-paragraph", "execute-demotion",
+            "--restructure-mode", "--figure-renumber-policy",
+        ):
+            self.assertIn(tok, scid_txt, msg=f"Missing v1.5.0 token {tok!r} in scidedense_rules.md")
+            self.assertIn(tok, res_txt, msg=f"Missing v1.5.0 token {tok!r} in sections/results.md")
+        self.assertIn("Paragraph-Level Story Triage", ep_txt)
+        self.assertIn("Two-Option Gate 2", ep_txt)
+        self.assertIn("DEMOTE_TO_SUPP", res_txt)
+        for cli_name, subcmd in (
+            ("manifest_ops.py", "merge-sections"),
+            ("manifest_ops.py", "split-section"),
+            ("transfer_ledger.py", "demote-paragraph"),
+            ("transfer_ledger.py", "execute-demotion"),
+        ):
+            r_sub = run_py(PA_SCRIPTS / cli_name, subcmd, "--help")
+            self.assertEqual(r_sub.returncode, 0, msg=f"{cli_name} {subcmd} --help failed: {r_sub.stderr}")
 
 
 class TestSplitter(_BasePaperArchitectTest):
@@ -1008,6 +1041,380 @@ class TestTransferLedger(_BasePaperArchitectTest):
         t_ref = next(t for t in led3["transfers"] if t["id"] == "T_REF")
         self.assertIsNone(t_ref.get("received_by"), msg="references is a Wave 2 role and must not be auto-marked unchanged")
 
+    def test_v15_demote_paragraph_ripples_and_render(self) -> None:
+        proj = self.tmp / "v15_demote_proj"
+        proj.mkdir()
+        draft_p = proj / "draft.md"
+        supp_p = proj / "SUPPLEMENTARY.md"
+        arch_p = proj / "CUT_FINDINGS.md"
+        draft_p.write_text(
+            "# Structural Restructuring Ripple Benchmark\n\n"
+            "## Introduction\n\n"
+            "We define Earlier Acronym (ERT) upfront and preview Fig. 1a in context [1].\n\n"
+            "## Results\n\n"
+            "### Core embeddings and tangents\n\n"
+            "Opening core paragraph reports 90.1% accuracy (Fig. 1a) [1].\n\n"
+            "Off-story tangent evaluates Protein Language Model (PLM), Single Nucleotide Polymorphism (SNP), "
+            "Earlier Acronym (ERT), Code Only Metric (COM), and Redefined Term (RDT) with accuracy 84.2% "
+            "(95% CI [82.1%, 86.3%] (unclosed(; Fig. 1a; Extended Data Fig. 1; Extended Data Fig. 2; Fig. 2) "
+            "and links [repo][8] citing [1, 2, 4, 5].\n\n"
+            "Closing core paragraph confirms replicate accuracy 83.7% (Fig. 1b) [2].\n\n"
+            "### Downstream validation\n\n"
+            "Bare PLM and plural SNPs plus bare ERT recur downstream alongside Extended Data Fig. 1, "
+            "while `COM` and $COM$ appear only in code or math and Redefined Term (RDT) is redefined before bare RDT [2].\n\n"
+            "**Fig. 2 | Inline caption must not count as prose anchor.** Panel a.\n\n"
+            "## Data availability\n\n"
+            "Code lives in [repo][8].\n\n"
+            "[8]: https://example.org/repo\n\n"
+            "## Main Figure Legends\n\n"
+            "**Fig. 1 | Overview.** Panels a–b.\n\n"
+            "**Fig. 2 | Secondary panel.** Panel a.\n\n"
+            "## Extended Data Figure Legends\n\n"
+            "**Extended Data Fig. 1 | Shared QC.** Panel a.\n\n"
+            "**Extended Data Fig. 2 | Sole tangent QC.** Panel a.\n\n"
+            "## References\n\n"
+            "1. Alpha (2024).\n"
+            "2. Beta (2024).\n"
+            "3. Gamma (2024).\n"
+            "4. Delta (2024).\n"
+            "5. Epsilon (2024).\n",
+            encoding="utf-8",
+        )
+        supp_p.write_text(
+            "# Supplementary Information\n\n"
+            "## Supplementary Note 1 | Off-story analyses\n\n"
+            "Baseline note 10.0%.\n",
+            encoding="utf-8",
+        )
+        arch_p.write_text(
+            "# Cut Findings\n\n"
+            "## Cut 1: Reserved\n\n"
+            "Reserved placeholder.\n",
+            encoding="utf-8",
+        )
+        run_dir = self.tmp / "v15_demote_run"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(draft_p), "--supp", str(supp_p), "--archive", str(arch_p), "--out", str(run_dir),
+        )
+        m = self.load_manifest(run_dir)
+        supp_sec = next(s["id"] for s in m["sections"] if s["role"] == "supplement")
+        arch_sec = next(s["id"] for s in m["sections"] if s["role"] == "archive")
+        r1_path = self.section_path(run_dir, "results_01")
+        r1_before_bytes = r1_path.read_bytes()
+
+        # 1. Verify legacy render table has NO Demotion Ripple Summary when no transfer carries `ripples`
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_dir), "--id", "T_LEG", "--kind", "move",
+            "--from", "results_01", "--to", "results_02",
+            "--summary", "Legacy move", "--excerpt", "replicate accuracy 83.7%",
+        )
+        r_leg_render = self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "render", "--run-dir", str(run_dir))
+        self.assertIn("| T-ID | Kind | Source | Target | Status | Sent By | Received By | Numbers | Summary |", r_leg_render.stdout)
+        self.assertIn("| `T_LEG` | `move` | `results_01` | `results_02` | **proposed** | — | — | 1 | Legacy move |", r_leg_render.stdout)
+        self.assertNotIn("Demotion Ripple Summary", r_leg_render.stdout)
+        legacy_table_lines = r_leg_render.stdout.splitlines()
+
+        # 2. demote-paragraph --paragraph 2 --json: exact 3-way ripple detection, source file UNTOUCHED!
+        r_dem = self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_DEM1",
+            "--from", "results_01", "--to", supp_sec,
+            "--paragraph", "2", "--summary", "Demote tangent paragraph", "--json",
+        )
+        self.assertEqual(r1_path.read_bytes(), r1_before_bytes, msg="demote-paragraph must NOT mutate source section file!")
+        payload = json.loads(r_dem.stdout)
+        self.assertEqual(payload["id"], "T_DEM1")
+        self.assertEqual(payload["kind"], "demote_to_supp")
+        self.assertEqual(payload["paragraph_index"], 2)
+        self.assertEqual(payload["status"], "proposed")
+        self.assertGreater(payload["word_count"], 20)
+        rip = payload["ripples"]
+        self.assertEqual(rip["all_citations"], [1, 2, 4, 5])
+        self.assertEqual(rip["unique_citations"], [4, 5])
+        self.assertEqual(rip["all_display_mentions"], ["Extended Data Fig. 1", "Extended Data Fig. 2", "Fig. 1", "Fig. 2"])
+        self.assertEqual(rip["sole_display_anchors"], ["Extended Data Fig. 2", "Fig. 2"])
+        self.assertEqual(rip["first_display_anchors"], ["Extended Data Fig. 1", "Extended Data Fig. 2", "Fig. 2"])
+        self.assertEqual(rip["orphaned_acronyms"], ["PLM", "SNP"])
+
+        # 3. --match regex AND --match literal fallback (with unclosed parens/brackets), --allow-new-target, --kind cut_to_archive
+        r_rx = self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_DEM_RX",
+            "--from", "results_01", "--to", "supp_01_planned_new",
+            "--match", r"replicate\s+accuracy\s+83\.7%", "--summary", "Regex match to planned target",
+            "--allow-new-target", "--json",
+        )
+        p_rx = json.loads(r_rx.stdout)
+        self.assertEqual(p_rx["paragraph_index"], 3)
+        self.assertEqual(p_rx["ripples"]["unique_citations"], [])
+        self.assertEqual(p_rx["ripples"]["sole_display_anchors"], [])
+        self.assertEqual(p_rx["ripples"]["first_display_anchors"], [])
+        self.assertEqual(p_rx["ripples"]["orphaned_acronyms"], [])
+
+        r_lit = self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_DEM_LIT",
+            "--from", "results_01", "--to", arch_sec,
+            "--kind", "cut_to_archive",
+            "--match", "95% CI [82.1%, 86.3%] (unclosed(",
+            "--summary", "Literal fallback cut to archive", "--json",
+        )
+        p_lit = json.loads(r_lit.stdout)
+        self.assertEqual(p_lit["kind"], "cut_to_archive")
+        self.assertEqual(p_lit["paragraph_index"], 2)
+        self.assertEqual(r1_path.read_bytes(), r1_before_bytes)
+
+        # 4. render preserves exact legacy table header/rows and appends Demotion Ripple Summary
+        r_ren2 = self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "render", "--run-dir", str(run_dir))
+        ren2_lines = r_ren2.stdout.splitlines()
+        self.assertEqual(ren2_lines[:3], legacy_table_lines[:3])
+        self.assertIn("**Demotion Ripple Summary:**", r_ren2.stdout)
+        self.assertIn("unique cites: [4, 5]", r_ren2.stdout)
+        self.assertIn("sole anchors: Extended Data Fig. 2, Fig. 2", r_ren2.stdout)
+        self.assertIn("first anchors: Extended Data Fig. 1", r_ren2.stdout)
+        self.assertIn("orphaned acronyms: PLM, SNP", r_ren2.stdout)
+        self.assertIn("no citation, display-anchor, or acronym ripples", r_ren2.stdout)
+
+        # 5. Fail-closed checks on demote-paragraph
+        # Out-of-range --paragraph (0 and 99)
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_OOR0", "--from", "results_01", "--to", supp_sec,
+            "--paragraph", "0", "--summary", "Zero", expect_in="out of range",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_OOR99", "--from", "results_01", "--to", supp_sec,
+            "--paragraph", "99", "--summary", "Too high", expect_in="out of range",
+        )
+        # 0 matches and >1 matches on --match
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_NOMATCH", "--from", "results_01", "--to", supp_sec,
+            "--match", "nonexistent_sentinel_phrase", "--summary", "No hit", expect_in="matched 0",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_DUPMATCH", "--from", "results_01", "--to", supp_sec,
+            "--match", "accuracy", "--summary", "Ambiguous", expect_in="matched 3 paragraphs",
+        )
+        # Duplicate T-ID
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_DEM1", "--from", "results_01", "--to", supp_sec,
+            "--paragraph", "1", "--summary", "Dup ID", expect_in="already exists",
+        )
+        # Self-transfer
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_SELF", "--from", "results_01", "--to", "results_01",
+            "--paragraph", "1", "--summary", "Self", expect_in="self-transfer",
+        )
+        # Unknown target without --allow-new-target
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_UNK", "--from", "results_01", "--to", "supp_missing",
+            "--paragraph", "1", "--summary", "Unknown dst", expect_in="unknown target section ID",
+        )
+        # Archive kind mismatch (both directions)
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_ARCH_BAD1", "--from", "results_01", "--to", arch_sec,
+            "--kind", "demote_to_supp", "--paragraph", "1", "--summary", "Wrong kind",
+            expect_in="cannot target archive section",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_ARCH_BAD2", "--from", "results_01", "--to", supp_sec,
+            "--kind", "cut_to_archive", "--paragraph", "1", "--summary", "Wrong kind",
+            expect_in="must belong to an archive source",
+        )
+        # Read-only source section
+        ro_sec = next(s["id"] for s in m["sections"] if s.get("editable") is False)
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_RO_SRC", "--from", ro_sec, "--to", supp_sec,
+            "--paragraph", "1", "--summary", "Read-only source", expect_in="read-only",
+        )
+
+    def test_v15_execute_demotion_e2e_and_guards(self) -> None:
+        # 1. Fail-closed guards + sequential removal of first/middle/last paragraphs + only paragraph + full verify E2E
+        proj = self.tmp / "v15_exec_proj"
+        proj.mkdir()
+        draft_p = proj / "draft.md"
+        supp_p = proj / "SUPPLEMENTARY.md"
+        draft_p.write_text(
+            "# Execute Demotion Study\n\n"
+            "## Results\n\n"
+            "### Multi-paragraph section\n\n"
+            "First paragraph reports 11.1% precision.\n\n"
+            "Second paragraph reports 22.2% recall.\n\n"
+            "Third paragraph stays anchored at 33.3% F1.\n\n"
+            "Fourth paragraph reports 44.4% specificity.\n\n"
+            "### Single-paragraph section\n\n"
+            "Sole body paragraph reports 55.5% gain.\n\n"
+            "### Duplicate-paragraph section\n\n"
+            "Identical paragraph 66.6%.\n\n"
+            "Identical paragraph 66.6%.\n",
+            encoding="utf-8",
+        )
+        supp_p.write_text(
+            "# Supplementary Information\n\n"
+            "## Supplementary Note 1 | Demoted blocks\n\n"
+            "Initial note 9.9%.\n",
+            encoding="utf-8",
+        )
+        run_dir = self.tmp / "v15_exec_run"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(draft_p), "--supp", str(supp_p), "--out", str(run_dir),
+        )
+        m = self.load_manifest(run_dir)
+        supp_sec = next(s["id"] for s in m["sections"] if s["role"] == "supplement")
+        r1_p = self.section_path(run_dir, "results_01")
+        r2_p = self.section_path(run_dir, "results_02")
+        r3_p = self.section_path(run_dir, "results_03")
+        s1_p = self.section_path(run_dir, supp_sec)
+
+        # Register 3 sequential demotions from results_01 (first=¶1, middle=¶2, last=¶4) + 1 from single-para results_02
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_FIRST", "--from", "results_01", "--to", supp_sec,
+            "--paragraph", "1", "--summary", "Demote first para",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_MID", "--from", "results_01", "--to", supp_sec,
+            "--paragraph", "2", "--summary", "Demote middle para",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_LAST", "--from", "results_01", "--to", supp_sec,
+            "--paragraph", "4", "--summary", "Demote last para",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_dir), "--id", "T_ONLY", "--from", "results_02", "--to", supp_sec,
+            "--paragraph", "1", "--summary", "Demote only para",
+        )
+
+        # Fail-closed: unknown T-ID, proposed (unapproved), rejected
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "execute-demotion",
+            "--run-dir", str(run_dir), "--id", "T_NO_SUCH", "--agent", "results-1", expect_in="not found",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "execute-demotion",
+            "--run-dir", str(run_dir), "--id", "T_FIRST", "--agent", "results-1", expect_in="expected 'approved'",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_dir), "--id", "T_REJ", "--kind", "demote_to_supp",
+            "--from", "results_01", "--to", supp_sec, "--summary", "Rejected", "--excerpt", "First paragraph reports 11.1% precision.",
+        )
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_dir), "--id", "T_REJ", "--status", "rejected")
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "execute-demotion",
+            "--run-dir", str(run_dir), "--id", "T_REJ", "--agent", "results-1", expect_in="expected 'approved'",
+        )
+
+        # Fail-closed: copy_promote, missing excerpt, duplicated excerpt (>1), mid-paragraph substring, heading line
+        for tid, kind, src, ex, needle in (
+            ("T_CP", "copy_promote", "results_01", "First paragraph reports 11.1% precision.", "copy_promote"),
+            ("T_MISS", "demote_to_supp", "results_01", "Totally absent paragraph 99.9%.", "not found in source"),
+            ("T_DUP", "demote_to_supp", "results_03", "Identical paragraph 66.6%.", "matched 2 locations"),
+            ("T_MIDSUB", "demote_to_supp", "results_01", "reports 11.1% precision", "whole paragraph boundaries"),
+            ("T_HDR", "demote_to_supp", "results_01", "### Multi-paragraph section", "Markdown heading"),
+        ):
+            self.run_ok(
+                PA_SCRIPTS / "transfer_ledger.py", "propose",
+                "--run-dir", str(run_dir), "--id", tid, "--kind", kind,
+                "--from", src, "--to", supp_sec, "--summary", tid, "--excerpt", ex,
+            )
+            self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_dir), "--id", tid, "--status", "approved")
+            self.run_fail(
+                PA_SCRIPTS / "transfer_ledger.py", "execute-demotion",
+                "--run-dir", str(run_dir), "--id", tid, "--agent", "results-1", expect_in=needle,
+            )
+            self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_dir), "--id", tid, "--status", "rejected")
+
+        # Approve all 4 real demotions and execute sequentially (middle -> first -> last -> only)
+        for tid in ("T_FIRST", "T_MID", "T_LAST", "T_ONLY"):
+            self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_dir), "--id", tid, "--status", "approved")
+
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "execute-demotion", "--run-dir", str(run_dir), "--id", "T_MID", "--agent", "results-1")
+        # Already sent -> fails closed!
+        self.run_fail(
+            PA_SCRIPTS / "transfer_ledger.py", "execute-demotion",
+            "--run-dir", str(run_dir), "--id", "T_MID", "--agent", "results-1", expect_in="already marked SENT",
+        )
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "execute-demotion", "--run-dir", str(run_dir), "--id", "T_FIRST", "--agent", "results-1")
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "execute-demotion", "--run-dir", str(run_dir), "--id", "T_LAST", "--agent", "results-1")
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "execute-demotion", "--run-dir", str(run_dir), "--id", "T_ONLY", "--agent", "results-2")
+
+        r1_after = r1_p.read_text(encoding="utf-8")
+        self.assertEqual(r1_after, "### Multi-paragraph section\n\nThird paragraph stays anchored at 33.3% F1.\n")
+        self.assertNotIn("\n\n\n", r1_after)
+        r2_after = r2_p.read_text(encoding="utf-8")
+        self.assertEqual(r2_after, "### Single-paragraph section\n")
+        self.assertNotIn("\n\n\n", r2_after)
+        self.assertIn("Identical paragraph 66.6%.", r3_p.read_text(encoding="utf-8"))
+
+        # Land all 4 verbatim excerpts into supp_sec, mark received, assemble, and verify ledger!
+        led = json.loads((run_dir / "transfer_ledger.json").read_text(encoding="utf-8"))
+        by_tid = {t["id"]: t for t in led["transfers"]}
+        s1_extra = "\n\n".join(by_tid[tid]["verbatim_excerpt"] for tid in ("T_FIRST", "T_MID", "T_LAST", "T_ONLY"))
+        s1_p.write_text(s1_p.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + s1_extra + "\n", encoding="utf-8")
+        for tid in ("T_FIRST", "T_MID", "T_LAST", "T_ONLY"):
+            self.assertEqual(by_tid[tid]["sent_by"], "results-2" if tid == "T_ONLY" else "results-1")
+            self.assertTrue(by_tid[tid]["sent_at"])
+            self.run_ok(
+                PA_SCRIPTS / "transfer_ledger.py", "mark",
+                "--run-dir", str(run_dir), "--id", tid, "--event", "received", "--agent", "supp-1",
+            )
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir))
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "verify", "--run-dir", str(run_dir), "--assembled", "--mark-verified")
+
+        # 2. UTF-8 BOM + CRLF preservation during execute-demotion
+        crlf_d = self.tmp / "bom_crlf_exec.md"
+        crlf_s = self.tmp / "bom_crlf_supp.md"
+        crlf_d.write_bytes(
+            b"\xef\xbb\xbf# BOM CRLF Study\r\n\r\n"
+            b"## Results\r\n\r\n"
+            b"### CRLF block\r\n\r\n"
+            b"Keep first paragraph 70.1%.\r\n\r\n"
+            b"Demote middle CRLF paragraph 71.2%.\r\n\r\n"
+            b"Keep final paragraph 72.3%.\r\n"
+        )
+        crlf_s.write_bytes(b"# SI\r\n\r\n## Supplementary Note 1\r\n\r\nBase 1.0%.\r\n")
+        run_crlf = self.tmp / "v15_exec_crlf"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py",
+            "--draft", str(crlf_d), "--supp", str(crlf_s), "--out", str(run_crlf),
+        )
+        m_c = self.load_manifest(run_crlf)
+        c_supp = next(s["id"] for s in m_c["sections"] if s["role"] == "supplement")
+        c_r1 = self.section_path(run_crlf, "results_01")
+        # Inject UTF-8 BOM directly onto results_01 so we verify BOM + CRLF preservation on the mutated file
+        c_r1.write_bytes(b"\xef\xbb\xbf" + c_r1.read_bytes())
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph",
+            "--run-dir", str(run_crlf), "--id", "T_CRLF", "--from", "results_01", "--to", c_supp,
+            "--paragraph", "2", "--summary", "Demote CRLF para",
+        )
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_crlf), "--id", "T_CRLF", "--status", "approved")
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "execute-demotion", "--run-dir", str(run_crlf), "--id", "T_CRLF", "--agent", "results-1")
+        raw_after = c_r1.read_bytes()
+        self.assertTrue(raw_after.startswith(b"\xef\xbb\xbf"), msg="UTF-8 BOM must be preserved!")
+        self.assertIn(b"\r\n", raw_after)
+        self.assertNotIn(b"\n", raw_after.replace(b"\r\n", b""), msg="Bare LF introduced into CRLF file!")
+        self.assertNotIn(b"\r\n\r\n\r\n", raw_after)
+        self.assertNotIn(b"71.2%", raw_after)
+        self.assertIn(b"70.1%", raw_after)
+        self.assertIn(b"72.3%", raw_after)
+
 
 class TestAssemblerAndBackup(_BasePaperArchitectTest):
     # 5. assemble_manuscript --apply-staged, audit-hash lock, blank lines & manifest_ops
@@ -1515,6 +1922,107 @@ class TestAssemblerAndBackup(_BasePaperArchitectTest):
         self.assertEqual(draft_p.read_text(encoding="utf-8"), SYNTHETIC_DRAFT)
         self.assertEqual(figspec_p.read_bytes(), figspec_orig.encode("utf-8"))
         self.assertEqual(cover_p.read_text(encoding="utf-8"), cover_orig)
+
+    def test_v15_assemble_merged_and_split_e2e(self) -> None:
+        # Live E2E: split_manuscript -> manifest_ops merge-sections (surgical edit + --keep-subheadings verbatim)
+        # -> manifest_ops split-section -> assemble_manuscript -> --write-revision-diff
+        draft_p = self.tmp / "v15_asm_draft.md"
+        draft_p.write_text(
+            "# Composite Baseline Diff Study\n\n"
+            "## Results\n\n"
+            "### First milestone\n\n"
+            "Primary discovery achieved 84.2% accuracy across discovery cohorts.\n\n"
+            "### Second milestone\n\n"
+            "Absorbed validation confirmed 83.7% accuracy on independent isolates without batch drift.\n\n"
+            "### Third milestone\n\n"
+            "Long section opening paragraph establishes baseline calibration at 79.4%.\n\n"
+            "Second theme explores cross-genus robustness across 29 clades.\n\n"
+            "## Discussion\n\n"
+            "### Core implications\n\n"
+            "First discussion paragraph synthesizes structural receptor modularity.\n\n"
+            "### Extended horizon\n\n"
+            "Second discussion paragraph outlines translational phage engineering.\n",
+            encoding="utf-8",
+        )
+        run_dir = self.tmp / "v15_asm_run"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--out", str(run_dir))
+
+        m0 = self.load_manifest(run_dir)
+        r2_sec_path = run_dir / next(s["file"] for s in m0["sections"] if s["id"] == "results_02")
+        r2_base_path = run_dir / next(s["baseline_section_file"] for s in m0["sections"] if s["id"] == "results_02")
+
+        # 1. Merge results_02 into results_01 (strip absorbed heading) + 1-word surgical edit on absorbed half
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "merge-sections",
+            "--run-dir", str(run_dir), "--into", "results_01", "--from", "results_02",
+        )
+        self.assertFalse(r2_sec_path.exists(), msg="Absorbed sections/ file must be deleted")
+        self.assertTrue(r2_base_path.is_file(), msg="baseline_sections/ file must stay intact")
+        r1_p = self.section_path(run_dir, "results_01")
+        r1_p.write_text(r1_p.read_text(encoding="utf-8").replace("confirmed 83.7%", "verified 83.7%"), encoding="utf-8")
+
+        # 2. Split results_03 into results_03 + results_03b via --at-pattern
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "split-section",
+            "--run-dir", str(run_dir), "--id", "results_03", "--new-id", "results_03b",
+            "--heading", "Cross-genus robustness", "--at-pattern", "^Second theme",
+        )
+
+        # 3. Assemble staged (must succeed with absorbed sections/ deleted!) + --write-revision-diff
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir))
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--write-revision-diff")
+
+        asm_txt = (run_dir / self.load_manifest(run_dir)["sources"][0]["assembled_file"]).read_text(encoding="utf-8")
+        self.assertIn("verified 83.7% accuracy", asm_txt)
+        self.assertIn("### Cross-genus robustness", asm_txt)
+
+        # Check context/phase3_word_diff.md: surgical diff (NOT whole absorbed half added!), lineage tags, zero temp-path leaks
+        p3_txt = (run_dir / "context/phase3_word_diff.md").read_text(encoding="utf-8")
+        self.assertIn("(merged from: results_02)", p3_txt)
+        self.assertIn("--- baseline/results_01+results_02", p3_txt)
+        self.assertIn("[-confirmed-]{+verified+}", p3_txt)
+        self.assertNotIn("{+Absorbed validation", p3_txt, msg="Merged half was falsely flagged as wholly added!")
+        self.assertIn("(split from: results_03)", p3_txt)
+        self.assertIn("--- baseline/results_03 (split)", p3_txt)
+        self.assertNotIn("pa_vbase_", p3_txt)
+
+        # Check reverse_outline_assembled.md & reverse_outline_diff.md
+        ro_asm = (run_dir / "context/reverse_outline_assembled.md").read_text(encoding="utf-8")
+        ro_diff = (run_dir / "context/reverse_outline_diff.md").read_text(encoding="utf-8")
+        self.assertIn("(merged from: results_02)", ro_asm)
+        self.assertIn("(split from: results_03)", ro_asm)
+        self.assertIn("_Structural lineage:", ro_diff)
+        self.assertIn("(merged from: results_02)", ro_diff)
+        self.assertIn("(split from: results_03)", ro_diff)
+
+        # Check REVISION_DIFF.md
+        rev_diff = (run_dir / "REVISION_DIFF.md").read_text(encoding="utf-8")
+        self.assertIn("--- baseline/results_01+results_02", rev_diff)
+        self.assertIn("(merged from: results_02)", rev_diff)
+        self.assertIn("[-confirmed-]{+verified+}", rev_diff)
+        self.assertNotIn("{+Absorbed validation", rev_diff)
+        self.assertIn("(split from: results_03)", rev_diff)
+        self.assertNotIn("pa_vbase_", rev_diff)
+
+        # 4. Exact verbatim merge (`--keep-subheadings` on tail sections) -> `# Merged verbatim (no textual delta)`
+        v_draft = self.tmp / "v15_verbatim_merge.md"
+        v_draft.write_text(
+            "# Verbatim Merge\n\n## Results\n\n"
+            "### Part A\n\nFirst part 10.0%.\n\n"
+            "### Part B\n\nSecond part 20.0%.\n",
+            encoding="utf-8",
+        )
+        v_run = self.tmp / "v15_verbatim_run"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(v_draft), "--out", str(v_run))
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "merge-sections",
+            "--run-dir", str(v_run), "--into", "results_01", "--from", "results_02", "--keep-subheadings",
+        )
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(v_run))
+        v_p3 = (v_run / "context/phase3_word_diff.md").read_text(encoding="utf-8")
+        self.assertIn("(merged from: results_02)", v_p3)
+        self.assertIn("# Merged verbatim (no textual delta)", v_p3)
+
 
 class TestRenumberer(_BasePaperArchitectTest):
     # 6. Renumberer torture test: prose numbers after Note, unmentioned Note tail, thematic H2 refs, YAML/math/CI/ref-links, post-Refs
@@ -3225,6 +3733,439 @@ class TestPassportAndWorkflow(_BasePaperArchitectTest):
             expect_in="no sections matched",
         )
         self.assertEqual((run_d / "manifest.json").read_bytes(), before_bytes)
+
+    def test_v15_passport_restructure_mode_and_figure_policy(self) -> None:
+        paths = self._write_synthetic_bundle()
+        run_d = self.tmp / "run_v15_passport"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(paths["draft"]), "--out", str(run_d))
+
+        # 1. Default unset state in status (human & JSON)
+        r_st0 = self.run_ok(PA_SCRIPTS / "passport.py", "status", "--run-dir", str(run_d))
+        self.assertIn("restructure_mode=unset", r_st0.stdout)
+        self.assertIn("figure_renumber_policy=unset", r_st0.stdout)
+        j0 = json.loads(self.run_ok(PA_SCRIPTS / "passport.py", "status", "--run-dir", str(run_d), "--json").stdout)
+        self.assertIsNone(j0["restructure_mode"])
+        self.assertIsNone(j0["figure_renumber_policy"])
+
+        # 2. All valid combinations for --restructure-mode and --figure-renumber-policy
+        for rmode in ("spine-locked", "merge-and-demote", "full-rearchitecture"):
+            for fpol in ("locked", "allowed"):
+                self.run_ok(
+                    PA_SCRIPTS / "passport.py", "set-phase",
+                    "--run-dir", str(run_d), "--phase", "gate_1_confirmed",
+                    "--restructure-mode", rmode, "--figure-renumber-policy", fpol,
+                )
+                j_cur = json.loads(self.run_ok(PA_SCRIPTS / "passport.py", "status", "--run-dir", str(run_d), "--json").stdout)
+                self.assertEqual(j_cur["restructure_mode"], rmode)
+                self.assertEqual(j_cur["figure_renumber_policy"], fpol)
+
+        # 3. Invalid choices fail closed without mutating passport.json
+        self.run_ok(
+            PA_SCRIPTS / "passport.py", "set-phase",
+            "--run-dir", str(run_d), "--phase", "gate_1_confirmed",
+            "--restructure-mode", "merge-and-demote", "--figure-renumber-policy", "locked",
+        )
+        pp_before = (run_d / "passport.json").read_bytes()
+        self.run_fail(
+            PA_SCRIPTS / "passport.py", "set-phase",
+            "--run-dir", str(run_d), "--phase", "gate_1_confirmed",
+            "--restructure-mode", "freeform", expect_in="invalid choice",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "passport.py", "set-phase",
+            "--run-dir", str(run_d), "--phase", "gate_1_confirmed",
+            "--figure-renumber-policy", "always", expect_in="invalid choice",
+        )
+        self.assertEqual((run_d / "passport.json").read_bytes(), pp_before)
+
+        # 4. Persistence across subsequent set-phase calls without passing the flags
+        self.run_ok(PA_SCRIPTS / "passport.py", "set-phase", "--run-dir", str(run_d), "--phase", "phase_1_blueprint_ready")
+        self.run_ok(PA_SCRIPTS / "passport.py", "set-phase", "--run-dir", str(run_d), "--phase", "gate_2_approved")
+        r_st1 = self.run_ok(PA_SCRIPTS / "passport.py", "status", "--run-dir", str(run_d))
+        self.assertIn("Structure:  restructure_mode=merge-and-demote | figure_renumber_policy=locked", r_st1.stdout)
+        j1 = json.loads(self.run_ok(PA_SCRIPTS / "passport.py", "status", "--run-dir", str(run_d), "--json").stdout)
+        self.assertEqual(j1["phase"], "gate_2_approved")
+        self.assertEqual(j1["restructure_mode"], "merge-and-demote")
+        self.assertEqual(j1["figure_renumber_policy"], "locked")
+
+        # 5. Backward compatibility with legacy passport.json lacking both keys
+        legacy_pp = json.loads((run_d / "passport.json").read_text(encoding="utf-8"))
+        legacy_pp.pop("restructure_mode", None)
+        legacy_pp.pop("figure_renumber_policy", None)
+        (run_d / "passport.json").write_text(json.dumps(legacy_pp, indent=2), encoding="utf-8")
+        r_leg_st = self.run_ok(PA_SCRIPTS / "passport.py", "status", "--run-dir", str(run_d))
+        self.assertIn("restructure_mode=unset", r_leg_st.stdout)
+        self.assertIn("figure_renumber_policy=unset", r_leg_st.stdout)
+        j_leg = json.loads(self.run_ok(PA_SCRIPTS / "passport.py", "status", "--run-dir", str(run_d), "--json").stdout)
+        self.assertIsNone(j_leg["restructure_mode"])
+        self.assertIsNone(j_leg["figure_renumber_policy"])
+        self.run_ok(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(run_d))
+        self.run_ok(PA_SCRIPTS / "passport.py", "set-phase", "--run-dir", str(run_d), "--phase", "phase_2_wave1a_done")
+
+    def test_v15_manifest_ops_merge_sections_happy_and_guards(self) -> None:
+        draft_p = self.tmp / "v15_merge_draft.md"
+        supp_p = self.tmp / "v15_merge_supp.md"
+        draft_p.write_text(
+            "# Merge Sections Test Study\n\n"
+            "## Abstract\n\nAbstract summary.\n\n"
+            "## Results\n\n"
+            "### First finding\n\nFirst body cites Fig. 1a (84.2%).\n\n"
+            "### Second finding\n\nSecond body cites Fig. 2a (61.5%).\n\n"
+            "### Third finding\n\nThird body cites Extended Data Fig. 1 (73.0%).\n\n"
+            "## Discussion\n\nDiscussion synthesis ties all three findings together.\n\n"
+            "## Methods\n\n### Pipeline\n\nMethod details.\n\n"
+            "## Main Figure Legends\n\n"
+            "**Fig. 1 | First.** Panel a.\n\n"
+            "**Fig. 2 | Second.** Panel a.\n\n"
+            "## Extended Data Figure Legends\n\n"
+            "**Extended Data Fig. 1 | Third.** Panel a.\n\n"
+            "## References\n\n1. Alpha (2024).\n",
+            encoding="utf-8",
+        )
+        supp_p.write_text("# SI\n\n## Supplementary Note 1\n\nSupp text 10.0%.\n", encoding="utf-8")
+
+        # 1. Happy path: multi-`--from`, `--heading` preserving `###`, legend ownership merge,
+        #    baseline_sections preserved, absorbed sections/ deleted, passport invalidation + verify-resume PASS,
+        #    then chained results+discussion merge with --keep-subheadings -> combined_results_discussion
+        run_d = self.tmp / "run_v15_merge"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--supp", str(supp_p), "--out", str(run_d))
+        m0 = self.load_manifest(run_d)
+        by0 = {s["id"]: s for s in m0["sections"]}
+        r2_sec = run_d / by0["results_02"]["file"]
+        r3_sec = run_d / by0["results_03"]["file"]
+        r1_base = run_d / by0["results_01"]["baseline_section_file"]
+        r2_base = run_d / by0["results_02"]["baseline_section_file"]
+        r3_base = run_d / by0["results_03"]["baseline_section_file"]
+        disc_base = run_d / by0["discussion"]["baseline_section_file"]
+
+        # Checkpoint sections in passport.json before merge
+        self.run_ok(
+            PA_SCRIPTS / "passport.py", "mark-section",
+            "--run-dir", str(run_d), "--section", "results_01,results_02,results_03,discussion", "--agent", "worker-1",
+        )
+        # Also test direct section-level ownership merging when present
+        m0_mut = self.load_manifest(run_d)
+        for s in m0_mut["sections"]:
+            if s["id"] == "results_01":
+                s["owned_legend_sections"] = ["legend_main_01"]
+                s["readonly_legend_sections"] = ["legend_main_02"]
+            elif s["id"] == "results_02":
+                s["owned_legend_sections"] = ["legend_main_02"]
+        (run_d / "manifest.json").write_text(json.dumps(m0_mut, indent=2), encoding="utf-8")
+
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "merge-sections",
+            "--run-dir", str(run_d), "--into", "results_01",
+            "--from", "results_02", "--from", "results_03",
+            "--heading", "Unified structural findings",
+        )
+        r1_txt = self.section_path(run_d, "results_01").read_text(encoding="utf-8")
+        self.assertTrue(r1_txt.startswith("### Unified structural findings\n\n"), msg=f"### prefix not preserved: {r1_txt[:80]!r}")
+        self.assertNotIn("### Second finding", r1_txt)
+        self.assertNotIn("### Third finding", r1_txt)
+        self.assertIn("First body cites Fig. 1a", r1_txt)
+        self.assertIn("Second body cites Fig. 2a", r1_txt)
+        self.assertIn("Third body cites Extended Data Fig. 1", r1_txt)
+
+        # baseline_sections/ preserved; absorbed working files in sections/ deleted
+        self.assertTrue(r1_base.is_file() and r2_base.is_file() and r3_base.is_file())
+        self.assertFalse(r2_sec.exists())
+        self.assertFalse(r3_sec.exists())
+
+        m1 = self.load_manifest(run_d)
+        sec_ids1 = [s["id"] for s in m1["sections"]]
+        self.assertNotIn("results_02", sec_ids1)
+        self.assertNotIn("results_03", sec_ids1)
+        r1_rec = next(s for s in m1["sections"] if s["id"] == "results_01")
+        self.assertEqual(r1_rec["heading"], "Unified structural findings")
+        self.assertEqual(r1_rec["merged_from"], ["results_02", "results_03"])
+        self.assertEqual(
+            r1_rec["merged_from_files"],
+            [by0["results_02"]["baseline_section_file"], by0["results_03"]["baseline_section_file"]],
+        )
+        # Legend ownership merged onto results_01 (both figure_pairing and direct section keys!)
+        self.assertEqual(
+            set(m1["figure_pairing"]["results_01"]["owned_legend_sections"]),
+            {"legend_main_01", "legend_main_02", "legend_ed_01"},
+        )
+        self.assertEqual(r1_rec["owned_legend_sections"], ["legend_main_01", "legend_main_02"])
+        self.assertEqual(r1_rec["readonly_legend_sections"], [])
+
+        # Passport dropped absorbed IDs AND invalidated dst checkpoint; untouched discussion stays; verify-resume PASSES
+        pp1 = json.loads((run_d / "passport.json").read_text(encoding="utf-8"))
+        for dropped in ("results_01", "results_02", "results_03"):
+            self.assertNotIn(dropped, pp1["completed_sections"])
+        self.assertIn("discussion", pp1["completed_sections"])
+        self.run_ok(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(run_d))
+
+        # Chained merge: results + discussion with --keep-subheadings -> combined_results_discussion
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "merge-sections",
+            "--run-dir", str(run_d), "--into", "results_01", "--from", "discussion", "--keep-subheadings",
+        )
+        r1_txt2 = self.section_path(run_d, "results_01").read_text(encoding="utf-8")
+        self.assertIn("## Discussion", r1_txt2)
+        self.assertIn("Discussion synthesis ties all three findings together.", r1_txt2)
+        m2 = self.load_manifest(run_d)
+        r1_rec2 = next(s for s in m2["sections"] if s["id"] == "results_01")
+        self.assertTrue(r1_rec2.get("combined_results_discussion"))
+        self.assertTrue(m2["layout_flags"]["combined_results_discussion"])
+        self.assertFalse(m2["layout_flags"]["has_separate_discussion"])
+        self.assertEqual(r1_rec2["merged_from"], ["results_02", "results_03", "discussion"])
+        self.assertEqual(
+            r1_rec2["merged_from_files"],
+            [
+                by0["results_02"]["baseline_section_file"],
+                by0["results_03"]["baseline_section_file"],
+                by0["discussion"]["baseline_section_file"],
+            ],
+        )
+        self.assertTrue(disc_base.is_file())
+        self.run_ok(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(run_d))
+
+        # 2. Transitive nested merge: results_03 -> results_02, then results_02 -> results_01 accumulates both!
+        run_nest = self.tmp / "run_v15_merge_nested"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--out", str(run_nest))
+        mn0 = {s["id"]: s for s in self.load_manifest(run_nest)["sections"]}
+        self.run_ok(PA_SCRIPTS / "manifest_ops.py", "merge-sections", "--run-dir", str(run_nest), "--into", "results_02", "--from", "results_03")
+        self.run_ok(PA_SCRIPTS / "manifest_ops.py", "merge-sections", "--run-dir", str(run_nest), "--into", "results_01", "--from", "results_02")
+        r1_nest = next(s for s in self.load_manifest(run_nest)["sections"] if s["id"] == "results_01")
+        self.assertEqual(r1_nest["merged_from"], ["results_02", "results_03"])
+        self.assertEqual(
+            r1_nest["merged_from_files"],
+            [mn0["results_02"]["baseline_section_file"], mn0["results_03"]["baseline_section_file"]],
+        )
+
+        # 3. Transfer Ledger guards & --repoint-transfers + self-transfer collision vs allowed after rejected
+        run_rep = self.tmp / "run_v15_merge_repoint"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--supp", str(supp_p), "--out", str(run_rep))
+        m_rep = self.load_manifest(run_rep)
+        supp_id = next(s["id"] for s in m_rep["sections"] if s["role"] == "supplement")
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_rep), "--id", "T_OUT", "--kind", "demote_to_supp",
+            "--from", "results_02", "--to", supp_id, "--summary", "Out", "--excerpt", "61.5%",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_rep), "--id", "T_IN", "--kind", "move",
+            "--from", "results_03", "--to", "results_02", "--summary", "In", "--excerpt", "73.0%",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "propose",
+            "--run-dir", str(run_rep), "--id", "T_SELF_COL", "--kind", "move",
+            "--from", "results_01", "--to", "results_02", "--summary", "Collision", "--excerpt", "84.2%",
+        )
+        m_rep_before = (run_rep / "manifest.json").read_bytes()
+        # Active transfer without --repoint-transfers -> ABORT
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "merge-sections",
+            "--run-dir", str(run_rep), "--into", "results_01", "--from", "results_02",
+            expect_in="--repoint-transfers",
+        )
+        # Active self-transfer collision under --repoint-transfers -> ABORT
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "merge-sections",
+            "--run-dir", str(run_rep), "--into", "results_01", "--from", "results_02", "--repoint-transfers",
+            expect_in="self-transfer collision",
+        )
+        self.assertEqual((run_rep / "manifest.json").read_bytes(), m_rep_before)
+        # Reject T_SELF_COL -> now --repoint-transfers SUCCEEDS and rewrites T_OUT source & T_IN target!
+        self.run_ok(PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_rep), "--id", "T_SELF_COL", "--status", "rejected")
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "merge-sections",
+            "--run-dir", str(run_rep), "--into", "results_01", "--from", "results_02", "--repoint-transfers",
+        )
+        led_rep = {t["id"]: t for t in json.loads((run_rep / "transfer_ledger.json").read_text(encoding="utf-8"))["transfers"]}
+        self.assertEqual(led_rep["T_OUT"]["source_section"], "results_01")
+        self.assertEqual(led_rep["T_IN"]["target_section"], "results_01")
+        self.assertEqual(led_rep["T_SELF_COL"]["target_section"], "results_02")
+
+        # 4. All remaining fail-closed guards (zero disk mutation verified)
+        run_g = self.tmp / "run_v15_merge_guards"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--supp", str(supp_p), "--out", str(run_g))
+        mg = self.load_manifest(run_g)
+        g_supp = next(s["id"] for s in mg["sections"] if s["role"] == "supplement")
+        g_meth = next(s["id"] for s in mg["sections"] if s["role"] == "methods")
+        g_hdr = next(s["id"] for s in mg["sections"] if s["role"] == "results_header")
+        # Unlock forbidden structural roles to prove role guard rejects them even when editable=True!
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_g), "--editable", "true",
+            "--id", "frontmatter", "--id", "references", "--id", "legend_main_01", "--id", g_hdr,
+        )
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_g), "--editable", "false", "--id", "results_03",
+        )
+        mg_before = (run_g / "manifest.json").read_bytes()
+        for extra_args, needle in (
+            (["--into", "results_01", "--from", "results_01"], "cannot also appear in --from"),
+            (["--into", "results_01", "--from", "results_02", "--from", "results_02"], "duplicate section IDs"),
+            (["--into", "results_01", "--from", g_supp], "differs from --into"),
+            (["--into", "results_01", "--from", "results_03"], "not editable"),
+            (["--into", "results_01", "--from", "frontmatter"], "non-body/structural role"),
+            (["--into", "results_01", "--from", "references"], "non-body/structural role"),
+            (["--into", "results_01", "--from", "legend_main_01"], "non-body/structural role"),
+            (["--into", "results_01", "--from", g_hdr], "non-body/structural role"),
+            (["--into", "results_01", "--from", g_meth], "incompatible roles"),
+            (["--into", "results_01", "--from", "results_02", "--heading", "   "], "--heading must be non-empty"),
+        ):
+            self.run_fail(
+                PA_SCRIPTS / "manifest_ops.py", "merge-sections",
+                "--run-dir", str(run_g), *extra_args, expect_in=needle,
+            )
+        self.assertEqual((run_g / "manifest.json").read_bytes(), mg_before)
+
+    def test_v15_manifest_ops_split_section_happy_and_guards(self) -> None:
+        draft_p = self.tmp / "v15_split_draft.md"
+        draft_text = (
+            "# Split Section Test Study\n\n"
+            "## Results\n\n"
+            "### Composite section\n\n"
+            "First paragraph establishes primary accuracy 84.2% (Fig. 1a).\n\n"
+            "```python\n"
+            "def keep_intact():\n"
+            "    x = 1\n"
+            "\n"
+            "    return x + 1\n"
+            "```\n\n"
+            "| Metric | Score |\n"
+            "|---|---:|\n"
+            "| AUROC | 0.91 |\n"
+            "| AUPRC | 0.88 |\n\n"
+            "Extended controls verify stability across cohorts (Extended Data Fig. 1).\n\n"
+            "### Single block section\n\n"
+            "Only one paragraph exists here.\n\n"
+            "## Discussion\n\n"
+            "Opening discussion paragraph frames biological scope.\n\n"
+            "Second theme addresses methodological boundaries.\n\n"
+            "## Main Figure Legends\n\n"
+            "**Fig. 1 | Primary accuracy.** Panel a.\n\n"
+            "## Extended Data Figure Legends\n\n"
+            "**Extended Data Fig. 1 | Stability controls.** Panel a.\n\n"
+            "## References\n\n1. Alpha (2024).\n"
+        )
+        draft_p.write_text(draft_text, encoding="utf-8")
+        run_d = self.tmp / "run_v15_split"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(draft_p), "--out", str(run_d))
+
+        # 1. --after-paragraph 3 keeps para 1 + fenced code block (with internal blank line!) + Markdown table intact;
+        #    inherits ### heading; splits legend ownership (Fig. 1 vs Extended Data Fig. 1); invalidates passport
+        self.run_ok(
+            PA_SCRIPTS / "passport.py", "mark-section",
+            "--run-dir", str(run_d), "--section", "results_01,discussion", "--agent", "worker-1",
+        )
+        # Seed direct section-level owned_legend_sections too to verify direct partitioning
+        m_pre = self.load_manifest(run_d)
+        for s in m_pre["sections"]:
+            if s["id"] == "results_01":
+                s["owned_legend_sections"] = ["legend_main_01", "legend_ed_01"]
+                s["readonly_legend_sections"] = []
+        (run_d / "manifest.json").write_text(json.dumps(m_pre, indent=2), encoding="utf-8")
+
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "split-section",
+            "--run-dir", str(run_d), "--id", "results_01", "--new-id", "results_01b",
+            "--heading", "Stability controls", "--after-paragraph", "3",
+        )
+        m1 = self.load_manifest(run_d)
+        ids1 = [s["id"] for s in m1["sections"]]
+        self.assertEqual(ids1.index("results_01b"), ids1.index("results_01") + 1)
+        r1_rec = next(s for s in m1["sections"] if s["id"] == "results_01")
+        r1b_rec = next(s for s in m1["sections"] if s["id"] == "results_01b")
+        self.assertEqual(r1b_rec["split_from"], "results_01")
+        self.assertTrue(r1b_rec["is_new"])
+        self.assertEqual(r1b_rec["start_line"], 0)
+        self.assertEqual(r1b_rec["end_line"], 0)
+
+        r1_txt = self.section_path(run_d, "results_01").read_text(encoding="utf-8")
+        r1b_txt = self.section_path(run_d, "results_01b").read_text(encoding="utf-8")
+        self.assertIn("    x = 1\n\n    return x + 1\n```", r1_txt, msg="Fenced code block internal blank line must stay intact!")
+        self.assertIn("| Metric | Score |\n|---|---:|\n| AUROC | 0.91 |\n| AUPRC | 0.88 |", r1_txt, msg="Markdown table must stay intact!")
+        self.assertNotIn("Extended Data Fig. 1", r1_txt)
+        self.assertTrue(r1b_txt.startswith("### Stability controls\n\n"), msg=f"Inherited ### level failed: {r1b_txt[:60]!r}")
+        self.assertIn("Extended Data Fig. 1", r1b_txt)
+
+        # Legend ownership split cleanly (both figure_pairing and direct section keys)
+        self.assertEqual(m1["figure_pairing"]["results_01"]["owned_legend_sections"], ["legend_main_01"])
+        self.assertEqual(m1["figure_pairing"]["results_01b"]["owned_legend_sections"], ["legend_ed_01"])
+        self.assertEqual(r1_rec["owned_legend_sections"], ["legend_main_01"])
+        self.assertEqual(r1b_rec["owned_legend_sections"], ["legend_ed_01"])
+
+        # Passport invalidated results_01 while keeping discussion; verify-resume PASSES
+        pp1 = json.loads((run_d / "passport.json").read_text(encoding="utf-8"))
+        self.assertNotIn("results_01", pp1["completed_sections"])
+        self.assertIn("discussion", pp1["completed_sections"])
+        self.run_ok(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(run_d))
+
+        # 2. --at-pattern + --heading-level override (## discussion -> ### override) vs inherited level
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "split-section",
+            "--run-dir", str(run_d), "--id", "discussion", "--new-id", "discussion_02",
+            "--heading", "Methodological boundaries", "--at-pattern", "^Second theme", "--heading-level", "3",
+        )
+        d2_txt = self.section_path(run_d, "discussion_02").read_text(encoding="utf-8")
+        self.assertTrue(d2_txt.startswith("### Methodological boundaries\n\n"))
+        self.assertIn("Second theme addresses methodological boundaries.", d2_txt)
+        # Also test --heading-level 2 override on a ### results section (split results_01 between para 1 and fenced block)
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "split-section",
+            "--run-dir", str(run_d), "--id", "results_01", "--new-id", "results_01_code",
+            "--heading", "Implementation artifacts", "--at-pattern", "def keep_intact", "--heading-level", "2",
+        )
+        self.assertTrue(self.section_path(run_d, "results_01_code").read_text(encoding="utf-8").startswith("## Implementation artifacts\n\n"))
+
+        # 3. CRLF preservation on both halves
+        crlf_p = self.tmp / "v15_split_crlf.md"
+        crlf_p.write_bytes(draft_text.replace("\n", "\r\n").encode("utf-8"))
+        run_crlf = self.tmp / "run_v15_split_crlf"
+        self.run_ok(PA_SCRIPTS / "split_manuscript.py", "--draft", str(crlf_p), "--out", str(run_crlf))
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "split-section",
+            "--run-dir", str(run_crlf), "--id", "discussion", "--new-id", "discussion_crlf",
+            "--heading", "CRLF Second", "--after-paragraph", "1",
+        )
+        for sid in ("discussion", "discussion_crlf"):
+            raw = self.section_path(run_crlf, sid).read_bytes()
+            self.assertIn(b"\r\n", raw)
+            self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), msg=f"Bare LF leaked in {sid}")
+        # Inherited ## level on discussion -> discussion_crlf
+        self.assertTrue(self.section_path(run_crlf, "discussion_crlf").read_bytes().startswith(b"## CRLF Second\r\n\r\n"))
+
+        # 4. Fail-closed guards (zero disk mutation)
+        g_hdr = next(s["id"] for s in self.load_manifest(run_d)["sections"] if s["role"] == "results_header")
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--editable", "true",
+            "--id", "frontmatter", "--id", "references", "--id", "legend_main_01", "--id", g_hdr,
+        )
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable",
+            "--run-dir", str(run_d), "--editable", "false", "--id", "results_01",
+        )
+        m_guard_before = (run_d / "manifest.json").read_bytes()
+        for extra_args, needle in (
+            (["--id", "results_01_code", "--new-id", "../evil", "--heading", "Bad", "--after-paragraph", "1"], "invalid --new-id"),
+            (["--id", "results_01_code", "--new-id", "bad.id", "--heading", "Bad", "--after-paragraph", "1"], "invalid --new-id"),
+            (["--id", "results_01_code", "--new-id", "results_01b", "--heading", "Dup", "--after-paragraph", "1"], "already exists"),
+            (["--id", "results_01", "--new-id", "r1_locked", "--heading", "Locked", "--after-paragraph", "1"], "not editable"),
+            (["--id", "frontmatter", "--new-id", "fm_2", "--heading", "Bad role", "--after-paragraph", "1"], "non-splittable role"),
+            (["--id", "references", "--new-id", "ref_2", "--heading", "Bad role", "--after-paragraph", "1"], "non-splittable role"),
+            (["--id", "legend_main_01", "--new-id", "leg_2", "--heading", "Bad role", "--after-paragraph", "1"], "non-splittable role"),
+            (["--id", g_hdr, "--new-id", "hdr_2", "--heading", "Bad role", "--after-paragraph", "1"], "non-splittable role"),
+            (["--id", "results_02", "--new-id", "r2b", "--heading", "Too short", "--after-paragraph", "1"], "at least 2 are required"),
+            (["--id", "results_01_code", "--new-id", "r_oor0", "--heading", "OOR 0", "--after-paragraph", "0"], "out of range"),
+            (["--id", "results_01_code", "--new-id", "r_oor2", "--heading", "OOR 2", "--after-paragraph", "2"], "out of range"),
+            (["--id", "results_01_code", "--new-id", "r_nomatch", "--heading", "No match", "--at-pattern", "does_not_exist"], "did not match"),
+            (["--id", "results_01_code", "--new-id", "r_p0", "--heading", "Para 0", "--at-pattern", "def keep_intact"], "matched paragraph 0"),
+            (["--id", "results_01_code", "--new-id", "r_badrx", "--heading", "Bad regex", "--at-pattern", "[unclosed"], "invalid --at-pattern"),
+        ):
+            self.run_fail(
+                PA_SCRIPTS / "manifest_ops.py", "split-section",
+                "--run-dir", str(run_d), *extra_args, expect_in=needle,
+            )
+        self.assertEqual((run_d / "manifest.json").read_bytes(), m_guard_before)
 
 
 class TestMultiComponentRegressions(_BasePaperArchitectTest):

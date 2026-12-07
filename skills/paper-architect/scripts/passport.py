@@ -2,7 +2,7 @@
 """
 Resumable Material Passport / Checkpoint State CLI (`passport.json`) for `paper-architect`.
 
-Tracks current phase, venue/archetype/spelling locks, Blueprint SHA-256,
+Tracks current phase, venue/archetype/spelling/restructuring locks, Blueprint SHA-256,
 completed section IDs (with agent & file SHA-256), renumbering status, and
 Phase 4 audit verdict so interrupted or multi-session runs can resume cleanly
 from the exact last completed step.
@@ -35,6 +35,17 @@ VALID_PHASES = (
     "applied",
 )
 
+VALID_RESTRUCTURE_MODES = (
+    "spine-locked",
+    "merge-and-demote",
+    "full-rearchitecture",
+)
+
+VALID_FIGURE_RENUMBER_POLICIES = (
+    "locked",
+    "allowed",
+)
+
 NEXT_STEP_HINTS = {
     "phase_0_split_done": "Present Gate 1 (manuscript_map.md + reverse_outline_baseline.md) to user.",
     "gate_1_confirmed": "Launch Phase 1 Wave 1 Diagnosis & Peer Negotiation.",
@@ -62,6 +73,8 @@ def default_passport(run_dir: Path) -> dict:
         "archetype": None,
         "spelling": None,
         "renumber_policy": None,
+        "restructure_mode": None,
+        "figure_renumber_policy": None,
         "blueprint_file": None,
         "blueprint_sha256": None,
         "completed_sections": {},
@@ -114,6 +127,8 @@ def cmd_status(run_dir: Path, as_json: bool) -> int:
     pending = [sid for sid in editable_ids if sid not in completed]
     summary = {
         **data,
+        "restructure_mode": data.get("restructure_mode"),
+        "figure_renumber_policy": data.get("figure_renumber_policy"),
         "editable_total": len(editable_ids),
         "completed_count": len(completed_editable),
         "pending_sections": pending,
@@ -127,6 +142,10 @@ def cmd_status(run_dir: Path, as_json: bool) -> int:
         print(
             f"Profile:    venue={data.get('venue') or 'unset'} | archetype={data.get('archetype') or 'unset'} "
             f"| spelling={data.get('spelling') or 'unset'} | renumber={data.get('renumber_policy') or 'unset'}"
+        )
+        print(
+            f"Structure:  restructure_mode={data.get('restructure_mode') or 'unset'} "
+            f"| figure_renumber_policy={data.get('figure_renumber_policy') or 'unset'}"
         )
         bp_sha = data.get("blueprint_sha256")
         print(f"Blueprint:  {bp_sha[:12] + '...' if bp_sha else 'not locked yet'}")
@@ -252,6 +271,18 @@ def main() -> int:
     p_sp.add_argument("--archetype", default=None)
     p_sp.add_argument("--spelling", default=None)
     p_sp.add_argument("--renumber-policy", default=None)
+    p_sp.add_argument(
+        "--restructure-mode",
+        default=None,
+        choices=VALID_RESTRUCTURE_MODES,
+        help="Gate-1 structural restructuring mode (spine-locked|merge-and-demote|full-rearchitecture)",
+    )
+    p_sp.add_argument(
+        "--figure-renumber-policy",
+        default=None,
+        choices=VALID_FIGURE_RENUMBER_POLICIES,
+        help="Gate-1 Main/ED Figure renumbering policy (locked|allowed)",
+    )
     p_sp.add_argument("--blueprint-path", default=None, help="Hash and lock MASTER_BLUEPRINT.md")
     p_sp.add_argument("--renumbered", action="store_true")
     p_sp.add_argument("--audit-verdict", default=None, choices=("PASS", "FAIL"))
@@ -291,6 +322,10 @@ def main() -> int:
                 data["spelling"] = args.spelling
             if args.renumber_policy is not None:
                 data["renumber_policy"] = args.renumber_policy
+            if args.restructure_mode is not None:
+                data["restructure_mode"] = args.restructure_mode
+            if args.figure_renumber_policy is not None:
+                data["figure_renumber_policy"] = args.figure_renumber_policy
             if args.blueprint_path:
                 bp = Path(args.blueprint_path).resolve()
                 if not bp.is_file():

@@ -35,6 +35,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -163,7 +164,10 @@ def assemble_and_verify(
             import split_manuscript as sm
             ctx_dir = run_dir / "context"
             ctx_dir.mkdir(parents=True, exist_ok=True)
-            cur_ro = sm.extract_reverse_outline(manifest["sections"], run_dir)
+            cur_ro = _annotate_reverse_outline(
+                sm.extract_reverse_outline(manifest["sections"], run_dir),
+                manifest["sections"],
+            )
             ps.atomic_write_bytes(ctx_dir / "reverse_outline_assembled.md", cur_ro.encode("utf-8"))
             base_ro_p = ctx_dir / "reverse_outline_baseline.md"
             if base_ro_p.is_file():
@@ -177,8 +181,10 @@ def assemble_and_verify(
                         n=2,
                     )
                 )
+                lineage_note = _format_reverse_outline_lineage_note(manifest["sections"])
                 diff_md = (
                     "# Reverse Outline Diff (Baseline -> Assembled)\n\n"
+                    + (f"{lineage_note}\n\n" if lineage_note else "")
                     + ("_No paragraph-opening changes detected._\n" if not diff_lines else "```diff\n" + "".join(diff_lines) + "```\n")
                 )
                 ps.atomic_write_bytes(ctx_dir / "reverse_outline_diff.md", diff_md.encode("utf-8"))
@@ -403,6 +409,124 @@ def _compact_word_diff(old_path: Path, new_path: Path, old_label: str, new_label
     return "\n".join(out_lines)
 
 
+def _section_lineage_tags(sec: dict) -> str:
+    """Return formatted structural lineage tags (`(merged from: ...)`, `(split from: ...)`) for headers."""
+    tags: list[str] = []
+    merged_from = sec.get("merged_from")
+    if isinstance(merged_from, list) and merged_from:
+        tags.append(f"(merged from: {', '.join(str(x) for x in merged_from)})")
+    split_from = sec.get("split_from")
+    if isinstance(split_from, str) and split_from:
+        tags.append(f"(split from: {split_from})")
+    return (" " + " ".join(tags)) if tags else ""
+
+
+def _annotate_reverse_outline(ro_text: str, sections: list[dict]) -> str:
+    """Annotate section header lines in `reverse_outline_assembled.md` with `(merged from: ...)` / `(split from: ...)`."""
+    tags_by_id: dict[str, str] = {}
+    for sec in sections:
+        tag = _section_lineage_tags(sec)
+        if tag:
+            tags_by_id[sec["id"]] = tag
+    if not tags_by_id:
+        return ro_text
+    out_lines: list[str] = []
+    for ln in ro_text.splitlines(keepends=True):
+        m = re.match(r"^(## `([^`]+)` — [^\r\n]+?)(\r?\n?)$", ln)
+        if m and m.group(2) in tags_by_id:
+            tag = tags_by_id[m.group(2)]
+            if tag.strip() not in m.group(1):
+                out_lines.append(f"{m.group(1)}{tag}{m.group(3)}")
+                continue
+        out_lines.append(ln)
+    return "".join(out_lines)
+
+
+def _format_reverse_outline_lineage_note(sections: list[dict]) -> str:
+    """Build a compact structural-lineage summary line for `reverse_outline_diff.md` when merges/splits occurred."""
+    entries: list[str] = []
+    for sec in sections:
+        tag = _section_lineage_tags(sec).strip()
+        if tag:
+            entries.append(f"`{sec['id']}` {tag}")
+    if not entries:
+        return ""
+    return f"_Structural lineage: {'; '.join(entries)}._"
+
+
+def _resolve_merged_baseline_paths(run_dir: Path, sec: dict) -> list[Path]:
+    """Resolve ordered existing baseline section files for a merged section (`baseline_section_file` + `merged_from_files`)."""
+    merged_from = sec.get("merged_from") or []
+    merged_files_raw = sec.get("merged_from_files")
+    if not merged_from and not merged_files_raw:
+        return []
+
+    raw_rels: list[str] = []
+    own_b = sec.get("baseline_section_file")
+    if isinstance(own_b, str) and own_b:
+        raw_rels.append(own_b)
+
+    if isinstance(merged_files_raw, list):
+        for rel in merged_files_raw:
+            if isinstance(rel, str) and rel:
+                raw_rels.append(rel)
+    elif isinstance(merged_files_raw, dict):
+        seen_keys: set[str] = set()
+        for sid in merged_from:
+            if sid in merged_files_raw and isinstance(merged_files_raw[sid], str):
+                raw_rels.append(merged_files_raw[sid])
+                seen_keys.add(sid)
+        for k, rel in merged_files_raw.items():
+            if k not in seen_keys and isinstance(rel, str) and rel:
+                raw_rels.append(rel)
+
+    paths: list[Path] = []
+    seen_paths: set[Path] = set()
+    for rel in raw_rels:
+        cand = (run_dir / rel).resolve()
+        if not cand.is_file():
+            alt = (run_dir / "baseline_sections" / Path(rel).name).resolve()
+            if alt.is_file():
+                cand = alt
+            else:
+                continue
+        if cand not in seen_paths:
+            seen_paths.add(cand)
+            paths.append(cand)
+    return paths
+
+
+def _collect_composite_baseline_bytes(run_dir: Path, sec: dict) -> bytes | None:
+    """
+    When `sec` carries `merged_from` / `merged_from_files`, concatenate `baseline_sections/<dst>` +
+    each `baseline_sections/<src>` cleanly into a virtual composite baseline for surgical diffing.
+    Returns None if `sec` is not merged or has no existing baseline files.
+    """
+    paths = _resolve_merged_baseline_paths(run_dir, sec)
+    if not paths:
+        return None
+    chunks = [p.read_bytes() for p in paths]
+    if len(chunks) == 1:
+        return chunks[0]
+    return _join_sections_clean(chunks, _detect_eol(chunks))
+
+
+def _compact_word_diff_bytes(old_bytes: bytes, new_path: Path, old_label: str, new_label: str) -> str:
+    """Run `_compact_word_diff` against in-memory composite baseline bytes without leaking temp paths."""
+    with tempfile.TemporaryDirectory(prefix="pa_vbase_") as tmpdir:
+        tmp_old = Path(tmpdir) / "virtual_baseline.md"
+        tmp_old.write_bytes(old_bytes)
+        return _compact_word_diff(tmp_old, new_path, old_label, new_label)
+
+
+def _word_or_unified_diff_bytes(old_bytes: bytes, new_path: Path, old_label: str, new_label: str) -> str:
+    """Run `_word_or_unified_diff` against in-memory composite baseline bytes without leaking temp paths."""
+    with tempfile.TemporaryDirectory(prefix="pa_vbase_") as tmpdir:
+        tmp_old = Path(tmpdir) / "virtual_baseline.md"
+        tmp_old.write_bytes(old_bytes)
+        return _word_or_unified_diff(tmp_old, new_path, old_label, new_label)
+
+
 def write_phase3_word_diff(run_dir: Path, manifest: dict | None = None) -> Path | None:
     """
     Auto-emit `<run_dir>/context/phase3_word_diff.md` with compact sentence-cropped,
@@ -469,22 +593,61 @@ def write_phase3_word_diff(run_dir: Path, manifest: dict | None = None) -> Path 
                 sp = run_dir / s["file"]
                 b_rel = s.get("baseline_section_file")
                 bp = (run_dir / b_rel) if b_rel else None
-                if s.get("is_new") or bp is None or not bp.is_file():
+                lineage_tag = _section_lineage_tags(s)
+                merged_from = s.get("merged_from") or []
+                split_from = s.get("split_from")
+                comp_bytes = _collect_composite_baseline_bytes(run_dir, s) if (merged_from or s.get("merged_from_files")) else None
+
+                if comp_bytes is not None:
+                    cur_bytes = sp.read_bytes()
+                    merged_lbl = f"baseline/{s['id']}+{ '+'.join(str(x) for x in merged_from) }" if merged_from else f"baseline/{s['id']}"
+                    if comp_bytes == cur_bytes:
+                        modified_secs += 1
+                        diff_txt = (
+                            f"--- {merged_lbl}\n"
+                            f"+++ assembled/{s['id']}{lineage_tag}\n"
+                            f"# Merged verbatim (no textual delta)"
+                        )
+                        blocks.append((
+                            f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, {s.get('role', '')}){lineage_tag}",
+                            diff_txt,
+                        ))
+                    else:
+                        modified_secs += 1
+                        d_txt = _compact_word_diff_bytes(comp_bytes, sp, merged_lbl, f"assembled/{s['id']}")
+                        if d_txt.strip():
+                            blocks.append((
+                                f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, {s.get('role', '')}){lineage_tag}",
+                                d_txt.rstrip(),
+                            ))
+                elif s.get("is_new") or bp is None or not bp.is_file():
                     new_secs += 1
                     body_lines = ps.read_utf8_exact(sp, errors="replace").splitlines()
                     preview_lines = body_lines[:30]
                     tail_note = [f"... (+{len(body_lines) - 30} more lines)"] if len(body_lines) > 30 else []
-                    diff_txt = f"--- /dev/null\n+++ assembled/{s['id']} (NEW)\n" + "\n".join(
+                    if split_from:
+                        from_hdr = f"--- baseline/{split_from} (split)"
+                        to_hdr = f"+++ assembled/{s['id']}{lineage_tag}"
+                    else:
+                        from_hdr = "--- /dev/null"
+                        to_hdr = f"+++ assembled/{s['id']} (NEW){lineage_tag}"
+                    diff_txt = f"{from_hdr}\n{to_hdr}\n" + "\n".join(
                         [*(f"+{ln}" for ln in preview_lines), *tail_note]
                     )
-                    blocks.append((f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, NEW)", diff_txt))
+                    blocks.append((
+                        f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, NEW){lineage_tag}",
+                        diff_txt,
+                    ))
                 elif bp.read_bytes() == sp.read_bytes():
                     unchanged_secs += 1
                 else:
                     modified_secs += 1
                     d_txt = _compact_word_diff(bp, sp, f"baseline/{s['id']}", f"assembled/{s['id']}")
                     if d_txt.strip():
-                        blocks.append((f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, {s.get('role', '')})", d_txt.rstrip()))
+                        blocks.append((
+                            f"`{s['id']}` — {s.get('heading', s['id'])} (`{src_id}`, {s.get('role', '')}){lineage_tag}",
+                            d_txt.rstrip(),
+                        ))
         else:
             if old_bytes == new_bytes:
                 unchanged_secs += max(1, len(src_secs))
@@ -646,10 +809,34 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
                 sp = run_dir / s["file"]
                 b_rel = s.get("baseline_section_file")
                 bp = (run_dir / b_rel) if b_rel else None
-                if s.get("is_new") or bp is None or not bp.is_file():
-                    sec_diff_blocks.append(f"--- /dev/null\n+++ final/{s['id']} (NEW)\n" + "\n".join(f"+{ln}" for ln in ps.read_utf8_exact(sp, errors="replace").splitlines()))
+                lineage_tag = _section_lineage_tags(s)
+                merged_from = s.get("merged_from") or []
+                split_from = s.get("split_from")
+                comp_bytes = _collect_composite_baseline_bytes(run_dir, s) if (merged_from or s.get("merged_from_files")) else None
+
+                if comp_bytes is not None:
+                    merged_lbl = f"baseline/{s['id']}+{ '+'.join(str(x) for x in merged_from) }" if merged_from else f"baseline/{s['id']}"
+                    if comp_bytes == sp.read_bytes():
+                        sec_diff_blocks.append(
+                            f"--- {merged_lbl}\n+++ final/{s['id']}{lineage_tag}\n# Merged verbatim (no textual delta)"
+                        )
+                    else:
+                        d_sec = _word_or_unified_diff_bytes(comp_bytes, sp, merged_lbl, f"final/{s['id']}{lineage_tag}")
+                        if d_sec.strip():
+                            sec_diff_blocks.append(d_sec.rstrip())
+                elif s.get("is_new") or bp is None or not bp.is_file():
+                    if split_from:
+                        from_hdr = f"--- baseline/{split_from} (split)"
+                        to_hdr = f"+++ final/{s['id']}{lineage_tag}"
+                    else:
+                        from_hdr = "--- /dev/null"
+                        to_hdr = f"+++ final/{s['id']} (NEW){lineage_tag}"
+                    sec_diff_blocks.append(
+                        f"{from_hdr}\n{to_hdr}\n"
+                        + "\n".join(f"+{ln}" for ln in ps.read_utf8_exact(sp, errors="replace").splitlines())
+                    )
                 elif bp.read_bytes() != sp.read_bytes():
-                    d_sec = _word_or_unified_diff(bp, sp, f"baseline/{s['id']}", f"final/{s['id']}")
+                    d_sec = _word_or_unified_diff(bp, sp, f"baseline/{s['id']}", f"final/{s['id']}{lineage_tag}")
                     if d_sec.strip():
                         sec_diff_blocks.append(d_sec.rstrip())
             if sec_diff_blocks:
@@ -677,7 +864,8 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         if not sec_p.is_file():
             continue
         b_rel = sec.get("baseline_section_file")
-        if not sec.get("is_new") and b_rel and (run_dir / b_rel).is_file():
+        is_merged = bool(sec.get("merged_from") or sec.get("merged_from_files"))
+        if not sec.get("is_new") and not is_merged and b_rel and (run_dir / b_rel).is_file():
             if (run_dir / b_rel).read_bytes() == sec_p.read_bytes():
                 unchanged_cnt += 1
                 continue
