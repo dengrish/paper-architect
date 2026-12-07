@@ -485,7 +485,7 @@ def strip_non_prose(text: str) -> str:
 
 
 def _clean_heading_text(raw: str) -> str:
-    return re.sub(r"[*_`]+", "", raw).strip()
+    return re.sub(r"[*_`]+", "", re.sub(r"[ \t]+#+[ \t]*$", "", raw)).strip()
 
 
 def _fence_toggle(s: str, fence_char: str | None) -> tuple[bool, str | None]:
@@ -512,8 +512,19 @@ def _fence_toggle(s: str, fence_char: str | None) -> tuple[bool, str | None]:
     return (False, fence_char)
 
 
-_H3_METHODS_EXACT_RE = re.compile(
-    r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:online\s+|star\s*[★*]?\s*|materials\s+and\s+|experimental\s+)?methods(?:\s*[:(\[—–\-]|$)",
+_EXACT_NON_BODY_SECTION_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?"
+    r"(?:"
+    r"(?:online\s+|star\s*[★*]?\s*|materials\s+and\s+|experimental\s+)?methods"
+    r"|(?:main\s+|extended\s+data\s+|supplementary\s+|supporting\s+)?(?:figure\s+legends?|figures?|tables?)"
+    r"|extended\s+data"
+    r"|supplementary\s+(?:information|materials?|methods?|notes?|tables?|figures?)"
+    r"|references|bibliography"
+    r"|acknowledg(?:e)?ments?|author\s+contributions?|competing\s+interests?|conflict(?:s)?\s+of\s+interest"
+    r"|(?:data|code|software|materials|resource)(?:(?:,\s*and\s+|,\s*|\s+and\s+)(?:data|code|software|materials|resource))*\s+availability"
+    r"|reporting\s+summary|funding"
+    r"|(?:inclusion\s+and\s+)?ethics(?:\s+(?:statement|declarations?))?"
+    r")$",
     re.IGNORECASE,
 )
 
@@ -530,12 +541,11 @@ def _update_skip_level(ln: str, skip_level: int | None, skip_heading_re: re.Patt
     matched_non_body = False
     if lvl == 2 and skip_heading_re.match(sec):
         matched_non_body = True
-    elif lvl == 3 and skip_heading_re.match(sec):
-        # Do not skip Results subsections like `### Methods comparison of classifiers` as non-body Methods.
-        if re.match(r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:online\s+|star\s*[★*]?\s*|materials\s+and\s+|experimental\s+)?methods\b", sec, re.IGNORECASE):
-            matched_non_body = bool(_H3_METHODS_EXACT_RE.match(sec))
-        else:
-            matched_non_body = True
+    elif lvl in (1, 3) and skip_heading_re.match(sec) and _EXACT_NON_BODY_SECTION_RE.match(sec):
+        # At H1 (Pandoc/Quarto drafts) and H3 (avoiding Results/Discussion prose subsections like
+        # `### Methods comparison`, `### Ethics considerations`, `### Data availability bottlenecks`),
+        # skip only exact standalone section titles.
+        matched_non_body = True
     elif lvl == 1 and REFERENCES_HEADING_RE.match(sec):
         matched_non_body = True
     if matched_non_body:
@@ -914,11 +924,12 @@ _DISPLAY_HEADING_RE = re.compile(
 
 def _count_inline_numbers(s: str) -> int:
     """Count inline numeric tokens (plus non-structural `{{key}}` metric placeholders on templated drafts)."""
-    plain = _mask_inline_code(s, " ")
+    plain_tpl = _strip_code_and_latex_braces_for_templates(s, strip_yaml_and_fences=False)
     tpl_vals = sum(
-        1 for m in TEMPLATE_TOKEN_RE.finditer(plain)
+        1 for m in TEMPLATE_TOKEN_RE.finditer(plain_tpl)
         if not _STRUCTURAL_TEMPLATE_TOKEN_RE.match(m.group(0))
     )
+    plain = _mask_inline_code(s, " ")
     if tpl_vals:
         plain = TEMPLATE_TOKEN_RE.sub(" ", plain)
     plain = _HTML_TEN_SUP_RE.sub(r"10^\1", plain)
@@ -1624,8 +1635,9 @@ def _extract_leading_xrefs(lead: str, require_delim: bool = False) -> set[str]:
             )
             is_cont = bool(
                 re.match(
-                    r"^(?:\*{1,3}|_{1,3})?\s*(?:,\s*and|\band|,|;)\s+(?:\*{1,3}|_{1,3})?(?:Supplementary|Supporting|Supp\.?|Table|Fig\.?|Figure|Note)\b",
+                    r"^(?:\*{1,3}|_{1,3})?\s*(?:,\s*and|\band|,|;)\s+(?:\*{1,3}|_{1,3})?(?:Extended(?:\s+Data)?|ED|Supplementary|Supporting|Supp\.?|Table|Fig\.?|Figure|Note)\b",
                     after,
+                    re.IGNORECASE,
                 )
             )
             if not (is_term or is_cont):
@@ -1646,11 +1658,17 @@ def _extract_leading_xrefs(lead: str, require_delim: bool = False) -> set[str]:
 
 
 def _normalize_supp_def_lead(lead: str) -> str:
-    """Normalize uppercase or Supporting-prefix Supplement definition lead-ins (incl. `TABLE S1` / `FIGURE S1`)."""
+    """Normalize uppercase or Supporting/Extended-Data definition lead-ins (incl. `TABLE S1`, `EXTENDED DATA FIG. 1`)."""
     s = re.sub(
         r"^(?:Supplementary|Supporting|Supp\.?)\s+(Notes?|Tables?|Figs?\.?|Figures?)\b",
         lambda m: f"Supplementary {m.group(1).capitalize()}",
         lead,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"^Extended\s+Data\s+(Tables?|Figs?\.?|Figures?)\b",
+        lambda m: f"Extended Data {m.group(1).capitalize()}",
+        s,
         flags=re.IGNORECASE,
     )
     return re.sub(
@@ -1720,6 +1738,7 @@ def find_missing_supp_targets(
     require_figs: bool = False,
     require_ed_figs: bool = False,
     require_ed_tables: bool = False,
+    draft_defined: set[str] | None = None,
 ) -> list[str]:
     if supp_text is None:
         return []
@@ -1727,6 +1746,7 @@ def find_missing_supp_targets(
     supp_has_figs = require_figs or any(lbl.startswith("Supplementary Fig.") for lbl in defined)
     supp_has_ed_figs = require_ed_figs or any(lbl.startswith("Extended Data Fig.") for lbl in defined)
     supp_has_ed_tables = require_ed_tables or any(lbl.startswith("Extended Data Table") for lbl in defined)
+    all_defined = defined | (draft_defined or set())
     missing = []
     for lbl in sorted(bases):
         is_supp_target = (
@@ -1736,7 +1756,7 @@ def find_missing_supp_targets(
             or (supp_has_ed_figs and lbl.startswith("Extended Data Fig."))
             or (supp_has_ed_tables and lbl.startswith("Extended Data Table"))
         )
-        if is_supp_target and lbl not in defined:
+        if is_supp_target and lbl not in all_defined:
             missing.append(lbl)
     return missing
 
@@ -1907,14 +1927,16 @@ def check_xrefs(
             else:
                 still_dropped.append(x)
         dropped_bases = still_dropped
+    old_draft_defined = _extract_defined_supp_targets(old_text) if supp_text is not None else set()
+    new_draft_defined = _extract_defined_supp_targets(new_text) if supp_text is not None else set()
     if old_supp_is_new:
-        old_missing = find_missing_supp_targets(old_bases, supp_text)
+        old_missing = find_missing_supp_targets(old_bases, supp_text, draft_defined=old_draft_defined)
         old_had_figs = False
         old_had_ed_figs = False
         old_had_ed_tables = False
     else:
         old_supp_ref = old_supp_text if old_supp_text is not None else supp_text
-        old_missing = find_missing_supp_targets(old_bases, old_supp_ref)
+        old_missing = find_missing_supp_targets(old_bases, old_supp_ref, draft_defined=old_draft_defined)
         old_def = _extract_defined_supp_targets_from_source(old_supp_ref) if old_supp_ref is not None else set()
         old_had_figs = any(lbl.startswith("Supplementary Fig.") for lbl in old_def)
         old_had_ed_figs = any(lbl.startswith("Extended Data Fig.") for lbl in old_def)
@@ -1925,6 +1947,7 @@ def check_xrefs(
         require_figs=old_had_figs,
         require_ed_figs=old_had_ed_figs,
         require_ed_tables=old_had_ed_tables,
+        draft_defined=new_draft_defined,
     )
     old_ooo_xrefs = find_out_of_order_xrefs(old_text)
     new_ooo_xrefs = find_out_of_order_xrefs(new_text)
@@ -2049,7 +2072,11 @@ def acr_usage_variants(acr: str) -> list[str]:
     return out
 
 
-_HTML_ANY_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9]*(?:\s+[^>\n]*)?/?>")
+_HTML_ANY_TAG_RE = re.compile(
+    r"</?(?:a|abbr|b|blockquote|br|caption|cite|code|col|colgroup|dd|del|details|div|dl|dt|em|figcaption|figure|font|h[1-6]|hr|i|img|ins|kbd|li|mark|ol|p|pre|q|s|samp|section|small|span|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|tt|u|ul|var)"
+    r"(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\"'=<>`\n]+))?)*\s*/?>",
+    re.IGNORECASE,
+)
 _HTML_ENTITY_RE = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,12}|#\d{1,6}|#x[0-9A-Fa-f]{1,6});")
 _AUTHOR_ADVISORY_RE = re.compile(r"\[AUTHOR\s+ADVISORY(?:[^\[\]]|\[[^\[\]]*\])*\]")
 
@@ -2186,16 +2213,62 @@ def extract_one_off_acronyms(text: str, defs: dict[str, int] | None = None) -> l
     return one_offs
 
 
-_LATEX_DOUBLE_BRACE_RE = re.compile(
-    r"(?:\\[A-Za-z]+(?:\[[^\]\n]*\])?|[_^])\s*\{\{[^{}\n]*\}\}"
+# Inside math spans ONLY: strip unspaced LaTeX macro double-brace args (`\hat{{y}}`, `\frac{{a}}{{b}}`, `\frac{1}{{n}}`, `\mathrm{{kg}}`)
+# and 1-char / signed-int sub/superscripts (`x_{{i}}`, `10^{{-5}}`) while preserving spaced binary-op placeholders (`\approx {{val}}`,
+# `\le {{p_cut}}`, `\pm {{sd}}`) and multi-char script placeholders (`10^{{exp}}`, `n_{{cohort}}`).
+_LATEX_MATH_CMD_BRACE_RE = re.compile(
+    r"\\[A-Za-z]+(?:\[[^\]\n]*\])?(?:\{\{[^{}\n]*\}\}|\{[^{}\n]*\})+"
+)
+_LATEX_MATH_SCRIPT_BRACE_RE = re.compile(
+    r"[_^]\{\{(?:[A-Za-z]|[-+]?\d+)\}\}"
 )
 
 
+def _strip_code_and_latex_braces_for_templates(text: str, strip_yaml_and_fences: bool = True) -> str:
+    """Mask fenced/inline code outside math and strip LaTeX double-brace syntax inside `$...$`/`$$...$$` math."""
+    cleaned = CODE_FENCE_RE.sub(" ", strip_yaml_frontmatter(text)) if strip_yaml_and_fences else text
+    code_spans = _inline_code_spans(cleaned)
+
+    def _in_earlier_code(pos: int) -> bool:
+        return any(cs < pos < ce for cs, ce in code_spans)
+
+    math_spans: list[tuple[int, int]] = []
+    for dm in _DISPLAY_MATH_SPAN_RE.finditer(cleaned):
+        if not _in_earlier_code(dm.start()):
+            math_spans.append((dm.start(), dm.end()))
+    for st, en, kind in _scan_inline_dollar_spans(cleaned):
+        if kind == "math" and not _in_earlier_code(st) and not any(ms <= st < me for ms, me in math_spans):
+            math_spans.append((st, en))
+    math_spans.sort()
+
+    # Keep only inline-code spans that do not start inside a math span (preserving `$\text{``a''} = {{val}} \text{``b''}$`).
+    eff_code = [(cs, ce) for cs, ce in code_spans if not any(ms <= cs < me for ms, me in math_spans)]
+    events: list[tuple[int, int, str]] = (
+        [(cs, ce, "code") for cs, ce in eff_code]
+        + [(ms, me, "math") for ms, me in math_spans]
+    )
+    events.sort()
+
+    out: list[str] = []
+    pos = 0
+    for st, en, kind in events:
+        if st < pos:
+            continue
+        out.append(cleaned[pos:st])
+        if kind == "code":
+            out.append(" " * (en - st))
+        else:
+            seg = _LATEX_MATH_CMD_BRACE_RE.sub(" ", cleaned[st:en])
+            seg = _LATEX_MATH_SCRIPT_BRACE_RE.sub(" ", seg)
+            out.append(seg)
+        pos = en
+    out.append(cleaned[pos:])
+    return "".join(out)
+
+
 def extract_template_tokens(text: str) -> Counter[str]:
-    """Extract all `{{placeholder}}` template tokens outside YAML, HTML comments, and fenced/inline code (keeping math-embedded placeholders like `$n = {{n_total}}$` while ignoring LaTeX `\\hat{{y}}`)."""
-    cleaned = CODE_FENCE_RE.sub(" ", strip_yaml_frontmatter(text))
-    cleaned = _mask_inline_code(cleaned, " ")
-    cleaned = _LATEX_DOUBLE_BRACE_RE.sub(" ", cleaned)
+    """Extract all `{{placeholder}}` template tokens outside YAML, HTML comments, and fenced/inline code (keeping math-embedded placeholders like `$n = {{n_total}}$` while ignoring LaTeX `\\hat{{y}}` / `\\frac{{a}}{{b}}`)."""
+    cleaned = _strip_code_and_latex_braces_for_templates(text, strip_yaml_and_fences=True)
     return Counter(m.group(0) for m in TEMPLATE_TOKEN_RE.finditer(cleaned))
 
 
@@ -2252,8 +2325,9 @@ def check_template_tokens(
         old_draft_struct = {t for t in old_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
         new_draft_struct = {t for t in new_draft if _STRUCTURAL_TEMPLATE_TOKEN_RE.match(t)}
         dropped = sorted(dropped_set | (old_draft_struct - new_draft_struct))
+        dropped_all_set = set(dropped)
         for tok in sorted(old_all.keys()):
-            if tok in dropped_set:
+            if tok in dropped_all_set:
                 continue
             if new_all[tok] < old_all[tok]:
                 arch_gain = max(0, arch_toks[tok] - old_arch_toks[tok])
@@ -2266,10 +2340,15 @@ def check_template_tokens(
                     })
 
     allowed_old = set(old_all.keys()) | set(old_arch_toks.keys())
-    novel = sorted((set(new_all.keys()) | set(arch_toks.keys())) - allowed_old) if allowed_old else []
+    novel = sorted((set(new_all.keys()) | set(arch_toks.keys())) - allowed_old)
 
-    archived_in_cut = [t for t in dropped if t in arch_toks]
-    dropped = [t for t in dropped if t not in arch_toks]
+    def _is_newly_archived(tok: str) -> bool:
+        if old_archive_files is None:
+            return tok in arch_toks
+        return arch_toks[tok] > old_arch_toks[tok]
+
+    archived_in_cut = [t for t in dropped if _is_newly_archived(t)]
+    dropped = [t for t in dropped if not _is_newly_archived(t)]
 
     return {
         "has_template_tokens": bool(old_all or new_all or arch_toks),
@@ -3074,10 +3153,16 @@ def check_hygiene(
     old_density = density if is_preflight else compute_density(old_text, ignore_leading_h3_non_body=ignore_leading_h3_non_body)
 
     new_no_yaml = strip_yaml_frontmatter(new_text)
-    prose_only = BARE_URL_RE.sub(
-        " ",
-        _mask_inline_code(_HTML_ANY_TAG_RE.sub(" ", strip_non_prose(strip_references_section(new_no_yaml))), " "),
-    )
+    base_prose = strip_non_prose(strip_references_section(new_no_yaml))
+    cm_spans = _code_and_math_spans(base_prose)
+    if cm_spans:
+        buf = list(base_prose)
+        for cs, ce in cm_spans:
+            for k in range(cs, ce):
+                if buf[k] != "\n":
+                    buf[k] = " "
+        base_prose = "".join(buf)
+    prose_only = BARE_URL_RE.sub(" ", _HTML_ANY_TAG_RE.sub(" ", base_prose))
     mixed_spelling = []
     for uk_forms, us_forms in UK_US_FAMILIES:
         uk_hits = [(w, count_prose_spelling(w, prose_only)) for w in uk_forms]
@@ -3228,15 +3313,33 @@ def main() -> int:
         ap.error("--old is required unless --preflight or --section-check is set")
 
     def _unique_file_labels(paths: list[str]) -> list[str]:
-        raw_names = [Path(p).name if not p.startswith("git:") else p.split(":", 2)[-1] for p in paths]
-        counts = Counter(raw_names)
-        labels: list[str] = []
-        for p, nm in zip(paths, raw_names):
-            if counts[nm] > 1 and not p.startswith("git:"):
-                parent_nm = Path(p).parent.name
-                labels.append(f"{parent_nm}/{nm}" if parent_nm else p)
+        parts_list: list[tuple[bool, tuple[str, ...], str]] = []
+        for p in paths:
+            if p.startswith("git:"):
+                git_parts = p.split(":", 2)
+                rev = git_parts[1] if len(git_parts) > 1 else ""
+                gpath = git_parts[2] if len(git_parts) > 2 else p
+                parts_list.append((True, Path(gpath).parts or (gpath,), rev))
             else:
-                labels.append(nm)
+                parts_list.append((False, Path(p).parts or (p,), ""))
+        depths = [1] * len(paths)
+        labels = [pts[-1] for _, pts, _ in parts_list]
+        for _ in range(12):
+            counts = Counter(labels)
+            if all(c == 1 for c in counts.values()):
+                break
+            progressed = False
+            for i, (is_git, pts, rev) in enumerate(parts_list):
+                if counts[labels[i]] > 1:
+                    if depths[i] < len(pts):
+                        depths[i] += 1
+                        labels[i] = "/".join(pts[-depths[i]:])
+                        progressed = True
+                    elif is_git and rev and not labels[i].startswith(f"{rev}:"):
+                        labels[i] = f"{rev}:{labels[i]}"
+                        progressed = True
+            if not progressed:
+                break
         return labels
 
     new_text = load_text(args.new)

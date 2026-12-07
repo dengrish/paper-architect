@@ -78,7 +78,7 @@ UNIT_SUFFIX_RE = re.compile(
     rf"|[munpfµ]?mol|[kcdmunpfµ][gLlmMsV]|[kMGT]B|[gLmMsVhK]|[xkMB])(?:/{_DENOM_UNIT})?)$"
 )
 
-LATEX_CITE_RE = re.compile(r"\\cite[a-z]*\{[^}]*\}")
+LATEX_CITE_RE = re.compile(r"\\cite[a-z]*(?:\[[^\]\n]*\]){0,2}\{[^}]*\}")
 CODE_FENCE_RE = ci.CODE_FENCE_RE
 MD_LINK_TARGET_RE = ci.MD_LINK_TEXT_RE
 _ANY_MD_REF_DEF_RE = re.compile(
@@ -170,7 +170,7 @@ _HYPHEN_SAFE_UNIT_ALT = rf"(?:{_HYPHEN_SAFE_SIMPLE_UNIT}(?:/{_DENOM_UNIT})?|{_SI
 _SCI_EXP_TAIL = rf"(?:\s*[×xX]\s*10\^[-+]?\d+{_UNIT_ALT}?|[eE][-+]?\d+{_UNIT_ALT}?)"
 _RANGE_OR_PM_SCI_EXP_RE = re.compile(
     rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)"
-    rf"((?:[-+])?{_UNSIGNED_NUM})\s*([–\-]|±|\bto\b)\s*({_UNSIGNED_NUM})({_SCI_EXP_TAIL})"
+    rf"((?:[-+])?{_UNSIGNED_NUM})\s*(?:([–]|\bto\b)\s*((?:[-+])?{_UNSIGNED_NUM})|([-±])\s*({_UNSIGNED_NUM}))({_SCI_EXP_TAIL})"
     r"(?!(?:[A-Za-z0-9µ]|\.\d|\^[-+]?\d|_{1,2}[A-Za-z0-9]))"
 )
 _PM_FOLD_RE = re.compile(
@@ -181,40 +181,66 @@ _PM_UNIT_RE = re.compile(
     rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*±\s*({_SCI_NUM_UNSIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _RANGE_FOLD_ENDASH_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*(?:–|\bto\b)\s*({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
+    re.IGNORECASE,
+)
+_RANGE_FOLD_TO_RE = re.compile(
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s+\bto\b\s+({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _RANGE_FOLD_HYPHEN_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})-fold(?![A-Za-z0-9]|_{{1,2}}[A-Za-z0-9]|-[A-Za-z])",
     re.IGNORECASE,
 )
 _RANGE_UNIT_ENDASH_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{1,2}[A-Za-z0-9]))"
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s*–\s*({_SCI_NUM_SIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _RANGE_UNIT_TO_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s+\bto\b\s+({_SCI_NUM_SIGNED})({_HYPHEN_SAFE_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})\s+\bto\b\s+({_SCI_NUM_SIGNED})({_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _RANGE_UNIT_HYPHEN_RE = re.compile(
-    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})({_HYPHEN_SAFE_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{1,2}[A-Za-z0-9]))"
+    rf"(?<![A-Za-z0-9.\^])(?<![\^eE][-+])(?<![A-Za-z0-9]_)(?<![A-Za-z0-9]__)({_SCI_NUM_SIGNED})-({_SCI_NUM_SIGNED})({_HYPHEN_SAFE_UNIT_ALT})(?!(?:\s*10\^|\d|[A-Za-z0-9µ]|\.\d|_{{1,2}}[A-Za-z0-9]))"
 )
 _HYPHEN_ID_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
+_NON_RANGE_TO_PREFIX_RE = re.compile(
+    r"(?:\b(?:compar(?:e|ed|ing)|map(?:ped|ping)?|align(?:ed|ing)?|appl(?:y|ied|ying)|assign(?:ed|ing)?|match(?:ed|ing)?|link(?:ed|ing)?|add(?:ed|ing)?|relat(?:e|ed|ive)|ratios?\s+of|versus)\s+)$",
+    re.IGNORECASE,
+)
 
 
 def _propagate_range_units(text: str) -> str:
     """Propagate shared trailing exponents (`× 10^-5`), `-fold`, or attached units (`%`, `×`, `kb`) across ranges & `±`."""
+    def _has_non_range_to_prefix(m: re.Match) -> bool:
+        return bool(_NON_RANGE_TO_PREFIX_RE.search(m.string[max(0, m.start() - 32):m.start()]))
+
     def _sub_sci_exp(m: re.Match) -> str:
         if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]):
             return m.group(0)
-        sep = " ± " if m.group(2) == "±" else " "
-        return f"{m.group(1)}{m.group(4)}{sep}{m.group(3)}{m.group(4)}"
+        sep_raw = m.group(2) or m.group(4)
+        rhs = m.group(3) if m.group(2) is not None else m.group(5)
+        tail = m.group(6)
+        if sep_raw == "to" and _has_non_range_to_prefix(m):
+            return m.group(0)
+        sep = " ± " if sep_raw == "±" else " "
+        return f"{m.group(1)}{tail}{sep}{rhs}{tail}"
 
     def _sub_fold(m: re.Match) -> str:
         if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]):
             return m.group(0)
         return f"{m.group(1)}× {m.group(2)}×"
 
+    def _sub_fold_to(m: re.Match) -> str:
+        if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]) or _has_non_range_to_prefix(m):
+            return m.group(0)
+        return f"{m.group(1)}× {m.group(2)}×"
+
     def _sub_unit(m: re.Match) -> str:
         if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]):
+            return m.group(0)
+        return f"{m.group(1)}{m.group(3)} {m.group(2)}{m.group(3)}"
+
+    def _sub_unit_to(m: re.Match) -> str:
+        if _HYPHEN_ID_PREFIX_RE.search(m.string[max(0, m.start() - 2):m.start()]) or _has_non_range_to_prefix(m):
             return m.group(0)
         return f"{m.group(1)}{m.group(3)} {m.group(2)}{m.group(3)}"
 
@@ -229,9 +255,10 @@ def _propagate_range_units(text: str) -> str:
     t = _PM_FOLD_RE.sub(_sub_fold, t)
     t = _PM_UNIT_RE.sub(_sub_unit, t)
     t = _RANGE_FOLD_ENDASH_RE.sub(_sub_fold, t)
+    t = _RANGE_FOLD_TO_RE.sub(_sub_fold_to, t)
     t = _RANGE_FOLD_HYPHEN_RE.sub(_sub_fold, t)
     t = _RANGE_UNIT_ENDASH_RE.sub(_sub_unit, t)
-    t = _RANGE_UNIT_TO_RE.sub(_sub_unit, t)
+    t = _RANGE_UNIT_TO_RE.sub(_sub_unit_to, t)
     t = _RANGE_UNIT_HYPHEN_RE.sub(_sub_unit, t)
     return t
 
@@ -266,9 +293,9 @@ def preprocess_for_numbers(text: str) -> str:
     t = SYMBOL_SUP_ASCII_RE.sub("", t)
     t = LATEX_TEN_EXP_RE.sub(r"10^\1", t)
     t = TEN_UNICODE_EXP_RE.sub(lambda m: "10^" + m.group(1).translate(SUP_EXP_TRANS), t)
-    # Keep `%`, `×`, and `-fold` attached to numerals when placed immediately outside closing math/emphasis/code
-    # (`$45.2$%`, `**45.2**%`, `` `17.1`-fold ``, `**3.4**-fold`, `` `17.1`× ``, `` `45.2`% ``, `$10–20$%`, `*10*–*20*%`)
-    t = re.sub(r"(?<=\d)(\$|\*{1,3}|_{1,3}|`|</(?:b|strong|i|em|code)>)(%|×)", r"\2\1", t)
+    # Keep `%`, `×`, and `-fold` attached to numerals when placed immediately outside closing math/emphasis/code/LaTeX braces
+    # (`$45.2$%`, `**45.2**%`, `\textbf{45.2}\%`, `` `17.1`-fold ``, `**3.4**-fold`, `` `17.1`× ``, `` `45.2`% ``, `$10–20$%`, `*10*–*20*%`)
+    t = re.sub(r"(?<=\d)(\$|\*{1,3}|_{1,3}|`|</(?:b|strong|i|em|code)>|\})(%|×)", r"\2\1", t)
     t = re.sub(
         r"(?<=\d)(\$|\*{1,3}|_{1,3}|`|</(?:b|strong|i|em|code)>)-fold(?![A-Za-z0-9]|_{1,2}[A-Za-z0-9]|-[A-Za-z])",
         r"-fold\1",
@@ -739,9 +766,41 @@ def main() -> int:
     removed_exact = sorted(set(old_nums) - set(new_nums))
     equivalent_in_new = []
     sigfig_changes = []
+    old_by_rk: dict[str, list[str]] = {}
+    for ot in old_nums:
+        old_by_rk.setdefault(relaxed_key(ot), []).append(ot)
     new_by_rk: dict[str, list[str]] = {}
     for nt in new_nums:
         new_by_rk.setdefault(relaxed_key(nt), []).append(nt)
+    # Catch BOTH full (`0.50 -> 0.5`) and partial (`2x 0.50 -> 1x 0.50 + 1x 0.5`) significant-figure shifts
+    for rk in sorted(set(old_by_rk) & set(new_by_rk)):
+        old_psigs: Counter[tuple[int, int]] = Counter()
+        old_psig_toks: dict[tuple[int, int], list[str]] = {}
+        for ot in old_by_rk[rk]:
+            psig = _precision_sig(ot)
+            if psig is not None:
+                old_psigs[psig] += len(old_nums[ot])
+                old_psig_toks.setdefault(psig, []).append(ot)
+        new_psigs: Counter[tuple[int, int]] = Counter()
+        new_psig_toks: dict[tuple[int, int], list[str]] = {}
+        for nt in new_by_rk[rk]:
+            psig = _precision_sig(nt)
+            if psig is not None:
+                new_psigs[psig] += len(new_nums[nt])
+                new_psig_toks.setdefault(psig, []).append(nt)
+        dec_psigs = [ps for ps, cnt in old_psigs.items() if cnt > new_psigs.get(ps, 0)]
+        inc_psigs = [ps for ps, cnt in new_psigs.items() if cnt > old_psigs.get(ps, 0)]
+        if dec_psigs and inc_psigs:
+            inc_toks = sorted({nt for ps in inc_psigs for nt in new_psig_toks[ps]})
+            for ps in sorted(dec_psigs):
+                rep_tok = sorted(old_psig_toks[ps])[0]
+                sigfig_changes.append({
+                    "old_token": rep_tok,
+                    "new_tokens": inc_toks,
+                    "old_count": old_psigs[ps],
+                    "new_count": new_psigs.get(ps, 0),
+                    "context": old_nums[rep_tok][0],
+                })
     archived_in_supp = []
     archived_in_supp_details = []
     archived_in_supp_rounded = []
@@ -753,14 +812,6 @@ def main() -> int:
         rk = relaxed_key(tok)
         if rk in new_relaxed:
             equivalent_in_new.append(tok)
-            old_psig = _precision_sig(tok)
-            matched_new = sorted(new_by_rk.get(rk, ()))
-            if old_psig is not None and matched_new and not any(_precision_sig(nt) == old_psig for nt in matched_new):
-                sigfig_changes.append({
-                    "old_token": tok,
-                    "new_tokens": matched_new,
-                    "context": old_nums[tok][0],
-                })
         elif tok in supp_nums or rk in supp_relaxed:
             archived_in_supp.append(tok)
             s_delta = (supp_rk_counts[rk] - old_supp_rk_counts[rk]) if old_supp_rk_counts is not None else None

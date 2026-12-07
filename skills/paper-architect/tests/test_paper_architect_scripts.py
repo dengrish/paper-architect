@@ -1770,6 +1770,122 @@ class TestAuditAndIntegrity(_BasePaperArchitectTest):
         }
         self.assertEqual(supp_files_seen, {"part1/SI.md", "part2/SI.md"})
 
+        # 6. Second paper-polish audit regressions:
+        #    (a) Math-embedded binary-op / script / italic / quoted placeholders extracted while `\frac{{a}}{{b}}` & `\hat{{y}}` stripped
+        tok_mix = ci.extract_template_tokens(
+            "# T\n\n## Results\n\n"
+            "Prose _{{n_total}}_ and `{{code_ignore}}` and `$x {{in_code}}$`. "
+            "Math $x \\approx {{val}}$, $P \\le {{p_cut}}$, $4.2 \\pm {{sd}}$, $2 \\times {{fold}}$, "
+            "$10^{{exp}}$, $n_{{cohort}}$, $\\text{``a''} = {{qval}} \\text{``b''}$, "
+            "$\\frac{{a}}{{b}}$, $\\frac{1}{{n}}$, $\\hat{{y}}$, $x_{{i}}$, $10^{{-5}}$.\n"
+        )
+        self.assertEqual(
+            set(tok_mix.keys()),
+            {"{{n_total}}", "{{val}}", "{{p_cut}}", "{{sd}}", "{{fold}}", "{{exp}}", "{{cohort}}", "{{qval}}"},
+        )
+        self.assertEqual(ci._count_inline_numbers("Model $\\hat{{y}}$ achieved 84.2%."), 1)
+
+        #    (b) Fabricated `{{typo}}` on previously non-templated draft caught; pre-existing `--old-archive` cannot mask draft drop;
+        #        structural macro drop NOT double-reported in partial_dropped_tokens
+        fab_tpl = ci.check_template_tokens("# T\n\nPlain text.\n", "# T\n\nPlain text {{typo}}.\n")
+        self.assertEqual(fab_tpl["novel_tokens"], ["{{typo}}"])
+        pre_arch = ci.check_template_tokens(
+            "# T\n\nValue {{m}}.\n", "# T\n\nValue gone.\n",
+            old_archive_files=[("CUT.md", "# Cut\n\nOld {{m}}.\n")],
+            archive_files=[("CUT.md", "# Cut\n\nOld {{m}}.\n")],
+        )
+        self.assertEqual(pre_arch["dropped_tokens"], ["{{m}}"])
+        self.assertEqual(pre_arch["archived_in_cut"], [])
+        no_dbl = ci.check_template_tokens(
+            "# T\n\n{{fig:1}}\n", "# T\n\nRemoved.\n",
+            old_supp_files=[("S.md", "{{fig:1}}\n")],
+            supp_files=[("S.md", "{{fig:1}}\n")],
+        )
+        self.assertIn("{{fig:1}}", no_dbl["dropped_tokens"])
+        self.assertEqual(no_dbl["partial_dropped_tokens"], [])
+
+        #    (c) audit_numbers.py: unescaped _{1,2} fixed, partial sig-fig shift caught, non-range `to` prose preserved,
+        #        `10–20k` <-> `10 to 20k`, negative sci-range `from -1.2 to -0.5 × 10^-3`, `\cite[p. 12]{k}` & `\textbf{45.2}\%`
+        import audit_numbers as an
+        for rx in (an._RANGE_FOLD_ENDASH_RE, an._RANGE_FOLD_HYPHEN_RE, an._RANGE_UNIT_ENDASH_RE, an._RANGE_UNIT_HYPHEN_RE):
+            self.assertNotIn("_(1, 2)", rx.pattern)
+        toks_id = set(an.extract_numbers_with_context("Id 10–20%_foo and 2–5-fold_change and 10–20kb_bar.").keys())
+        self.assertFalse(toks_id & {"10%", "20%", "2x", "5x", "10kb", "20kb"}, msg=f"Unexpected unit propagation: {toks_id}")
+        self.assertEqual(
+            sorted(an.extract_numbers_with_context("We compared 10 to 20% and applied 2 to 5-fold CV.").keys()),
+            ["10", "2", "20%", "5x"],
+        )
+        self.assertEqual(
+            sorted(an.extract_numbers_with_context("From 10 to 20k and 2 to 5h and from -1.2 to -0.5 × 10^-3.").keys()),
+            ["-0.5e-3", "-1.2e-3", "10k", "20k", "2h", "5h"],
+        )
+        self.assertEqual(
+            sorted(an.extract_numbers_with_context(r"See \cite[p. 12]{jones2021} with \textbf{45.2}\% accuracy.").keys()),
+            ["45.2%"],
+        )
+        psf_old = self.tmp / "psf_old.md"
+        psf_new = self.tmp / "psf_new.md"
+        psf_old.write_text("# T\n\n## Results\n\nAbstract 0.50 and Results 0.50.\n", encoding="utf-8")
+        psf_new.write_text("# T\n\n## Results\n\nAbstract 0.50 and Results 0.5.\n", encoding="utf-8")
+        self.run_fail(
+            PA_SCRIPTS / "audit_numbers.py", "--strict-no-add", "--json", "--old", str(psf_old), "--new", str(psf_new),
+            expect_in="sigfig_changes",
+        )
+
+        #    (d) `_HTML_ANY_TAG_RE` does not swallow `<y + 1 ... a>` inequalities in spelling or acronym checks
+        ineq_txt = (
+            "# T\n\n## Results\n\n"
+            "The `x<y + 1` check sets color while `a>b` sets colour. "
+            "For $x<n + 1$ we saw color, and for $y>0$ colour. "
+            "For k<n samples, ZXYWV was observed when m>0.\n"
+        )
+        hyg_ineq = ci.check_hygiene(ineq_txt, ineq_txt)
+        self.assertTrue(hyg_ineq["mixed_uk_us_spelling"])
+        self.assertEqual([x["acronym"] for x in ci.extract_undefined_acronyms(ineq_txt, {})], ["ZXYWV"])
+
+        #    (e) H3 prose headings (`### Methods-based`, `### Ethics considerations`, `### Data availability bottlenecks`) stay in body;
+        #        exact `# Methods` and `### Methods ###` skipped
+        h3_txt = (
+            "# Study\n\n## Results\n\n"
+            "### Methods-based comparison\n\nBody one—dash.\n\n"
+            "### Ethics considerations\n\nBody two—dash.\n\n"
+            "### Data availability bottlenecks limit generalization\n\nBody three—dash.\n\n"
+            "### Methods ###\n\nSkipped H3—dash.\n"
+        )
+        self.assertEqual(ci.count_em_dashes_prose(h3_txt, body_only=True)[0], 3)
+        h1_txt = "# Methods for phage analysis\n\nTitle body—dash.\n\n# Methods\n\nSkipped H1—dash.\n"
+        self.assertEqual(ci.count_em_dashes_prose(h1_txt, body_only=True)[0], 1)
+
+        #    (f) Split draft+supp Extended Data Figs no false positive + uppercase/paired ED definitions + deep same-basename labels
+        ed_split_d = self.tmp / "ed_split_d.md"
+        ed_split_s = self.tmp / "ed_split_s.md"
+        ed_split_d.write_text(
+            "# T\n\n## Results\n\nSee Extended Data Fig. 1 and Extended Data Fig. 2 and Extended Data Table 1.\n\n"
+            "## Extended Data Figure Legends\n\n**Extended Data Fig. 2.** Draft-defined ED fig.\n",
+            encoding="utf-8",
+        )
+        ed_split_s.write_text(
+            "# SI\n\n## EXTENDED DATA FIG. 1 | Supp ED fig\n\nDetails.\n\n"
+            "**Extended Data Fig. 1 and Extended Data Table 1.** Paired summary.\n",
+            encoding="utf-8",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "check_integrity.py",
+            "--old", str(ed_split_d), "--new", str(ed_split_d), "--supp", str(ed_split_s),
+        )
+        deep1 = self.tmp / "a" / "si" / "SI.md"
+        deep2 = self.tmp / "b" / "si" / "SI.md"
+        deep1.parent.mkdir(parents=True)
+        deep2.parent.mkdir(parents=True)
+        deep1.write_text("# SI A\n\nBroken `tick1.\n", encoding="utf-8")
+        deep2.write_text("# SI B\n\nBroken `tick2.\n", encoding="utf-8")
+        r_deep = self.run_ok(
+            PA_SCRIPTS / "check_integrity.py", "--preflight", "--json",
+            "--new", str(ed_split_d), "--supp", str(deep1), "--supp", str(deep2),
+        )
+        deep_files = {x.get("file") for x in json.loads(r_deep.stdout)["supp_integrity"]["markup_unbalanced"]}
+        self.assertEqual(deep_files, {"a/si/SI.md", "b/si/SI.md"})
+
 class TestPassportAndWorkflow(_BasePaperArchitectTest):
     # 8. Reverse Outline, Resumable Material Passport (flock concurrency + resume tampering), and REVISION_DIFF.md export
     def test_reverse_outline_passport_and_revision_diff(self) -> None:
