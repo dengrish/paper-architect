@@ -2,7 +2,7 @@
 
 Supplementary Materials must serve as (1) a **lossless, self-contained, navigable archive** for Rule-2 statistics, sensitivity analyses, ablations, negative-control tables, and derivations relocated from Main Text, and (2) during Phase 1 (`supp-curator`, strictly read-only), a **talent scout** pitching decisive buried validations/controls for `copy_promote` into thin Main-Text Results subsections.
 
-> **Non-Deletion Rule:** Never delete pre-existing Supplement numbers, table rows, or provenance IDs unless explicitly approved at Gate 2 for cut-promotion into Main Text (`promote_to_main`) **or** `cut_to_archive` into non-submitted `CUT_FINDINGS.md` (verified via `audit_numbers.py --strict-architect`).
+> **Non-Deletion & Defect-Scope Rule:** Never delete pre-existing Supplement numbers, table rows, or provenance IDs unless explicitly approved at Gate 2 for cut-promotion into Main Text (`promote_to_main`) **or** `cut_to_archive` into non-submitted `CUT_FINDINGS.md` (verified via `audit_numbers.py --strict-architect`). In `surgical` mode, edit ONLY Supplement blocks covered by Gate-2-approved `D-ID`s (`defect_register.py check-scope`).
 
 ## 1. 6-Class Compartment Roles (Match Active Venue Prefixes in `MASTER_BLUEPRINT.md` §1)
 Never mix naming conventions within one manuscript:

@@ -4,7 +4,7 @@ Used by **`chief-editor`** (Phase 1 Blueprint & Phase 3 coherence) and Wave-2 **
 
 > **Immutability Locks:**
 > - **Main Tables (`07_table*_*.md`) — Data-Cell Immutability Lock:** `editable: false` by default. **Never alter numeric table cells.** Log any issue or discrepancy as `[AUTHOR ADVISORY]`.
-> - **Backmatter (`06_backmatter_*.md`) — Backmatter Lock (Default `editable: true`, `lock_mode: "backmatter_lock"`):** Toggle via `manifest_ops.py set-editable --role backmatter --editable true|false` (or hard-lock upfront via `split_manuscript.py --lock-backmatter`). Fix prose clarity, `>60w` splits, banned punctuation (`—`, ` – `), and UK/US spelling ONLY; **NEVER alter author names, affiliations, grant numbers, URLs, DOIs, accessions, repository paths, or `{{placeholder}}` tokens.** Verify edits with `check_integrity.py --section-check`.
+> - **Backmatter (`06_backmatter_*.md`) — Backmatter Lock (Default `editable: true`, `lock_mode: "backmatter_lock"`):** Toggle via `manifest_ops.py set-editable --role backmatter --editable true|false` (or hard-lock upfront via `split_manuscript.py --lock-backmatter`). Fix named prose-clarity, punctuation, or UK/US spelling defects ONLY (never touch clean backmatter paragraphs to chase soft `>60w` style metrics); **NEVER alter author names, affiliations, grant numbers, URLs, DOIs, accessions, repository paths, or `{{placeholder}}` tokens.** Verify edits with Hard-Invariants-Only `check_integrity.py --section-check`.
 
 ## 1. Main & Extended Data Tables
 1. **Title & caption clarity:** Concise, self-contained title naming cohort/comparison; flag leaked internal run IDs (`model_v3_run01`) or local file paths.

@@ -1,48 +1,63 @@
 ---
 name: paper-polish
 description: >-
-  Orchestrates a three-pass, idempotent, zero-number-mutation phrasing and
-  voice polish for scientific manuscripts: pre-flight hygiene check, /sciwrite
-  (clarity, active voice, consistency), /humanizer (natural scientific voice
-  without AI tells), and a two-layer Pass 3 adversarial integrity review
-  (deterministic script checks + fresh-context diff audit) that guarantees zero
-  dropped or mutated numbers, claims, or citations and zero churn on repeat
-  runs. Use after manuscript structure and statistical density are finalized
-  (use /paper-architect first for macro-structure, section reorganization, or
-  Main-Text-to-Supplement de-densification).
+  Orchestrates a three-pass, idempotent, defect-anchored phrasing and voice
+  polish for scientific manuscripts under a strict zero-number-mutation lock:
+  pre-flight hygiene check, /sciwrite (clarity, active voice, consistency),
+  /humanizer (natural scientific voice without AI tells), and a two-layer Pass 3
+  adversarial integrity review (hard-invariant + style-diagnostic scripts plus
+  fresh-context diff audit). Ideal as a standalone phrasing/voice pass or as an
+  optional follow-up after /paper-architect --mode architecture (skip or scope
+  to untouched paragraphs when /paper-architect --mode surgical reports
+  SURGICAL_UNIFIED_PASS: COMPLETE).
 ---
 
 # Paper Polish — 3-Pass Idempotent Phrasing & Voice Orchestrator
 
-## Purpose
+## Purpose & v2.0 Handoff Awareness
 
-Run two phrasing-focused passes in strict sequence—gated by Pre-Flight hygiene
-and a Pass 3 adversarial review—so rules never collide and repeat runs converge
-with **zero numeric or structural mutations**:
+Run two defect-anchored phrasing passes in strict sequence—gated by Pre-Flight
+hygiene and a Pass 3 adversarial review—so rules never collide and repeat runs
+converge with **zero numeric or structural mutations**:
 
-0. **Pre-Flight & Scope Confirmation** — Measure sentence hygiene, cadence,
-   spelling, dashes, AI tells, and cross-ref health; confirm section scope and
-   direct-edit vs. dry-run mode (surfacing a `/paper-architect` advisory if
-   density is high and not locked by `/paper-architect`).
+> **v2.0 Handoff Rule:** `/paper-architect --mode surgical` already runs a
+> single-gate **Unified Surgical + Phrasing Pass** on defect-targeted paragraphs
+> under `defect_register.py check-scope`. If the Handoff Block reports
+> **`SURGICAL_UNIFIED_PASS: COMPLETE`**, default to **Convergence Exit** (zero
+> edits)—or restrict edits strictly to user-specified **untouched paragraphs**—so
+> we never compound full-text rewrites. `/paper-polish` shines standalone or
+> after `/paper-architect --mode architecture` (`POST_ARCHITECT_RESTORE`).
+
+0. **Pre-Flight & Scope Confirmation** — Run `check_integrity.py --preflight`
+   (separating blocking `HARD_INVARIANTS` from human-only `STYLE_DIAGNOSTICS`);
+   honor any Handoff Block (`SURGICAL_UNIFIED_PASS: COMPLETE` → Convergence
+   Exit), confirm scope/mode, and advise `/paper-architect` only if density is
+   high and unlocked.
 1. **`sciwrite`** *(optional companion; built-in clarity sweep if absent)* —
-   Scientific clarity, active voice, sentence craft, and cross-document
-   terminology/citation consistency.
+   Defect-anchored clarity, active voice, sentence craft, and terminology/citation
+   consistency.
 2. **`humanizer`** *(optional companion; built-in anti-AI-tell sweep if absent)*
-   — Natural scientific voice (remove AI tells, em dashes, staged openers,
-   forced triads, and chatbot cadence).
+   — Defect-anchored natural scientific voice (fix concrete AI tells, em dashes,
+   staged openers, forced triads, and chatbot cadence; leave clean prose verbatim).
 3. **Pass 3 Review** — Layer A deterministic scripts (shared from
    `../paper-architect/scripts/`) + Layer B fresh-context diff audit.
 
 Never collapse Passes 1–2 into one rewrite. Edit directly once Step 0 is
-approved; on dry-run/report-only, return Pre-Flight findings without editing.
+approved; on dry-run/report-only or Convergence Exit, return Pre-Flight findings
+without editing.
 
 ## Core Scope, Hygiene & Locks
 
-1. **Idempotency & zero churn.** Edit only for a named defect under the active
-   pass—zero lateral rewrites, synonym churn, or word-trim quotas. Zero edits on
-   a clean draft is success. When only specific sections changed, scope Passes
-   1–2 prose edits to those sections while still running full consistency and
-   Pass 3 checks.
+1. **Defect-anchored idempotency & zero churn.** Identify concrete clarity,
+   consistency, voice, or AI-tell defects FIRST; leave already-clean sentences
+   **verbatim**. Zero lateral rewrites, zero synonym churn, zero word-trim
+   quotas, and **NEVER Goodhart density/cadence metrics** (`nums/sent`,
+   `% ≤20w`, mean sentence length, `cap - 25` legend soft warnings) or
+   mechanically homogenize verbs across clean prose. Zero edits on a clean draft
+   is success. When only specific sections changed (or untouched paragraphs are
+   explicitly targeted after `surgical` mode), scope Passes 1–2 prose edits to
+   those paragraphs/sections while still running full consistency and Pass 3
+   checks.
 2. **Surgical body-only edits & archival Supplement protection.** Edit
    `Abstract`, `Introduction`, `Results`, and `Discussion` via surgical
    `edit_file` calls (never full-file `write_file`). Leave `Methods` (including
@@ -53,7 +68,7 @@ approved; on dry-run/report-only, return Pre-Flight findings without editing.
    and `Supplement(s)` untouched unless explicitly added at Step 0 or fixing a
    user-approved Pass-5 factual bug. Never relocate statistics or results
    between sections or into Supplement (use `/paper-architect`).
-   - *(Note for two-stage `/paper-architect` → `/paper-polish` runs:
+   - *(Note for `/paper-architect --mode architecture` → `/paper-polish` runs:
      `split_manuscript.py --lock-backmatter` automatically classifies & locks
      Nature-style `###` Backmatter/Governance H3s under `## Online Methods`,
      including `### Use of large language models`, and read-only inline
@@ -95,35 +110,52 @@ approved; on dry-run/report-only, return Pre-Flight findings without editing.
 
 ### Step 0 — Pre-Flight Hygiene Check, Scope Confirmation & Baseline Snapshot
 Run [check_integrity.py](../paper-architect/scripts/check_integrity.py) before
-reading or editing prose (triage `.tex` manually; pass `--max-legend-words <N>`
-if a venue or `/paper-architect` Handoff Block overrides the `300w` default):
+reading or editing prose (triage `.tex` manually; pass active venue/Handoff hard
+word caps):
 ```bash
 python3 "<paper_polish_dir>/../paper-architect/scripts/check_integrity.py" --preflight --show-all \
-  --new "<draft_path>" [--supp "<supp_path>" ...] [--refs "<refs_path>"] [--max-legend-words <N>]
+  --new "<draft_path>" [--supp "<supp_path>" ...] [--refs "<refs_path>"] \
+  [--max-main-words <N>] [--max-abstract-words <N>] \
+  [--max-legend-words <N>] [--max-ed-legend-words <N>]
 ```
-Summarize Pre-Flight metrics (sentence lengths, `>60w`, cadence: `% ≤20w`,
-`≤14w` count, choppy `≤18w` triplets, uniform runs, `≥3`-paren sentences,
-em/spaced-en dashes, mixed UK/US spelling, regex AI tells, citation/cross-ref/acronym
-health, Main/ED legend cap flags), recommended Pass 1 & 2 scopes, and `verify_*.py`
-locks (explicitly noting venue/verifier **word-cap headroom**, e.g., `<50w`
-remaining under a `3,000w` cap):
-- **Prior `/paper-architect` Handoff:** Whenever handed a `/paper-architect`
-  Handoff Block, suppress the `Structure / density` `/paper-architect` re-run
-  advisory and honor its locked source path (`*.template.md` vs. rendered `.md`),
-  `CUT_FINDINGS.md` exclusion, spelling lock, `--max-legend-words` cap, and
-  `[AUTHOR ADVISORY]` locks.
-- **`POST_ARCHITECT_RESTORE` Mode:** Activate **`POST_ARCHITECT_RESTORE`** ONLY
-  when Pre-Flight flags cadence scars (`mean < 25w` + `pct_short_le20 >= 40%`,
-  `choppy_le18_triplets >= 2`, or `uniform_runs >= 2`) **OR** the Handoff Block
-  explicitly signals `POST_ARCHITECT_RESTORE` (`ON`). In this mode, run the Pass
-  1–2 Main-Body cadence restoration checklist instead of treating low `<25w`
-  mean sentence length as a timid `SURGICAL` no-op.
-- Without a `/paper-architect` Handoff Block, if Pre-Flight triggers
-  `Structure / density`, add a 1-line advisory recommending `/paper-architect` first.
+v2.0 `check_integrity.py` (`schema_version: 2`; pass `--hard-only` only for a
+quick hard-invariant-only spot check) separates two layers:
+- **`HARD_INVARIANTS`** *(blocking)* — Citations, cross-refs, `{{placeholder}}`
+  tokens, markup/GFM tables, acronym integrity, UK/US spelling, `[AUTHOR ADVISORY]`
+  prose leaks, and active hard caps (`--max-main-words`, `--max-abstract-words`,
+  `--max-legend-words`, `--max-ed-legend-words`).
+- **`STYLE_DIAGNOSTICS`** *(human-only; non-blocking)* — Density (`nums/sent`,
+  `≥3`-paren sentences), cadence (`>60w`, `% ≤20w`, `≤14w` count, choppy `≤18w`
+  triplets, uniform runs), `cap - 25` legend soft-warnings, `em_dashes` /
+  spaced-en dashes, `ai_tell_hits`, and one-off/undefined acronyms. Present for
+  user triage—never treat as automated edit quotas.
+
+Summarize `HARD_INVARIANTS` (noting **word-cap headroom**, e.g., `<50w` under
+`--max-main-words`), `STYLE_DIAGNOSTICS`, recommended scopes, and `verify_*.py` locks:
+- **Prior `/paper-architect` Handoff:**
+  - If **`SURGICAL_UNIFIED_PASS: COMPLETE`**: default to **Convergence Exit**
+    (zero edits); edit ONLY if the user explicitly opts into **strictly
+    untouched-paragraph scope**.
+  - Otherwise (`architecture` mode): suppress the `Structure / density`
+    `/paper-architect` re-run advisory and honor its locked source path
+    (`*.template.md` vs. rendered `.md`), `CUT_FINDINGS.md` exclusion, spelling
+    lock, active hard word-cap flags, and `[AUTHOR ADVISORY]` locks.
+- **`POST_ARCHITECT_RESTORE` Mode:** Activate ONLY when NOT exiting on
+  `SURGICAL_UNIFIED_PASS: COMPLETE` AND either `style_diagnostics` flags cadence
+  scars (`mean < 25w` + `pct_short_le20 >= 40%`, `choppy_le18_triplets >= 2`, or
+  `uniform_runs >= 2`) **OR** an `architecture` Handoff signals
+  `POST_ARCHITECT_RESTORE` (`ON`). Run the Pass 1–2 cadence restoration checklist
+  on visibly scarred runs while leaving genuinely clean sentences verbatim.
+- Without a `/paper-architect` Handoff Block, if `style_diagnostics` triggers
+  `Structure / density`, add a 1-line advisory recommending `/paper-architect`.
 
 Confirm mode & scope (skip only if already specified upfront):
-- **Direct edit** (default: `Abstract`, `Introduction`, `Results`, `Discussion`; note `POST_ARCHITECT_RESTORE`, first polish, or repeat run)
-- **Custom section scope** (e.g., Body + rewritten `Methods`, or Body + optional Pass-1-only Supplement Table footnote/heading hygiene)
+- **Convergence Exit** *(default when `SURGICAL_UNIFIED_PASS: COMPLETE` is present)*
+- **Direct edit** (default standalone or after `architecture` mode: `Abstract`,
+  `Introduction`, `Results`, `Discussion`; note `POST_ARCHITECT_RESTORE`, first
+  polish, repeat run, or strictly untouched-paragraph scope)
+- **Custom section scope** (e.g., Body + rewritten `Methods`, or Body + optional
+  Pass-1-only Supplement Table footnote/heading hygiene)
 - **Dry-run / report-only** (no edits)
 
 **Only after edits are approved**, save persistent baseline backup(s) (`0700`/`0600`
@@ -223,41 +255,50 @@ Apply whenever companion defaults conflict:
   advisory (`/paper-architect`), and override `humanizer` Steps 2 & 4 (never
   reorder/merge paragraphs or drop claims/citations/display-item order).
 
-### Pass 1 — Scientific Clarity & Consistency (`sciwrite`)
-1. If installed, read `sciwrite`'s `SKILL.md` (else run the same six clarity
+### Pass 1 — Defect-Anchored Scientific Clarity & Consistency (`sciwrite`)
+1. **Defect-Anchored Surgical Polishing (mandatory before editing):** List
+   concrete clarity, active-voice, syntax, `>60w` wall, ambiguity, or
+   terminology/numeric-consistency defects inside the approved scope first.
+   Leave every already-clean sentence **verbatim**. Never edit clean prose
+   merely to nudge `STYLE_DIAGNOSTICS` (`nums/sent`, `% ≤20w`, mean sentence
+   length, `cap - 25` legend margins) or homogenize verbs across clean
+   paragraphs.
+2. If installed, read `sciwrite`'s `SKILL.md` (else run the same six clarity
    checks directly: clutter, active voice/verbs, sentence/paragraph architecture
    & `>60w` splits, terminology/acronym consistency, numeric/citation consistency,
    Abstract moves). On a **repeat run** (NOT `POST_ARCHITECT_RESTORE`), cap Pass
    1 at `SURGICAL` even if mean sentence length `> 36w` (skip `section-guidance.md`
    / `summary-paragraph.md` unless flagged, keeping Abstract exemptions).
-2. Apply `sciwrite` Passes 1–5 (plus Pass 6 if loaded) under Core Scope #3 and
-   Overrides (`SURGICAL` = concrete defects only, zero lateral rewrites).
-   - **Venue word-cap headroom guard:** When body words sit within `<50w` of a
-     hard/house venue or `verify_*.py` cap, keep phrasing fixes **word-neutral
-     or net-negative** so clarity edits never trip the cap.
-   - **Local verb-variety guard:** When upgrading informal tightening verbs
-     (`hit`, `beat`, `held`, `stayed`), do **not** mechanically convert every
-     occurrence into repetitive `reached`/`outperformed`/`remained` echoes
-     within a paragraph or adjacent sentences—rotate precise scientific verbs
-     naturally (`reached`/`achieved`/`attained`, `outperformed`/`exceeded`/`surpassed`,
-     `remained`/`held`/`persisted`/`retained`).
-3. **`POST_ARCHITECT_RESTORE` Checklist (Main Body ONLY):** When active, run all
-   six sweeps without mutating numbers, signs, tests, or claim ceilings:
-   - Re-rhythm staccato runs (`≤14w` stubs, `≤18w` triplets, uniform 4-sentence
-     runs) into varied `20–35w` cadence without creating `>45w`/`>60w` walls.
+3. Apply `sciwrite` Passes 1–5 (plus Pass 6 if loaded) strictly to named defects
+   under Core Scope #3 and Overrides:
+   - **Venue word-cap headroom guard:** When body or Abstract words sit within
+     `<50w` of an active `--max-main-words` / `--max-abstract-words` /
+     `verify_*.py` hard cap, keep phrasing fixes **word-neutral or
+     net-negative** so clarity edits never trip the cap.
+   - **Local verb-variety guard (anti-homogenization):** Never replace clean,
+     idiomatic scientific verbs across healthy prose; when upgrading genuinely
+     informal verbs (`hit`, `beat`, `held`, `stayed`), do **not** mechanically
+     collapse every occurrence into repetitive `reached`/`outperformed`/`remained`
+     echoes—rotate precise verbs naturally (`reached`/`achieved`/`attained`,
+     `outperformed`/`exceeded`/`surpassed`, `remained`/`held`/`persisted`/`retained`).
+4. **`POST_ARCHITECT_RESTORE` Checklist (Main Body ONLY):** When active, fix
+   concrete compression scars without mutating numbers, signs, tests, or claim
+   ceilings (still leaving undamaged sentences verbatim):
+   - Re-rhythm genuinely staccato runs (`≤14w` stubs, `≤18w` triplets, uniform
+     4-sentence runs) into natural `20–35w` cadence without creating `>45w`/`>60w`
+     walls—never Goodharting already-fluid sentences to move an aggregate metric.
    - Repair compression scars (dropped comparators/baselines, dangling
      participles, broken parallelism, orphaned antecedents, pronoun echoes).
    - Deduplicate repeated framing phrases and break mechanical parallel-opener
      triads across `Abstract`, `Introduction`, and `Discussion`.
-   - Upgrade informal tightening verbs (`beat`, `hit`, `held`, `stayed`) to
-     precise scientific verbs while honoring the local verb-variety guard above
-     (avoid clustering repeated `reached`/`outperformed`/`remained` echoes).
+   - Upgrade informal tightening verbs (`beat`, `hit`, `held`, `stayed`) while
+     honoring the local verb-variety guard above.
    - Rewrite generic brochure closers into sharp evidence-bounded takeaways.
    - Cross-check Main-Body subset labels, denominators, and estimator names
      against untouched sections; log distorted `###` subheadings as `[AUTHOR ADVISORY]`.
-4. **Optional Supplement Table Hygiene (Pass 1 ONLY, if requested):** Clean
+5. **Optional Supplement Table Hygiene (Pass 1 ONLY, if requested):** Clean
    titles/footnotes per Core Scope #2.
-5. **Pass-5 numeric & Results ↔ cited-SI `IC-*` cross-check:** Cross-check
+6. **Pass-5 numeric & Results ↔ cited-SI `IC-*` cross-check:** Cross-check
    shared headline numbers, signs, sample sizes, and `*P*`-value definitions
    between Main Results/Legends and cited Supplementary Notes/Tables (optionally
    pre-screening via `audit_numbers.py --cross-doc-audit` with `--new`, `--supp`,
@@ -267,18 +308,24 @@ Apply whenever companion defaults conflict:
    touched companion first and record `{id, old, new, registry_key}` in
    `<run_tmp>/ic_resolutions.json`.
 
-### Pass 2 — Natural Voice (`humanizer`)
+### Pass 2 — Defect-Anchored Natural Voice (`humanizer`)
 1. Run ONLY on in-scope Main Body sections (plus explicitly requested
    non-archival `Methods` prose; archival `SUPPLEMENTARY*.md` stays hard-banned
    per Core Scope #2).
 2. Skip on a **repeat run** (NOT `POST_ARCHITECT_RESTORE`) ONLY when `0`
-   sections changed since prior polish, Pre-Flight shows `0` body em/spaced-en
-   dashes and `0` actionable regex AI tells, AND Pass 1 made `0` edits.
-3. If installed, read `humanizer`'s `SKILL.md` (else run the same anti-AI-tell
-   sweep directly) and fix genuine tells under all Overrides above: scan all
-   in-scope Main Body on a **first polish** or **`POST_ARCHITECT_RESTORE`**; scan
-   newly revised sections, flagged lines, and Pass-1-touched paragraphs on a
-   **repeat run**.
+   sections changed since prior polish, Pre-Flight `style_diagnostics` shows `0`
+   body `em_dashes` / spaced-en dashes and `0` actionable regex `ai_tell_hits`,
+   AND Pass 1 made `0` edits.
+3. **Defect-Anchored Voice Sweep:** If installed, read `humanizer`'s `SKILL.md`
+   (else run the same anti-AI-tell sweep directly) and repair **only concrete
+   voice defects**—prose em/spaced-en dashes, genuine `ai_tell_hits`, staged
+   openers, forced triads, brochure closers, or chatbot cadence—under all
+   Overrides above. Leave already-clean, natural scientific sentences **verbatim**
+   and never Goodhart cadence metrics or homogenize verbs across clean prose.
+   Scan all in-scope Main Body on a **first polish** or
+   **`POST_ARCHITECT_RESTORE`**; scan newly revised sections, flagged lines, and
+   Pass-1-touched paragraphs on a **repeat run** (or strictly untouched
+   paragraphs when explicitly requested after `surgical` mode).
 
 ### Pass 3 — Adversarial Integrity, Numeric-Invariance & Anti-Churn Review (Mandatory)
 
@@ -301,7 +348,9 @@ python3 "<paper_polish_dir>/../paper-architect/scripts/audit_numbers.py" --show-
   --old "<backup_dir>/baseline_draft<suf>" --new "<draft_abs>" \
   [--ic-resolutions "<run_tmp>/ic_resolutions.json" --numbers-registry "<numbers_json>"]
 
-# 2. Structural, citation, cross-ref & hygiene audit (Markdown only).
+# 2. Full structural + style audit (Markdown only; omit --hard-only so include_style=True).
+#    Hard blockers/exit 1 come strictly from hard_invariants (incl. active hard word caps);
+#    style_diagnostics exposes em_dashes & ai_tell_hits for Pass 3 Layer B inspection.
 #    When --old-supp is passed, mirror the FULL --supp list (backup for edited, live path for
 #    untouched). Pass --old-refs if REFERENCES.md was edited. Also run check_integrity.py per
 #    modified Supplement (passing --refs ONLY if it shares the main bibliography).
@@ -310,17 +359,23 @@ python3 "<paper_polish_dir>/../paper-architect/scripts/check_integrity.py" --sho
   [--old-supp "<backup_dir>/baseline_supp_01<suf>" --old-supp "<untouched_supp_abs>" ...] \
   [--supp "<supp_01_abs>" --supp "<untouched_supp_abs>" ...] \
   [--old-refs "<backup_dir>/baseline_refs<suf>"] [--refs "<refs_abs>"] \
-  [--max-legend-words <N>]
+  [--max-main-words <N>] [--max-abstract-words <N>] \
+  [--max-legend-words <N>] [--max-ed-legend-words <N>]
 ```
 - **Check 1 gate:** Must exit `0` (`0` `unaccounted`, `0` `ic_resolutions_rejected`,
   `0` unwhitelisted `added_or_mutated`, `0` unwhitelisted `sigfig_changes`, `0`
   unverified `partial_count_drops`); non-zero is allowed ONLY when Layer B
   verifies every differing token as benign unit-spacing (`10kb` → `10 kb`) or a
   same-paragraph repeat merge with zero lost claim/context.
-- **Check 2 boundary:** Must exit `0` (`0` `BLOCKER`s—except an explicitly
-  user-approved, raw-data-verified, Layer-B-confirmed Pass-5 citation/cross-ref
-  typo fix); adjudicate all `WARNING`s (treating `--old-supp` `partial_dropped_tokens`
-  with `draft_zeroed=True` as `BLOCKER`) in Layer B while leaving `PRE-EXISTING
+- **Check 2 boundary (`HARD_INVARIANTS` vs `STYLE_DIAGNOSTICS`):** Runs full
+  audit (`include_style=True`, never `--hard-only`) so Layer B inspects
+  `em_dashes` / `ai_tell_hits` in `style_diagnostics`, while **hard blockers and
+  exit `1` come strictly from `hard_invariants`** (incl. active hard word caps).
+  Must exit `0` (`0` `BLOCKER`s—except an explicitly user-approved,
+  raw-data-verified, Layer-B-confirmed Pass-5 citation/cross-ref typo fix);
+  adjudicate all `hard_invariants` warnings and relevant `style_diagnostics`
+  advisories (treating `--old-supp` `partial_dropped_tokens` with
+  `draft_zeroed=True` as `BLOCKER`) in Layer B while leaving `PRE-EXISTING
   BASELINE ISSUES` undisturbed.
 - **Local `verify_*.py` on templated drafts:** Never overwrite live rendered `.md`
   mid-audit; only run rendered-only checks if `build.py` supports an isolated
@@ -358,18 +413,22 @@ Audit every changed sentence/paragraph on 6 points:
 4. **Citations, cross-refs, visual cues & panel anchors:** Baseline citations,
    Supplement pointers, inline figure links/captions, plotted `"highlighting"`
    cues, and cited panel letters retain coherent anchors and order.
-5. **Terminology & Layer A warnings:** Adjudicate flagged emphasis `*`/`**`,
-   acronyms, order, mixed spelling (per precedence lock), `[AUTHOR ADVISORY]`
-   prose leaks, and AI tells with zero domain distortion.
-6. **Cross-pass regressions, cadence & anti-churn:** Zero prose em/spaced-en
-   dashes, AI staging, paren inflation, `>60w` walls, lateral churn, Stress-Position
-   flattening, deleted grounded closers, or archival `SUPPLEMENTARY*.md` Pass-2 edits.
+5. **Terminology, hard invariants & style diagnostics:** Adjudicate
+   `hard_invariants` warnings (emphasis `*`/`**`, acronyms, order, mixed
+   spelling per precedence lock, `[AUTHOR ADVISORY]` prose leaks) and inspect
+   `style_diagnostics` (`em_dashes`, `ai_tell_hits`) with zero domain distortion.
+6. **Cross-pass regressions, defect-anchoring & anti-churn:** Zero prose
+   em/spaced-en dashes, AI staging, paren inflation, `>60w` walls, lateral churn
+   or metric-chasing/Goodharting on clean sentences, verb homogenization across
+   clean prose, Stress-Position flattening, deleted grounded closers, or
+   archival `SUPPLEMENTARY*.md` Pass-2 edits.
 
 Require `PASS` (`0 BLOCKER`, `0 MAJOR`) vs. `FAIL` (`≥1 BLOCKER` or `MAJOR`),
 tagging **`BLOCKER`** (factual, numeric, sign, entity, claim-strength,
-statistical-provenance, citation/ref, math/code, archival-Supplement Pass-2, or
-dropped-control error), **`MAJOR`** (lost acronym, broken `*`/`**`, mixed
-spelling, term distortion, churn, or skill regression), or **`MINOR`**.
+statistical-provenance, citation/ref, math/code, hard word-cap breach,
+archival-Supplement Pass-2, or dropped-control error), **`MAJOR`** (lost
+acronym, broken `*`/`**`, mixed spelling, term distortion, unanchored churn,
+verb homogenization, or skill regression), or **`MINOR`**.
 
 #### Fix, Revert & Re-Verify (Max 2 Iterations)
 1. **Verify external-edit lock before patching:**
@@ -378,8 +437,9 @@ spelling, term distortion, churn, or skill regression), or **`MINOR`**.
    ```
    Stop immediately if any edited file changed externally.
 2. **Repair & re-audit:** Fix every `BLOCKER`/`MAJOR` (sentence-level reverts for
-   churn), re-run Layer A (refreshing `layer_a.sha256`, diffs, `layer_a.txt`,
-   `verifier.txt`), and invoke a fresh read-only Layer B subagent (max **2 iterations**).
+   unanchored churn), re-run Layer A (refreshing `layer_a.sha256`, diffs,
+   `layer_a.txt`, `verifier.txt`), and invoke a fresh read-only Layer B subagent
+   (max **2 iterations**).
 3. **Escalation & cleanup:** If Iteration 2 still returns `FAIL`, revert remaining
    failing hunks (or halt and escalate keeping `<run_tmp>` and `<backup_dir>`).
    Draft the Final Report before scratch cleanup; delete `<run_tmp>` (and an
@@ -390,11 +450,14 @@ spelling, term distortion, churn, or skill regression), or **`MINOR`**.
 ## Final Report Format
 
 One table comparing **Baseline -> Final**: chosen section scope and Pre-Flight
-pass scopes (`sciwrite` / `humanizer` / `POST_ARCHITECT_RESTORE`), body/full
-words, mean & max sentence length (`>60w`, `% ≤20w`, choppy `≤18w` triplets,
-uniform runs), em/spaced-en dashes, AI tells, unique numeric tokens (invariant
-unless user-approved Pass-5 fix), Layer A/B verdicts (fixes, reverts, Pass-5
-fixes), persistent `<backup_dir>` path + exact restore command(s), all
-`[AUTHOR ADVISORY]` / `[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` items, any
-`build.py` rebuild reminders, and (unless locked by `/paper-architect`) any
-advisory recommending `/paper-architect`.
+mode/pass scopes (`Convergence Exit` on `SURGICAL_UNIFIED_PASS: COMPLETE`, or
+`sciwrite` / `humanizer` / `POST_ARCHITECT_RESTORE`), `HARD_INVARIANTS` summary
+(body/Abstract/legend words vs. any active hard caps, citations/xrefs/markup,
+unique numeric tokens invariant unless user-approved Pass-5 fix),
+`STYLE_DIAGNOSTICS` telemetry (mean & max sentence length, `>60w`, `% ≤20w`,
+choppy `≤18w` triplets, uniform runs, `em_dashes` / spaced-en dashes,
+`ai_tell_hits`), Layer A/B verdicts (fixes, reverts, Pass-5 fixes), persistent
+`<backup_dir>` path + exact restore command(s), all `[AUTHOR ADVISORY]` /
+`[AUTHOR ADVISORY: INTERNAL CONTRADICTION]` items, any `build.py` rebuild
+reminders, and (unless locked by `/paper-architect`) any advisory recommending
+`/paper-architect`.

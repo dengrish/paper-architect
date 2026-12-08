@@ -429,13 +429,14 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
             ("Standalone check_integrity.py run", iso_dir / "check_integrity.py", ("--old", str(iso_old), "--new", str(iso_new))),
             ("Standalone audit_numbers.py --show-all --strict-no-add", iso_dir / "audit_numbers.py", ("--show-all", "--strict-no-add", "--old", str(iso_old), "--new", str(iso_new))),
             ("Standalone check_integrity.py --preflight", iso_dir / "check_integrity.py", ("--preflight", "--show-all", "--new", str(iso_old))),
+            ("Standalone check_integrity.py --hard-only", iso_dir / "check_integrity.py", ("--hard-only", "--max-main-words", "500", "--max-abstract-words", "250", "--old", str(iso_old), "--new", str(iso_new))),
             ("Standalone check_integrity.py --section-check", iso_dir / "check_integrity.py", ("--section-check", "--max-legend-words", "350", "--new", str(iso_sec))),
             ("Standalone check_integrity.py --word-diff", iso_dir / "check_integrity.py", ("--word-diff", "--old", str(iso_old), "--new", str(iso_new))),
             *(
                 (f"CLI --help for {cli_name}", PA_SCRIPTS / cli_name, ("--help",))
                 for cli_name in (
                     "split_manuscript.py", "assemble_manuscript.py", "manifest_ops.py",
-                    "transfer_ledger.py", "passport.py", "renumber_manuscript.py",
+                    "transfer_ledger.py", "defect_register.py", "passport.py", "renumber_manuscript.py",
                 )
             ),
         ]
@@ -447,6 +448,7 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
 
         # New scripts & streamlined rubric wiring checks
         self.assertTrue((PA_SCRIPTS / "_pa_shared.py").is_file())
+        self.assertTrue((PA_SCRIPTS / "defect_register.py").is_file())
         self.assertTrue((PA_SCRIPTS / "passport.py").is_file())
         vp_txt = (PA_REFS / "venue_profiles.md").read_text(encoding="utf-8")
         ep_txt = (PA_REFS / "editorial_protocol.md").read_text(encoding="utf-8")
@@ -518,7 +520,7 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
         self.assertIn("Two-Option Gate 2", ep_txt)
         self.assertIn("DEMOTE_TO_SUPP", res_txt)
 
-        # Inspect live argparse parsers across all 8 CLI scripts: check all 21 subcommands --help & doc flag drift
+        # Inspect live argparse parsers across all 9 CLI scripts: check all 27 subcommands --help & doc flag drift
         class _CapturedParser(Exception):
             def __init__(self, parser: argparse.ArgumentParser) -> None:
                 self.parser = parser
@@ -559,8 +561,8 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
 
         all_cli_names = (
             "split_manuscript.py", "assemble_manuscript.py", "manifest_ops.py",
-            "transfer_ledger.py", "passport.py", "renumber_manuscript.py",
-            "audit_numbers.py", "check_integrity.py",
+            "transfer_ledger.py", "defect_register.py", "passport.py",
+            "renumber_manuscript.py", "audit_numbers.py", "check_integrity.py",
         )
         parser_specs = {name: _introspect_parser(name) for name in all_cli_names}
 
@@ -572,6 +574,9 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
             "transfer_ledger.py": (
                 "init", "propose", "decide", "mark", "verify",
                 "settle-unchanged", "render", "demote-paragraph", "execute-demotion",
+            ),
+            "defect_register.py": (
+                "init", "add", "decide", "render", "check-scope", "verify",
             ),
             "passport.py": (
                 "init", "status", "verify-resume", "set-phase", "mark-section",
@@ -644,6 +649,24 @@ class TestPackagingAndDocs(_BasePaperArchitectTest):
             self.assertIn(tok, ep_txt, msg=f"Missing token {tok!r} in editorial_protocol.md")
         self.assertIn("--max-legend-words", fig_leg_txt)
         self.assertIn("--allow-no-supp-file", skill_txt)
+
+        # v2.0 3-mode routing, Hard Invariants vs Style Diagnostics & Defect Register doc-wiring checks
+        for tok in (
+            "--mode", "defect_register.py", "SURGICAL_UNIFIED_PASS",
+            "--hard-only", "--max-main-words", "--max-abstract-words",
+            "HARD_INVARIANTS", "STYLE_DIAGNOSTICS",
+        ):
+            self.assertIn(tok, skill_txt, msg=f"Missing v2.0 token {tok!r} in SKILL.md")
+            self.assertIn(tok, ep_txt, msg=f"Missing v2.0 token {tok!r} in editorial_protocol.md")
+            self.assertIn(tok, pp_skill_txt, msg=f"Missing v2.0 token {tok!r} in paper-polish/SKILL.md")
+            self.assertIn(tok, readme_txt, msg=f"Missing v2.0 token {tok!r} in README.md")
+        for tok in ("--check-scope", "--lock-approved-defects"):
+            self.assertIn(tok, skill_txt, msg=f"Missing v2.0 token {tok!r} in SKILL.md")
+            self.assertIn(tok, ep_txt, msg=f"Missing v2.0 token {tok!r} in editorial_protocol.md")
+            self.assertIn(tok, readme_txt, msg=f"Missing v2.0 token {tok!r} in README.md")
+        for tok in ("--include-style-diagnostics",):
+            self.assertIn(tok, skill_txt, msg=f"Missing v2.0 token {tok!r} in SKILL.md")
+            self.assertIn(tok, readme_txt, msg=f"Missing v2.0 token {tok!r} in README.md")
 
 
 class TestSplitter(_BasePaperArchitectTest):
@@ -3856,10 +3879,31 @@ class TestAuditAndIntegrity(_BasePaperArchitectTest):
         self.assertEqual(j240["hygiene"]["main_figure_legends"]["crowded_276_300w"], [])
         self.assertEqual(j240["hygiene"]["main_figure_legends"]["over_300w"], [])
 
+        # Default --section-check enforces Hard Invariants ONLY (no cap-25 soft-warn / density / cadence noise)
         j285 = self.run_json(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(leg_285))
-        self.assertEqual(j285["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(j285["schema_version"], 2)
+        self.assertEqual(j285["verdict"], "PASS")
+        self.assertEqual(j285["warnings"], [])
+        self.assertFalse(j285["include_style_diagnostics"])
+        self.assertIsNone(j285["style_diagnostics"])
         self.assertEqual(len(j285["hygiene"]["main_figure_legends"]["crowded_276_300w"]), 1)
         self.assertEqual(j285["hygiene"]["main_figure_legends"]["over_300w"], [])
+        t285 = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--section-check", "--new", str(leg_285))
+        self.assertIn("=== HARD INVARIANTS ===", t285.stdout)
+        for soft_tok in ("STYLE DIAGNOSTICS", "nums/sent", "Cadence:", "crowded (276–300w"):
+            self.assertNotIn(soft_tok, t285.stdout)
+
+        # Opting in via --include-style-diagnostics exposes legend soft-warn in style_diagnostics & warnings
+        j285_st = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--section-check", "--include-style-diagnostics", "--json", "--new", str(leg_285),
+        )
+        self.assertEqual(j285_st["verdict"], "PASS_WITH_WARNINGS")
+        self.assertTrue(j285_st["include_style_diagnostics"])
+        self.assertIsNotNone(j285_st["style_diagnostics"])
+        self.assertEqual(len(j285_st["style_diagnostics"]["legend_soft_warnings"]["main"]), 1)
+        self.assertEqual(j285_st["hard_invariants"]["verdict"], "PASS")
+        self.assertEqual(j285_st["hard_invariants"]["warnings"], [])
+        self.assertTrue(any("crowded (276–300w" in w for w in j285_st["warnings"]))
 
         r305 = self.run_fail(
             PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(leg_305),
@@ -3880,11 +3924,29 @@ class TestAuditAndIntegrity(_BasePaperArchitectTest):
 
         # Extended Data legend (320w) is NOT flagged as Main figure legend and passes --section-check!
         jed320 = self.run_json(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(leg_ed_320))
+        self.assertEqual(jed320["verdict"], "PASS")
+        self.assertEqual(jed320["warnings"], [])
+        self.assertIsNone(jed320["style_diagnostics"])
         self.assertEqual(jed320["hygiene"]["main_figure_legends"]["legends"], [])
         self.assertGreater(jed320["hygiene"]["density"]["body_words"], 300)
 
-        # 3. `--section-check` on `## Data availability` Backmatter and Main/ED Legends catches words, >60w, em-dash, mixed spelling & AI tells
+        # 3. `--section-check` on `## Data availability` Backmatter & Main/ED Legends:
+        #    Default enforces Hard Invariants ONLY (catches mixed_uk_us_spelling, suppresses >60w/em-dash/AI tells);
+        #    --include-style-diagnostics opts into style_diagnostics (>60w, em_dashes, spaced_en_dashes, ai_tell_hits).
         gt60_line = " ".join(f"item{i}" for i in range(1, 65)) + "."
+        bm_soft = self.tmp / "sec_backmatter_soft_only.md"
+        bm_soft.write_text(
+            "## Data availability\n\n"
+            "We delve into pivotal archival color datasets—with spaced – en dash.\n\n"
+            f"{gt60_line}\n\n"
+            "## References\n\n1. Embedded ref with em—dash must stay skipped.\n",
+            encoding="utf-8",
+        )
+        j_bm_soft = self.run_json(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(bm_soft))
+        self.assertEqual(j_bm_soft["verdict"], "PASS")
+        self.assertEqual(j_bm_soft["warnings"], [])
+        self.assertIsNone(j_bm_soft["style_diagnostics"])
+
         bm_chk = self.tmp / "sec_backmatter.md"
         bm_chk.write_text(
             "## Data availability\n\n"
@@ -3895,12 +3957,23 @@ class TestAuditAndIntegrity(_BasePaperArchitectTest):
         )
         j_bm = self.run_json(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(bm_chk))
         self.assertEqual(j_bm["verdict"], "PASS_WITH_WARNINGS")
-        self.assertGreater(j_bm["hygiene"]["density"]["body_words"], 70)
-        self.assertEqual(len(j_bm["hygiene"]["density"]["body_sentences_gt_60w"]), 1)
-        self.assertEqual(j_bm["hygiene"]["em_dashes_body_new"], 1)  # embedded ## References em-dash skipped!
-        self.assertEqual(j_bm["hygiene"]["spaced_en_dashes_body"], 1)
+        self.assertIsNone(j_bm["style_diagnostics"])
+        self.assertEqual(len(j_bm["warnings"]), 1)
+        self.assertIn("Mixed UK/US spelling", j_bm["warnings"][0])
         self.assertTrue(j_bm["hygiene"]["mixed_uk_us_spelling"])
-        self.assertTrue(j_bm["hygiene"]["ai_tell_hits"])
+
+        j_bm_st = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--section-check", "--include-style-diagnostics", "--json", "--new", str(bm_chk),
+        )
+        self.assertEqual(j_bm_st["verdict"], "PASS_WITH_WARNINGS")
+        self.assertIsNotNone(j_bm_st["style_diagnostics"])
+        self.assertGreater(j_bm_st["style_diagnostics"]["density"]["body_words"], 70)
+        self.assertEqual(len(j_bm_st["style_diagnostics"]["cadence"]["body_sentences_gt_60w"]), 1)
+        self.assertEqual(j_bm_st["style_diagnostics"]["em_dashes"]["body_new"], 1)  # embedded ## References em-dash skipped!
+        self.assertEqual(j_bm_st["style_diagnostics"]["spaced_en_dashes"]["body"], 1)
+        self.assertTrue(j_bm_st["style_diagnostics"]["ai_tell_hits"])
+        self.assertGreaterEqual(len(j_bm_st["style_diagnostics"]["advisories"]), 4)
+        self.assertEqual(len(j_bm_st["hard_invariants"]["warnings"]), 1)
 
         for fname, hdr in (
             ("sec_legend_main.md", "**Fig. 1 | Legend defects.**"),
@@ -3916,12 +3989,21 @@ class TestAuditAndIntegrity(_BasePaperArchitectTest):
             )
             j_lg = self.run_json(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(leg_chk))
             self.assertEqual(j_lg["verdict"], "PASS_WITH_WARNINGS")
-            self.assertGreater(j_lg["hygiene"]["density"]["body_words"], 70)
-            self.assertEqual(len(j_lg["hygiene"]["density"]["body_sentences_gt_60w"]), 1)
-            self.assertEqual(j_lg["hygiene"]["em_dashes_body_new"], 1)
-            self.assertEqual(j_lg["hygiene"]["spaced_en_dashes_body"], 1)
+            self.assertIsNone(j_lg["style_diagnostics"])
+            self.assertEqual(len(j_lg["warnings"]), 1)
+            self.assertIn("Mixed UK/US spelling", j_lg["warnings"][0])
             self.assertTrue(j_lg["hygiene"]["mixed_uk_us_spelling"])
-            self.assertTrue(j_lg["hygiene"]["ai_tell_hits"])
+
+            j_lg_st = self.run_json(
+                PA_SCRIPTS / "check_integrity.py", "--section-check", "--include-style-diagnostics", "--json", "--new", str(leg_chk),
+            )
+            self.assertEqual(j_lg_st["verdict"], "PASS_WITH_WARNINGS")
+            self.assertIsNotNone(j_lg_st["style_diagnostics"])
+            self.assertGreater(j_lg_st["style_diagnostics"]["density"]["body_words"], 70)
+            self.assertEqual(len(j_lg_st["style_diagnostics"]["cadence"]["body_sentences_gt_60w"]), 1)
+            self.assertEqual(j_lg_st["style_diagnostics"]["em_dashes"]["body_new"], 1)
+            self.assertEqual(j_lg_st["style_diagnostics"]["spaced_en_dashes"]["body"], 1)
+            self.assertTrue(j_lg_st["style_diagnostics"]["ai_tell_hits"])
 
         # 4. PHROG acronym double-bug fix
         good_phrog = (
@@ -8362,11 +8444,14 @@ class TestMultiComponentRegressions(_BasePaperArchitectTest):
             + self._make_legend("**Extended Data Fig. 3 | Near-indel bias.**", 280),
             encoding="utf-8",
         )
+        # Default --section-check enforces Hard Invariants ONLY (cap-25 crowded soft-warn suppressed)
         rep_240 = self.run_json(
             PA_SCRIPTS / "check_integrity.py", "--section-check", "--max-legend-words", "250", "--json",
             "--new", str(ed_240),
         )
-        self.assertEqual(rep_240["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(rep_240["verdict"], "PASS")
+        self.assertEqual(rep_240["warnings"], [])
+        self.assertIsNone(rep_240["style_diagnostics"])
         ed_l240 = rep_240["hygiene"]["extended_data_figure_legends"]
         self.assertEqual(ed_l240["hard_cap"], 250)
         self.assertEqual(ed_l240["soft_warn_threshold"], 225)
@@ -8374,8 +8459,18 @@ class TestMultiComponentRegressions(_BasePaperArchitectTest):
         self.assertEqual(ed_l240["soft_warn_words"], 225)
         self.assertEqual(len(ed_l240["crowded"]), 1)
         self.assertEqual(ed_l240["over_cap"], [])
-        self.assertTrue(any("Extended Data figure legend(s) crowded (226–250w" in w for w in rep_240["warnings"]))
 
+        # Opting in via --include-style-diagnostics surfaces ED legend crowded soft-warn
+        rep_240_st = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--section-check", "--include-style-diagnostics",
+            "--max-legend-words", "250", "--json", "--new", str(ed_240),
+        )
+        self.assertEqual(rep_240_st["verdict"], "PASS_WITH_WARNINGS")
+        self.assertIsNotNone(rep_240_st["style_diagnostics"])
+        self.assertEqual(len(rep_240_st["style_diagnostics"]["legend_soft_warnings"]["ed"]), 1)
+        self.assertTrue(any("Extended Data figure legend(s) crowded (226–250w" in w for w in rep_240_st["warnings"]))
+
+        # Hard cap (>250w) STILL fails under default --section-check!
         r_280 = self.run_fail(
             PA_SCRIPTS / "check_integrity.py", "--section-check", "--max-legend-words", "250", "--json",
             "--new", str(ed_280),
@@ -8390,10 +8485,20 @@ class TestMultiComponentRegressions(_BasePaperArchitectTest):
             "--max-legend-words", "250", "--max-ed-legend-words", "300", "--json",
             "--new", str(ed_280),
         )
-        self.assertEqual(rep_ovr["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(rep_ovr["verdict"], "PASS")
+        self.assertEqual(rep_ovr["warnings"], [])
+        self.assertIsNone(rep_ovr["style_diagnostics"])
         self.assertEqual(rep_ovr["hygiene"]["extended_data_figure_legends"]["hard_cap"], 300)
         self.assertEqual(rep_ovr["hygiene"]["extended_data_figure_legends"]["soft_warn_threshold"], 275)
         self.assertEqual(len(rep_ovr["hygiene"]["extended_data_figure_legends"]["crowded"]), 1)
+
+        rep_ovr_st = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--section-check", "--include-style-diagnostics",
+            "--max-legend-words", "250", "--max-ed-legend-words", "300", "--json",
+            "--new", str(ed_280),
+        )
+        self.assertEqual(rep_ovr_st["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(len(rep_ovr_st["style_diagnostics"]["legend_soft_warnings"]["ed"]), 1)
 
         # 2. Full manuscript reports Main vs ED legends separately
         full_ms = self.tmp / "p18_full.md"
@@ -8608,6 +8713,1014 @@ class TestMultiComponentRegressions(_BasePaperArchitectTest):
             "--new", str(cd_draft), "--supp", str(cd_supp), "--numbers-registry", str(cd_reg),
         )
         self.assertIn("[CROSS-DOC-IC]", cd_txt.stdout)
+
+
+class TestV20SurgicalAndHardInvariants(_BasePaperArchitectTest):
+    # v2.0 Pillar 1: HARD_INVARIANTS vs STYLE_DIAGNOSTICS, word caps, schema_version=2 & standalone isolation
+    def test_v20_p1_hard_invariants_style_diagnostics_word_caps_and_isolation(self) -> None:
+        gt60 = " ".join(f"word{i}" for i in range(1, 65)) + "."
+        clean_old = self.tmp / "p1_clean_old.md"
+        soft_heavy = self.tmp / "p1_soft_heavy.md"
+        clean_old.write_text(
+            "# Synthetic Study\n\n"
+            "## Abstract\n\n"
+            "Phage receptor structure predicts host range across diverse microbial hosts [1].\n\n"
+            "## Introduction\n\n"
+            "Host prediction from genomic sequences remains challenging across clades [1].\n\n"
+            "## Results\n\n"
+            "Structural embeddings improved family classification accuracy across tested cohorts [1].\n\n"
+            "## Discussion\n\n"
+            "These results clarify structural determinants of phage host range [1].\n\n"
+            "## Methods\n\n"
+            "We evaluated embeddings across curated genomes using standard cross-validation [1].\n\n"
+            "## Main Figure Legends\n\n"
+            + self._make_legend("**Fig. 1 | Clean overview.**", 240)
+            + "\n## References\n\n"
+            "1. Alpha, A. Study. Nature 600, 1-10 (2024).\n",
+            encoding="utf-8",
+        )
+        soft_heavy.write_text(
+            "# Synthetic Study\n\n"
+            "## Abstract\n\n"
+            "Phage receptor structure predicts host range across diverse microbial hosts [1].\n\n"
+            "## Introduction\n\n"
+            "We delve into pivotal dynamics—with spaced – en dashes and ZQX signals [1]. "
+            "Rare Test Metric (RTM) was noted once.\n\n"
+            "## Results\n\n"
+            "Short claim one. Short claim two. Short claim three. Short claim four. "
+            "Scores reached 84.2% (n = 120, P = 1.2e-4) and 83.1% (n = 110, P = 2.3e-5) and 81.9% (n = 95, P = 3.4e-6) with (cohort A) and (cohort B) [1]. "
+            f"{gt60}\n\n"
+            "## Discussion\n\n"
+            "These results clarify structural determinants of phage host range [1].\n\n"
+            "## Methods\n\n"
+            "We evaluated embeddings across curated genomes using standard cross-validation [1].\n\n"
+            "## Main Figure Legends\n\n"
+            + self._make_legend("**Fig. 1 | Crowded overview.**", 285)
+            + "\n## References\n\n"
+            "1. Alpha, A. Study. Nature 600, 1-10 (2024).\n",
+            encoding="utf-8",
+        )
+
+        # 1. --section-check defaults to Hard Invariants ONLY; --include-style-diagnostics opts in (never FAIL)
+        sc_def = self.run_json(PA_SCRIPTS / "check_integrity.py", "--section-check", "--json", "--new", str(soft_heavy))
+        self.assertEqual(sc_def["schema_version"], 2)
+        self.assertEqual(sc_def["mode"], "section_check")
+        self.assertFalse(sc_def["include_style_diagnostics"])
+        self.assertEqual(sc_def["verdict"], "PASS")
+        self.assertEqual(sc_def["blockers"], [])
+        self.assertEqual(sc_def["warnings"], [])
+        self.assertIsNone(sc_def["style_diagnostics"])
+        self.assertIsNone(sc_def["preflight_recommendations"])
+        self.assertEqual(sc_def["hard_invariants"]["verdict"], "PASS")
+
+        sc_def_txt = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--section-check", "--new", str(soft_heavy))
+        self.assertIn("=== HARD INVARIANTS ===", sc_def_txt.stdout)
+        for soft_tok in ("STYLE DIAGNOSTICS", "nums/sent", "Cadence:", "AI tells", "crowded (276–300w"):
+            self.assertNotIn(soft_tok, sc_def_txt.stdout)
+
+        sc_st = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--section-check", "--include-style-diagnostics", "--json", "--new", str(soft_heavy),
+        )
+        self.assertTrue(sc_st["include_style_diagnostics"])
+        self.assertEqual(sc_st["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(sc_st["blockers"], [])
+        self.assertEqual(sc_st["hard_invariants"]["verdict"], "PASS")
+        self.assertEqual(sc_st["hard_invariants"]["blockers"], [])
+        self.assertEqual(sc_st["hard_invariants"]["warnings"], [])
+        sd = sc_st["style_diagnostics"]
+        self.assertIsNotNone(sd)
+        self.assertEqual(len(sd["legend_soft_warnings"]["main"]), 1)
+        self.assertEqual(len(sd["cadence"]["body_sentences_gt_60w"]), 1)
+        self.assertGreaterEqual(sd["cadence"]["choppy_le18_triplets"], 1)
+        self.assertGreaterEqual(sd["density"]["sents_3plus_pvals"], 1)
+        self.assertGreaterEqual(sd["em_dashes"]["body_new"], 1)
+        self.assertGreaterEqual(sd["spaced_en_dashes"]["body"], 1)
+        self.assertTrue(sd["ai_tell_hits"])
+        self.assertTrue(sd["advisories"])
+
+        # 2. --preflight (default includes style diagnostics) vs --preflight --hard-only
+        pf_def = self.run_json(PA_SCRIPTS / "check_integrity.py", "--preflight", "--json", "--new", str(soft_heavy))
+        self.assertEqual(pf_def["schema_version"], 2)
+        self.assertTrue(pf_def["include_style_diagnostics"])
+        self.assertEqual(pf_def["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(pf_def["blockers"], [])
+        self.assertEqual(pf_def["hard_invariants"]["verdict"], "PASS")
+        self.assertIsNotNone(pf_def["style_diagnostics"])
+        self.assertTrue(pf_def["style_diagnostics"]["one_off_acronyms"])
+        self.assertTrue(pf_def["style_diagnostics"]["undefined_acronyms"])
+        pf_txt = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--preflight", "--new", str(soft_heavy))
+        self.assertIn("=== HARD INVARIANTS ===", pf_txt.stdout)
+        self.assertIn("=== STYLE DIAGNOSTICS (HUMAN-ONLY; NON-BLOCKING) ===", pf_txt.stdout)
+
+        pf_hard = self.run_json(PA_SCRIPTS / "check_integrity.py", "--preflight", "--hard-only", "--json", "--new", str(soft_heavy))
+        self.assertFalse(pf_hard["include_style_diagnostics"])
+        self.assertEqual(pf_hard["verdict"], "PASS")
+        self.assertEqual(pf_hard["warnings"], [])
+        self.assertIsNone(pf_hard["style_diagnostics"])
+        self.assertIsNone(pf_hard["preflight_recommendations"])
+        pf_hard_txt = self.run_ok(PA_SCRIPTS / "check_integrity.py", "--preflight", "--hard-only", "--new", str(soft_heavy))
+        self.assertNotIn("STYLE DIAGNOSTICS", pf_hard_txt.stdout)
+
+        # 3. --old/--new audit: newly added soft style diagnostics NEVER escalate to BLOCKER/FAIL; --hard-only strips them
+        aud_def = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--old", str(clean_old), "--new", str(soft_heavy), "--json",
+        )
+        self.assertEqual(aud_def["schema_version"], 2)
+        self.assertEqual(aud_def["mode"], "audit")
+        self.assertTrue(aud_def["include_style_diagnostics"])
+        self.assertEqual(aud_def["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(aud_def["blockers"], [])
+        self.assertEqual(aud_def["hard_invariants"]["verdict"], "PASS")
+        self.assertIsNotNone(aud_def["style_diagnostics"])
+
+        aud_hard = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--hard-only", "--old", str(clean_old), "--new", str(soft_heavy), "--json",
+        )
+        self.assertFalse(aud_hard["include_style_diagnostics"])
+        self.assertEqual(aud_hard["verdict"], "PASS")
+        self.assertEqual(aud_hard["warnings"], [])
+        self.assertIsNone(aud_hard["style_diagnostics"])
+
+        # 4. Mutual exclusion (--hard-only + --include-style-diagnostics) & negative cap validation
+        self.run_fail(
+            PA_SCRIPTS / "check_integrity.py", "--hard-only", "--include-style-diagnostics",
+            "--section-check", "--new", str(clean_old),
+            expect_rc=2, expect_in="mutually exclusive",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "check_integrity.py", "--preflight", "--max-main-words", "-1", "--new", str(clean_old),
+            expect_rc=2, expect_in="--max-main-words must be >= 0",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "check_integrity.py", "--preflight", "--max-abstract-words", "-5", "--new", str(clean_old),
+            expect_rc=2, expect_in="--max-abstract-words must be >= 0",
+        )
+
+        # 5. --max-main-words & --max-abstract-words incl. Nature unheaded Intro (¶2..N) & audit newly-exceeded vs preexisting
+        def _words_sentence(prefix: str, n_words: int) -> str:
+            return " ".join(f"{prefix}{i}" for i in range(1, n_words + 1)) + "."
+
+        nat_base = self.tmp / "p1_nature_base.md"
+        nat_over = self.tmp / "p1_nature_over.md"
+        nat_shrink = self.tmp / "p1_nature_shrink.md"
+        nat_grow = self.tmp / "p1_nature_grow.md"
+
+        def _make_nature_doc(abs_w: int, intro2_w: int, res_w: int, disc_w: int, meth_w: int = 300) -> str:
+            return (
+                "# Nature Style Study\n\n"
+                "## Abstract\n\n"
+                f"{_words_sentence('abs', abs_w)}\n\n"
+                f"{_words_sentence('introA', intro2_w // 2)}\n\n"
+                f"{_words_sentence('introB', intro2_w - intro2_w // 2)}\n\n"
+                "## Results\n\n"
+                f"{_words_sentence('res', res_w)}\n\n"
+                "## Discussion\n\n"
+                f"{_words_sentence('disc', disc_w)}\n\n"
+                "## Methods\n\n"
+                f"{_words_sentence('meth', meth_w)}\n"
+            )
+
+        # Abstract=20w, unheaded Intro=40w, Results=30w, Discussion=20w => main_body=90w (Methods 300w excluded!)
+        nat_base.write_text(_make_nature_doc(20, 40, 30, 20, 300), encoding="utf-8")
+        # Over caps: Abstract=35w (>30), main_body=120w (>100)
+        nat_over.write_text(_make_nature_doc(35, 50, 45, 25, 300), encoding="utf-8")
+        # Shrunk while still over: Abstract=32w (>30, <35), main_body=110w (>100, <120)
+        nat_shrink.write_text(_make_nature_doc(32, 46, 42, 22, 300), encoding="utf-8")
+        # Grew while already over: Abstract=38w (>35), main_body=130w (>120)
+        nat_grow.write_text(_make_nature_doc(38, 55, 50, 25, 300), encoding="utf-8")
+
+        j_nb = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--preflight", "--hard-only",
+            "--max-main-words", "100", "--max-abstract-words", "30", "--json", "--new", str(nat_base),
+        )
+        self.assertEqual(j_nb["verdict"], "PASS")
+        self.assertTrue(j_nb["word_caps"]["main_body"]["has_unheaded_intro"])
+        self.assertTrue(j_nb["word_caps"]["abstract"]["has_unheaded_intro"])
+        self.assertEqual(j_nb["word_caps"]["abstract"]["words"], 20)
+        self.assertEqual(j_nb["word_caps"]["abstract"]["ws_words"], 20)
+        self.assertEqual(j_nb["word_caps"]["main_body"]["words"], 90)
+        self.assertEqual(j_nb["word_caps"]["main_body"]["ws_words"], 90)
+
+        # Preflight reports FAIL verdict (exit 0) and --section-check exits 1 when over caps
+        j_pf_over = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--preflight",
+            "--max-main-words", "100", "--max-abstract-words", "30", "--json", "--new", str(nat_over),
+        )
+        self.assertEqual(j_pf_over["verdict"], "FAIL")
+        self.assertTrue(j_pf_over["word_caps"]["main_body"]["over_cap"])
+        self.assertTrue(j_pf_over["word_caps"]["abstract"]["over_cap"])
+        self.assertEqual(len(j_pf_over["hard_invariants"]["blockers"]), 2)
+
+        self.run_fail(
+            PA_SCRIPTS / "check_integrity.py", "--section-check",
+            "--max-main-words", "100", "--max-abstract-words", "30", "--new", str(nat_over),
+            expect_in="--max-main-words 100w hard cap",
+        )
+
+        # Audit mode: newly exceeded -> FAIL (exit 1)
+        r_new_over = self.run_fail(
+            PA_SCRIPTS / "check_integrity.py", "--old", str(nat_base), "--new", str(nat_over),
+            "--max-main-words", "100", "--max-abstract-words", "30", "--json",
+        )
+        j_new_over = json.loads(r_new_over.stdout)
+        self.assertEqual(j_new_over["verdict"], "FAIL")
+        self.assertTrue(j_new_over["word_caps"]["main_body"]["new_over_cap"])
+        self.assertTrue(j_new_over["word_caps"]["abstract"]["new_over_cap"])
+        self.assertEqual(len(j_new_over["blockers"]), 2)
+
+        # Audit mode: pre-existing unchanged OR shrunk while still over -> non-blocking preexisting (exit 0)
+        j_pre_same = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--old", str(nat_over), "--new", str(nat_over),
+            "--max-main-words", "100", "--max-abstract-words", "30", "--json",
+        )
+        self.assertEqual(j_pre_same["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(j_pre_same["blockers"], [])
+        self.assertFalse(j_pre_same["word_caps"]["main_body"]["new_over_cap"])
+        self.assertEqual(len(j_pre_same["preexisting"]), 2)
+
+        j_pre_shrunk = self.run_json(
+            PA_SCRIPTS / "check_integrity.py", "--old", str(nat_over), "--new", str(nat_shrink),
+            "--max-main-words", "100", "--max-abstract-words", "30", "--json",
+        )
+        self.assertEqual(j_pre_shrunk["verdict"], "PASS_WITH_WARNINGS")
+        self.assertEqual(j_pre_shrunk["blockers"], [])
+        self.assertEqual(len(j_pre_shrunk["preexisting"]), 2)
+
+        # Audit mode: pre-existing GREW while over -> FAIL (exit 1)
+        r_pre_grow = self.run_fail(
+            PA_SCRIPTS / "check_integrity.py", "--old", str(nat_over), "--new", str(nat_grow),
+            "--max-main-words", "100", "--max-abstract-words", "30", "--json",
+        )
+        j_pre_grow = json.loads(r_pre_grow.stdout)
+        self.assertEqual(j_pre_grow["verdict"], "FAIL")
+        self.assertTrue(j_pre_grow["word_caps"]["main_body"]["new_over_cap"])
+        self.assertTrue(j_pre_grow["word_caps"]["abstract"]["new_over_cap"])
+
+        # 6. Standalone 2-script isolation WITHOUT _pa_shared.py or defect_register.py
+        iso2 = self.tmp / "v20_iso_verifiers"
+        iso2.mkdir()
+        for nm in ("audit_numbers.py", "check_integrity.py"):
+            shutil.copy2(PA_SCRIPTS / nm, iso2 / nm)
+        self.assertFalse((iso2 / "_pa_shared.py").exists())
+        self.assertFalse((iso2 / "defect_register.py").exists())
+        res_iso_ok = run_subproc(
+            iso2 / "check_integrity.py", "--hard-only", "--max-main-words", "100",
+            "--max-abstract-words", "30", "--json", "--old", str(nat_base), "--new", str(nat_base),
+        )
+        self.assertEqual(res_iso_ok.returncode, 0, msg=res_iso_ok.stderr)
+        j_iso_ok = json.loads(res_iso_ok.stdout)
+        self.assertEqual(j_iso_ok["schema_version"], 2)
+        self.assertEqual(j_iso_ok["verdict"], "PASS")
+        self.assertIsNone(j_iso_ok["style_diagnostics"])
+        res_iso_fail = run_subproc(
+            iso2 / "check_integrity.py", "--section-check", "--max-main-words", "100", "--new", str(nat_over),
+        )
+        self.assertEqual(res_iso_fail.returncode, 1)
+        self.assertIn("--max-main-words 100w hard cap", res_iso_fail.stdout)
+
+    # v2.0 Pillar 2A: defect_register.py all 6 subcommands, scope lock, paragraph split & renumber normalization
+    def test_v20_p2a_defect_register_all_subcommands_and_scope_lock(self) -> None:
+        paths = self._write_synthetic_bundle()
+        # Add a second paragraph under Discussion so we can test repeatable --paragraph-index cleanly
+        draft_txt = paths["draft"].read_text(encoding="utf-8").replace(
+            "## Discussion\n\nOur results establish structural receptor modularity as a primary axis of phage host range [1, 6].",
+            "## Discussion\n\n"
+            "Our results establish structural receptor modularity as a primary axis of phage host range [1, 6].\n\n"
+            "Comparative analysis across ecosystems highlights conserved receptor folds [2].",
+        )
+        paths["draft"].write_text(draft_txt, encoding="utf-8")
+
+        run_dir = self.tmp / "p2a_surgical_run"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py", "--mode", "surgical",
+            "--draft", str(paths["draft"]), "--supp", str(paths["supp"]), "--refs", str(paths["refs"]),
+            "--out", str(run_dir),
+        )
+
+        # 1. init: fails without --overwrite when already initialized; succeeds with --overwrite
+        self.run_fail(PA_SCRIPTS / "defect_register.py", "init", "--run-dir", str(run_dir), expect_in="already exists")
+        self.run_ok(PA_SCRIPTS / "defect_register.py", "init", "--run-dir", str(run_dir), "--overwrite")
+
+        # 2. add: fail-closed validation guards (zero-match anchor, invalid regex, bad para index, no scope, bad file)
+        self.run_fail(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(run_dir),
+            "--severity", "MAJOR", "--category", "clarity", "--file", "draft",
+            "--anchor-regex", "NONEXISTENT_ANCHOR_STRING_999",
+            "--summary", "Missing anchor", "--proposed-fix", "Fix it",
+            expect_in="matched 0 baseline blocks",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(run_dir),
+            "--severity", "MAJOR", "--category", "clarity", "--file", "draft",
+            "--anchor-regex", "[unclosed",
+            "--summary", "Bad regex", "--proposed-fix", "Fix it",
+            expect_in="Invalid --anchor-regex",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(run_dir),
+            "--severity", "MINOR", "--category", "clarity", "--file", "draft",
+            "--heading-scope", "Discussion", "--paragraph-index", "99",
+            "--summary", "OOB para", "--proposed-fix", "Fix it",
+            expect_in="out of range",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(run_dir),
+            "--severity", "MINOR", "--category", "clarity", "--file", "draft",
+            "--summary", "Missing scope", "--proposed-fix", "Fix it",
+            expect_in="At least one of",
+        )
+
+        # Valid add: anchor-regex, repeatable --paragraph-index, custom --id & --whole-file
+        d1 = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(run_dir),
+            "--severity", "BLOCKER", "--category", "clarity", "--file", "draft",
+            "--anchor-regex", r"protein language model \(PLM\) embeddings",
+            "--summary", "Split overloaded Results paragraph", "--proposed-fix", "Split into 2 crisp paragraphs",
+            "--owner", "surgical-editor", "--json",
+        )
+        self.assertEqual(d1["id"], "D-01")
+        self.assertEqual(d1["status"], "proposed")
+
+        d2 = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(run_dir),
+            "--severity", "MAJOR", "--category", "voice", "--file", "draft",
+            "--heading-scope", "Discussion", "--paragraph-index", "1", "--paragraph-index", "2",
+            "--summary", "Tighten both Discussion paragraphs", "--proposed-fix", "Clarify claims in ¶1 and ¶2",
+            "--json",
+        )
+        self.assertEqual(d2["id"], "D-02")
+        self.assertEqual(d2["paragraph_indices"], [1, 2])
+        self.assertEqual(d2["paragraph_index"], 1)
+
+        d3 = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(run_dir),
+            "--id", "D-05", "--severity", "MINOR", "--category", "other", "--file", "supp_01",
+            "--whole-file", "--summary", "Optional supp cleanup", "--proposed-fix", "Skip if unnecessary",
+            "--json",
+        )
+        self.assertEqual(d3["id"], "D-05")
+        self.assertTrue(d3["whole_file"])
+
+        # Duplicate --id rejected
+        self.run_fail(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(run_dir),
+            "--id", "D-05", "--severity", "MINOR", "--category", "other", "--file", "draft",
+            "--whole-file", "--summary", "Dup", "--proposed-fix", "Dup",
+            expect_in="already exists",
+        )
+
+        # 3. decide: invalid transitions rejected; valid CSV, single, and ALL transitions accepted
+        self.run_fail(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(run_dir),
+            "--id", "D-01", "--status", "fixed",
+            expect_in="invalid status transition",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(run_dir),
+            "--id", "D-05", "--status", "rejected", "--agent", "coordinator", "--notes", "Not needed",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(run_dir),
+            "--id", "D-05", "--status", "fixed",
+            expect_in="invalid status transition",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(run_dir),
+            "--id", "D-05", "--status", "verified",
+            expect_in="invalid status transition",
+        )
+        # Approve remaining proposed defects via --id ALL
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(run_dir),
+            "--id", "ALL", "--status", "approved", "--agent", "coordinator",
+        )
+
+        # 4. render: Markdown and JSON with status filtering
+        ren_md = self.run_ok(PA_SCRIPTS / "defect_register.py", "render", "--run-dir", str(run_dir), "--status", "all")
+        self.assertIn("`D-01`", ren_md.stdout)
+        self.assertIn("`D-02`", ren_md.stdout)
+        self.assertIn("`D-05`", ren_md.stdout)
+        self.assertLess(ren_md.stdout.index("`D-01`"), ren_md.stdout.index("`D-02`"))
+        ren_j = self.run_json(PA_SCRIPTS / "defect_register.py", "render", "--run-dir", str(run_dir), "--status", "approved", "--json")
+        self.assertEqual([d["id"] for d in ren_j["defects"]], ["D-01", "D-02"])
+        self.assertEqual(ren_j["counts"]["rejected"], 1)
+
+        # 5. check-scope: catches unapproved edit, unapproved insert & 0-defect file change; allows approved paragraph split
+        st_draft = run_dir / "staged" / "00_draft.md"
+        st_supp = run_dir / "staged" / "01_SUPPLEMENTARY.md"
+        st_refs = run_dir / "staged" / "99_REFERENCES.md"
+        orig_draft_bytes = st_draft.read_bytes()
+        orig_supp_bytes = st_supp.read_bytes()
+        orig_refs_bytes = st_refs.read_bytes()
+
+        sc_clean = self.run_json(PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir), "--json")
+        self.assertEqual(sc_clean["verdict"], "PASS")
+        self.assertEqual(sc_clean["untouched_pct"], 100.0)
+        self.assertEqual(sc_clean["violations"], [])
+
+        # Unapproved edit to Introduction paragraph
+        st_draft.write_text(
+            orig_draft_bytes.decode("utf-8").replace(
+                "Phage–host interactions remain difficult", "Phage–host links remain hard",
+            ),
+            encoding="utf-8",
+        )
+        sc_bad_edit = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir), "--json", fail=True,
+        )
+        self.assertEqual(sc_bad_edit["verdict"], "FAIL")
+        self.assertTrue(any(v["code"] == "SCOPE-CREEP" and v["op"] == "replace" for v in sc_bad_edit["violations"]))
+
+        # Unapproved paragraph insert under Introduction
+        st_draft.write_text(
+            orig_draft_bytes.decode("utf-8").replace(
+                "However, structural determinants across taxonomic scales remain unresolved.",
+                "However, structural determinants across taxonomic scales remain unresolved.\n\nUnapproved inserted paragraph here.",
+            ),
+            encoding="utf-8",
+        )
+        sc_bad_ins = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir), "--json", fail=True,
+        )
+        self.assertTrue(any(v["code"] == "SCOPE-CREEP" and v["op"] == "insert" for v in sc_bad_ins["violations"]))
+
+        # Whitespace/EOL file change on supp_01 (which has 0 approved defects since D-05 was rejected)
+        st_draft.write_bytes(orig_draft_bytes)
+        st_supp.write_bytes(orig_supp_bytes + b"\n\n")
+        sc_bad_file = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir), "--json", fail=True,
+        )
+        self.assertTrue(any(v["code"] == "SCOPE-CREEP" and v["op"] == "file-changed" for v in sc_bad_file["violations"]))
+        st_supp.write_bytes(orig_supp_bytes)
+
+        # Valid in-scope edits: split approved D-01 paragraph into TWO paragraphs + edit both D-02 Discussion paragraphs
+        edited_txt = orig_draft_bytes.decode("utf-8").replace(
+            "Across 12,400 phage genomes, protein language model (PLM) embeddings achieved 84.2% accuracy (95% CI [82.1%, 86.3%], *P* = 1.4 × 10⁻¹², *n* = 1,240; replicate B: 83.7%, *P* = 2.1 × 10⁻¹¹; replicate C: 82.9%, *P* = 4.8 × 10⁻¹⁰; sensitivity threshold 0.0089; Fig. 1a, b; Extended Data Fig. 1; Supplementary Note 1) [2, 4–5].",
+            "Across 12,400 phage genomes, protein language model (PLM) embeddings achieved 84.2% accuracy (95% CI [82.1%, 86.3%], *P* = 1.4 × 10⁻¹², *n* = 1,240; Fig. 1a, b; Extended Data Fig. 1) [2, 4–5].\n\n"
+            "Replicate analyses remained consistent (replicate B: 83.7%, *P* = 2.1 × 10⁻¹¹; replicate C: 82.9%, *P* = 4.8 × 10⁻¹⁰; sensitivity threshold 0.0089; Supplementary Note 1).",
+        ).replace(
+            "Our results establish structural receptor modularity as a primary axis of phage host range [1, 6].",
+            "These findings establish structural receptor modularity as a primary determinant of phage host range [1, 6].",
+        ).replace(
+            "Comparative analysis across ecosystems highlights conserved receptor folds [2].",
+            "Cross-ecosystem comparisons reveal conserved receptor folds [2].",
+        )
+        st_draft.write_text(edited_txt, encoding="utf-8")
+        sc_split_ok = self.run_json(PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir), "--json")
+        self.assertEqual(sc_split_ok["verdict"], "PASS")
+        self.assertEqual(sc_split_ok["violations"], [])
+        self.assertGreater(sc_split_ok["modified_blocks"], 0)
+
+        # 6. Citation & Supplementary Note renumbering normalization (--allow-unregistered-renumber & passport.renumbered=True)
+        renum_draft = edited_txt.replace("[1, 3]", "[3, 1]").replace("Supplementary Note 2", "Supplementary Note 1")
+        st_draft.write_text(renum_draft, encoding="utf-8")
+        st_supp.write_text(
+            orig_supp_bytes.decode("utf-8")
+            .replace("## Supplementary Note 1 |", "## Supplementary Note __TMP__ |")
+            .replace("## Supplementary Note 2 |", "## Supplementary Note 1 |")
+            .replace("## Supplementary Note __TMP__ |", "## Supplementary Note 2 |"),
+            encoding="utf-8",
+        )
+        # Swap order/numbering of two reference entries in REFERENCES.md
+        ref_lines = orig_refs_bytes.decode("utf-8").splitlines()
+        swapped_refs = "\n".join(
+            ref_lines[:2]
+            + [ref_lines[3].replace("2. ", "1. ", 1), ref_lines[2].replace("1. ", "2. ", 1)]
+            + ref_lines[4:]
+        ) + "\n"
+        st_refs.write_text(swapped_refs, encoding="utf-8")
+
+        # Fails without flag when passport.renumbered is False
+        self.run_fail(
+            PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir),
+            expect_in="SCOPE-CREEP",
+        )
+        # Passes with explicit --allow-unregistered-renumber
+        sc_ren_flag = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir),
+            "--allow-unregistered-renumber", "--json",
+        )
+        self.assertEqual(sc_ren_flag["verdict"], "PASS")
+        self.assertTrue(sc_ren_flag["allow_unregistered_renumber"])
+
+        # Passes automatically without flag when passport.renumbered=True
+        self.run_ok(
+            PA_SCRIPTS / "passport.py", "set-phase", "--run-dir", str(run_dir),
+            "--phase", "surgical_edits_done", "--renumbered",
+        )
+        sc_ren_pp = self.run_json(PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir), "--json")
+        self.assertEqual(sc_ren_pp["verdict"], "PASS")
+        self.assertTrue(sc_ren_pp["allow_unregistered_renumber"])
+
+        # Real prose change in an unapproved paragraph STILL fails even under renumbering normalization!
+        st_draft.write_text(renum_draft.replace("Sampling remains biased", "Sampling stays skewed"), encoding="utf-8")
+        self.run_fail(
+            PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir),
+            "--allow-unregistered-renumber", expect_in="SCOPE-CREEP",
+        )
+        st_draft.write_text(renum_draft, encoding="utf-8")
+
+        # 7. verify --mark-verified: fails closed on undecided (proposed) and unfixed (approved), promotes fixed -> verified
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(run_dir),
+            "--id", "D-09", "--severity", "MINOR", "--category", "clarity", "--file", "draft",
+            "--anchor-regex", "Sampling remains biased",
+            "--summary", "Undecided item", "--proposed-fix", "Leave rejected",
+        )
+        v_undec = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "verify", "--run-dir", str(run_dir), "--mark-verified", "--json", fail=True,
+        )
+        self.assertEqual(v_undec["verdict"], "FAIL")
+        self.assertEqual(v_undec["undecided_ids"], ["D-09"])
+        self.assertEqual(set(v_undec["unfixed_approved_ids"]), {"D-01", "D-02"})
+
+        self.run_ok(PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(run_dir), "--id", "D-09", "--status", "rejected")
+        # Still fails because D-01 and D-02 are approved, not fixed
+        v_unfix = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "verify", "--run-dir", str(run_dir), "--mark-verified", "--json", fail=True,
+        )
+        self.assertEqual(v_unfix["undecided_ids"], [])
+        self.assertEqual(set(v_unfix["unfixed_approved_ids"]), {"D-01", "D-02"})
+
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(run_dir),
+            "--id", "D-01,D-02", "--status", "fixed", "--agent", "surgical-editor",
+        )
+        v_ok = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "verify", "--run-dir", str(run_dir), "--mark-verified", "--json",
+        )
+        self.assertEqual(v_ok["verdict"], "PASS")
+        self.assertEqual(v_ok["promoted_to_verified"], ["D-01", "D-02"])
+        self.assertEqual(v_ok["counts"]["verified"], 2)
+        self.assertEqual(v_ok["counts"]["fixed"], 0)
+        reg_after = json.loads((run_dir / "defect_register.json").read_text(encoding="utf-8"))
+        st_by_id = {d["id"]: d["status"] for d in reg_after["defects"]}
+        self.assertEqual(st_by_id["D-01"], "verified")
+        self.assertEqual(st_by_id["D-02"], "verified")
+        self.assertEqual(st_by_id["D-05"], "rejected")
+
+    # v2.0 Pillar 2B: --mode auto/surgical/audit-only, --overwrite cleanup, manifest_ops guards & full surgical E2E
+    def test_v20_p2b_modes_routing_surgical_e2e_and_guards(self) -> None:
+        paths = self._write_synthetic_bundle()
+
+        # 1. --mode auto: <=4500w routes to surgical; >4500w routes to architecture
+        auto_short_run = self.tmp / "p2b_auto_short"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py", "--mode", "auto",
+            "--draft", str(paths["draft"]), "--supp", str(paths["supp"]), "--refs", str(paths["refs"]),
+            "--out", str(auto_short_run),
+        )
+        m_short = self.load_manifest(auto_short_run)
+        self.assertEqual(m_short["version"], 3)
+        self.assertEqual(m_short["requested_mode"], "auto")
+        self.assertEqual(m_short["run_mode"], "surgical")
+        self.assertIn("<= 4500", m_short["mode_reason"])
+        self.assertLessEqual(m_short["main_prose_words"], 4500)
+        self.assertEqual(m_short["sections"], [])
+        self.assertTrue(m_short["heading_index"])
+        self.assertTrue((auto_short_run / "staged").is_dir())
+        self.assertFalse((auto_short_run / "sections").exists())
+        self.assertTrue((auto_short_run / "defect_register.json").is_file())
+        self.assertEqual(self.load_passport(auto_short_run)["run_mode"], "surgical")
+
+        # >4500w draft routes to architecture via --mode auto
+        long_draft = self.tmp / "p2b_long_draft.md"
+        big_para = " ".join(f"token{i}" for i in range(1, 2401)) + "."
+        long_draft.write_text(
+            "# Large Manuscript\n\n## Abstract\n\nSummary text.\n\n## Introduction\n\nIntro text.\n\n"
+            f"## Results\n\n### Part A\n\n{big_para}\n\n### Part B\n\n{big_para}\n\n"
+            "## Discussion\n\nClosing thoughts.\n",
+            encoding="utf-8",
+        )
+        auto_long_run = self.tmp / "p2b_auto_long"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py", "--mode", "auto",
+            "--draft", str(long_draft), "--out", str(auto_long_run),
+        )
+        m_long = self.load_manifest(auto_long_run)
+        self.assertEqual(m_long["requested_mode"], "auto")
+        self.assertEqual(m_long["run_mode"], "architecture")
+        self.assertIn("> 4500", m_long["mode_reason"])
+        self.assertGreater(m_long["main_prose_words"], 4500)
+        self.assertTrue((auto_long_run / "sections").is_dir())
+        self.assertFalse((auto_long_run / "staged").exists())
+        self.assertTrue((auto_long_run / "defect_register.json").is_file())
+
+        # 2. --overwrite cleans staged/ and defect_register.json when switching modes
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(auto_short_run),
+            "--severity", "MINOR", "--category", "clarity", "--file", "draft",
+            "--whole-file", "--summary", "Temp defect", "--proposed-fix", "Will be wiped by --overwrite",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py", "--mode", "architecture", "--overwrite",
+            "--draft", str(paths["draft"]), "--out", str(auto_short_run),
+        )
+        self.assertEqual(self.load_manifest(auto_short_run)["run_mode"], "architecture")
+        self.assertFalse((auto_short_run / "staged").exists())
+        self.assertTrue((auto_short_run / "sections").is_dir())
+        wiped_reg = json.loads((auto_short_run / "defect_register.json").read_text(encoding="utf-8"))
+        self.assertEqual(wiped_reg["defects"], [])
+
+        # 3. --mode audit-only: zero staged/ or sections/; assemble_manuscript.py, manifest_ops.py & mark-section exit 1
+        audit_run = self.tmp / "p2b_audit_only"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py", "--mode", "audit-only",
+            "--draft", str(paths["draft"]), "--supp", str(paths["supp"]), "--out", str(audit_run),
+        )
+        m_aud = self.load_manifest(audit_run)
+        self.assertEqual(m_aud["run_mode"], "audit-only")
+        self.assertFalse((audit_run / "staged").exists())
+        self.assertFalse((audit_run / "sections").exists())
+        self.assertTrue((audit_run / "baseline").is_dir())
+        self.assertTrue((audit_run / "defect_register.json").is_file())
+        self.assertTrue(all(s["staged_file"] is None and s["assembled_file"] is None for s in m_aud["sources"]))
+        self.run_ok(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(audit_run))
+        pp_aud = self.run_json(PA_SCRIPTS / "passport.py", "status", "--run-dir", str(audit_run), "--json")
+        self.assertEqual(pp_aud["run_mode"], "audit-only")
+        self.run_fail(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(audit_run),
+            expect_rc=1, expect_in="audit-only",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(audit_run), "--apply-staged",
+            expect_rc=1, expect_in="audit-only",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "manifest_ops.py", "set-editable", "--run-dir", str(audit_run),
+            "--role", "backmatter", "--editable", "false",
+            expect_rc=1, expect_in="architecture",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "passport.py", "mark-section", "--run-dir", str(audit_run),
+            "--section", "intro", "--agent", "tester",
+            expect_rc=1, expect_in="architecture",
+        )
+
+        # 4. Full surgical end-to-end lifecycle
+        orig_shas = {k: sha256(paths[k]) for k in ("draft", "supp", "refs")}
+        surg_run = self.tmp / "p2b_surgical_e2e"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py", "--mode", "surgical",
+            "--draft", str(paths["draft"]), "--supp", str(paths["supp"]),
+            "--refs", str(paths["refs"]), "--figure-spec", str(paths["figspec"]),
+            "--out", str(surg_run),
+        )
+        m_surg = self.load_manifest(surg_run)
+        self.assertEqual(m_surg["run_mode"], "surgical")
+        self.assertEqual(m_surg["sections"], [])
+        self.assertFalse((surg_run / "sections").exists())
+        self.assertTrue((surg_run / "staged").is_dir())
+        self.assertTrue(m_surg["heading_index"])
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(surg_run), "--verify-roundtrip")
+
+        # manifest_ops.py rejects ALL 7 section-mutation subcommands in surgical mode
+        dummy_new_src = self.tmp / "dummy_new_supp.md"
+        for sub_args in (
+            ("reorder", "--run-dir", str(surg_run), "--source", "draft", "--ids", "intro"),
+            ("add-section", "--run-dir", str(surg_run), "--source", "draft", "--id", "x1", "--role", "results", "--heading", "H"),
+            ("add-source", "--run-dir", str(surg_run), "--kind", "supplement", "--path", str(dummy_new_src)),
+            ("set-editable", "--run-dir", str(surg_run), "--role", "backmatter", "--editable", "false"),
+            ("revert-section", "--run-dir", str(surg_run), "--section", "intro"),
+            ("merge-sections", "--run-dir", str(surg_run), "--into", "r1", "--from", "r2"),
+            ("split-section", "--run-dir", str(surg_run), "--id", "r1", "--new-id", "r1b", "--heading", "H", "--after-paragraph", "1"),
+        ):
+            self.run_fail(
+                PA_SCRIPTS / "manifest_ops.py", *sub_args,
+                expect_rc=1, expect_in="only supported in 'architecture' mode",
+            )
+        self.run_fail(
+            PA_SCRIPTS / "passport.py", "mark-section", "--run-dir", str(surg_run),
+            "--section", "intro", "--agent", "tester",
+            expect_rc=1, expect_in="architecture",
+        )
+
+        # Register defects & approve Gate 2
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(surg_run),
+            "--severity", "MAJOR", "--category", "clarity", "--file", "draft",
+            "--heading-scope", "Abstract", "--paragraph-index", "1",
+            "--summary", "Clarify Abstract phrasing", "--proposed-fix", "Tighten Abstract wording",
+            "--owner", "surgical-editor",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(surg_run),
+            "--severity", "MAJOR", "--category", "clarity", "--file", "draft",
+            "--anchor-regex", "Chimaeric tail swaps accounted for 61.5%",
+            "--summary", "Clarify tail swap sentence", "--proposed-fix", "Refine tail swap sentence",
+            "--owner", "surgical-editor",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(surg_run),
+            "--severity", "MINOR", "--category", "voice", "--file", "draft",
+            "--anchor-regex", "Sampling remains biased",
+            "--summary", "Optional limitations tweak", "--proposed-fix", "Skip at Gate 2",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(surg_run),
+            "--id", "D-01,D-02", "--status", "approved", "--agent", "coordinator",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(surg_run),
+            "--id", "D-03", "--status", "rejected", "--agent", "coordinator",
+        )
+
+        # Lock approved defects in passport & test post-lock tamper rejection on unauthorized D-99
+        self.run_ok(
+            PA_SCRIPTS / "passport.py", "set-phase", "--run-dir", str(surg_run),
+            "--phase", "surgical_gate_approved", "--lock-approved-defects",
+        )
+        self.assertEqual(self.load_passport(surg_run)["approved_defect_ids"], ["D-01", "D-02"])
+        self.run_ok(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(surg_run))
+
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(surg_run),
+            "--id", "D-99", "--severity", "MINOR", "--category", "clarity", "--file", "draft",
+            "--anchor-regex", "Our results establish structural receptor modularity",
+            "--summary", "Unauthorized post-lock defect", "--proposed-fix", "Should fail tamper check",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(surg_run),
+            "--id", "D-99", "--status", "approved", "--agent", "rogue",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(surg_run),
+            expect_rc=1, expect_in="D-99",
+        )
+        # Rejecting D-99 restores valid lock state
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(surg_run),
+            "--id", "D-99", "--status", "rejected", "--agent", "coordinator",
+        )
+        self.run_ok(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(surg_run))
+
+        # Out-of-scope edit rejected by BOTH --write-audit-hashes and --apply-staged
+        st_draft = surg_run / "staged" / "00_draft.md"
+        base_draft_txt = (surg_run / "baseline" / "00_draft.md").read_text(encoding="utf-8")
+        st_draft.write_text(
+            base_draft_txt.replace(
+                "Our results establish structural receptor modularity",
+                "Our unapproved Discussion rewrite claims structural receptor modularity",
+            ),
+            encoding="utf-8",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(surg_run), "--write-audit-hashes",
+            expect_rc=1, expect_in="SCOPE-CREEP",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(surg_run), "--apply-staged",
+            expect_rc=1, expect_in="SCOPE-CREEP",
+        )
+
+        # Valid in-scope edits to D-01 (Abstract) & D-02 (Results tail swaps) ONLY
+        valid_edited = base_draft_txt.replace(
+            "Bacteriophages shape microbial ecosystems across biomes [1]. Here we show that receptor-binding protein (RBP) folding predicts host family with 84.2% accuracy across 12,400 genomes (Fig. 1a) [2].",
+            "Bacteriophages structure microbial communities across diverse biomes [1]. Here we demonstrate that receptor-binding protein (RBP) folding predicts host family at 84.2% accuracy across 12,400 genomes (Fig. 1a) [2].",
+        ).replace(
+            "Chimaeric tail swaps accounted for 61.5% of recent host jumps (18 of 29 clades, *P* = 0.0031, Fig. 2a; Supplementary Note 2) [6].",
+            "Chimaeric tail-fibre swaps explained 61.5% of recent cross-genus host jumps (18 of 29 clades, *P* = 0.0031, Fig. 2a; Supplementary Note 2) [6].",
+        )
+        st_draft.write_text(valid_edited, encoding="utf-8")
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(surg_run),
+            "--id", "D-01,D-02", "--status", "fixed", "--agent", "surgical-editor",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "passport.py", "set-phase", "--run-dir", str(surg_run), "--phase", "surgical_edits_done",
+        )
+
+        # --check-scope PASS + refresh reverse_outline_diff.md & phase3_word_diff.md (no assembled/ dir!)
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(surg_run), "--check-scope")
+        self.assertFalse((surg_run / "assembled").exists())
+        self.assertTrue((surg_run / "context" / "reverse_outline_diff.md").is_file())
+        self.assertTrue((surg_run / "context" / "phase3_word_diff.md").is_file())
+
+        # --write-audit-hashes --stage-verify-shadow
+        self.run_ok(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(surg_run),
+            "--write-audit-hashes", "--stage-verify-shadow",
+        )
+        self.assertTrue((surg_run / "assembled_audit.sha256.json").is_file())
+        shadow_draft = surg_run / "verify_shadow" / paths["draft"].parent.name / paths["draft"].name
+        self.assertTrue(shadow_draft.is_file())
+        self.assertEqual(sha256(shadow_draft), sha256(st_draft))
+
+        self.run_ok(
+            PA_SCRIPTS / "passport.py", "set-phase", "--run-dir", str(surg_run),
+            "--phase", "phase_3_staged_locked", "--audit-verdict", "PASS",
+        )
+        self.run_ok(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(surg_run))
+
+        # defect_register verify --mark-verified + passport lock still valid after verified promotion
+        ver_j = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "verify", "--run-dir", str(surg_run), "--mark-verified", "--json",
+        )
+        self.assertEqual(ver_j["verdict"], "PASS")
+        self.assertEqual(ver_j["promoted_to_verified"], ["D-01", "D-02"])
+        self.run_ok(PA_SCRIPTS / "passport.py", "verify-resume", "--run-dir", str(surg_run))
+
+        # --apply-staged --write-revision-diff (asserts embedded defect register & untouched-block stats)
+        self.run_ok(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(surg_run),
+            "--apply-staged", "--write-revision-diff",
+        )
+        self.assertEqual(sha256(paths["draft"]), sha256(st_draft))
+        self.assertNotEqual(sha256(paths["draft"]), orig_shas["draft"])
+        rev_diff = (surg_run / "REVISION_DIFF.md").read_text(encoding="utf-8")
+        self.assertIn("## Defect Register & Untouched-Block Conservation", rev_diff)
+        self.assertIn("Untouched-block conservation:", rev_diff)
+        self.assertIn("Scope lock: **PASS**", rev_diff)
+        self.assertIn("`D-01`", rev_diff)
+        self.assertIn("`D-02`", rev_diff)
+
+        pp_applied = self.load_passport(surg_run)
+        self.assertTrue(pp_applied["applied"])
+        self.assertEqual(pp_applied["phase"], "applied")
+        backup_dir = pp_applied["backup_dir"]
+        self.assertTrue(backup_dir and Path(backup_dir).is_dir())
+
+        # --restore-backup exact SHA-256 restore
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--restore-backup", backup_dir)
+        for k, exp_sha in orig_shas.items():
+            self.assertEqual(sha256(paths[k]), exp_sha, msg=f"Restore SHA-256 mismatch for {k}")
+
+    # v2.0 Pillar 3: architecture mode scope check unioning D-IDs + transfer_ledger + merge/split lineage vs KEEP guard
+    def test_v20_p3_architecture_mode_scope_check_lineage_and_transfers(self) -> None:
+        arch_dir = self.tmp / "p3_bundle"
+        arch_dir.mkdir()
+        draft_p = arch_dir / "draft.md"
+        supp_p = arch_dir / "SUPPLEMENTARY.md"
+        draft_p.write_text(
+            "# Architecture Scope Study\n\n"
+            "## Abstract\n\n"
+            "Structural embeddings predict phage host families across curated viral genomes [1].\n\n"
+            "## Introduction\n\n"
+            "This KEEP Introduction paragraph must remain byte-identical throughout the run [1].\n\n"
+            "## Results\n\n"
+            "### Alpha embeddings separate viral lineages\n\n"
+            "First paragraph of Results section one describes baseline clustering (84.2% accuracy) [1].\n\n"
+            "Second paragraph of Results section one describes split-target validation (83.7% accuracy) [1].\n\n"
+            "### Beta tail swaps drive host expansion\n\n"
+            "Tail swaps accounted for 61.5% of recent cross-genus jumps [1].\n\n"
+            "### Gamma replicate controls confirm robustness\n\n"
+            "Replicate controls retained 82.9% accuracy across held-out families [1].\n\n"
+            "## Discussion\n\n"
+            "First Discussion paragraph targeted by an approved defect D-01 [1].\n\n"
+            "Second Discussion paragraph NOT covered by any defect and must stay untouched.\n\n"
+            "## Methods\n\n"
+            "### Curation and filtering\n\n"
+            "Extra sensitivity parameter sweep detail (threshold 0.0089) will be demoted to Supplement.\n\n"
+            "Core curation pipeline retained 12,400 genomes at >=90% completeness [1].\n\n"
+            "## References\n\n"
+            "1. Alpha, A. Study. Nature 600, 1-10 (2024).\n",
+            encoding="utf-8",
+        )
+        supp_p.write_text(
+            "# Supplementary Information\n\n"
+            "## Supplementary Note 1 | Sensitivity sweeps\n\n"
+            "Baseline sensitivity analysis summary.\n",
+            encoding="utf-8",
+        )
+
+        run_dir = self.tmp / "p3_arch_run"
+        self.run_ok(
+            PA_SCRIPTS / "split_manuscript.py", "--mode", "architecture",
+            "--draft", str(draft_p), "--supp", str(supp_p), "--out", str(run_dir),
+        )
+        m = self.load_manifest(run_dir)
+        self.assertEqual(m["run_mode"], "architecture")
+        res_ids = [s["id"] for s in m["sections"] if s["role"] == "results"]
+        self.assertEqual(len(res_ids), 3)
+        r1_id, r2_id, r3_id = res_ids
+        meth_id = next(s["id"] for s in m["sections"] if s["role"] == "methods")
+        supp_note_id = next(
+            s["id"] for s in m["sections"]
+            if s["role"] == "supplement" and "Supplementary Note" in s.get("heading", "")
+        )
+
+        # 1. Register & approve D-01 targeting ONLY paragraph 1 of discussion
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "add", "--run-dir", str(run_dir),
+            "--severity", "MAJOR", "--category", "clarity", "--file", "discussion",
+            "--paragraph-index", "1",
+            "--summary", "Tighten Discussion ¶1", "--proposed-fix", "Refine Discussion ¶1 wording",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "defect_register.py", "decide", "--run-dir", str(run_dir),
+            "--id", "D-01", "--status", "approved", "--agent", "coordinator",
+        )
+
+        # 2. Register & approve transfer T01 demoting Methods ¶1 -> Supplementary Note 1
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "demote-paragraph", "--run-dir", str(run_dir),
+            "--id", "T01", "--from", meth_id, "--to", supp_note_id,
+            "--paragraph", "1", "--summary", "Demote sensitivity sweep detail",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "decide", "--run-dir", str(run_dir),
+            "--id", "T01", "--status", "approved",
+        )
+
+        # 3. Gate-2 structural mutations: merge r3 into r2 (merged_from) and split r1 into r1 + r1_split (split_from)
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "merge-sections", "--run-dir", str(run_dir),
+            "--into", r2_id, "--from", r3_id, "--keep-subheadings",
+        )
+        self.run_ok(
+            PA_SCRIPTS / "manifest_ops.py", "split-section", "--run-dir", str(run_dir),
+            "--id", r1_id, "--new-id", "results_split_child",
+            "--heading", "Validation across split cohorts", "--after-paragraph", "1",
+        )
+
+        # 4. Perform valid authorized edits across all 3 mechanisms:
+        #    (a) D-01 in discussion ¶1
+        disc_p = self.section_path(run_dir, "discussion")
+        disc_orig = disc_p.read_text(encoding="utf-8")
+        disc_valid = disc_orig.replace(
+            "First Discussion paragraph targeted by an approved defect D-01 [1].",
+            "Refined Discussion opening paragraph resolving approved defect D-01 [1].",
+        )
+        disc_p.write_text(disc_valid, encoding="utf-8")
+
+        #    (b) T01 demotion execution (edits meth_id ¶1 & appends to supp_note_id)
+        self.run_ok(
+            PA_SCRIPTS / "transfer_ledger.py", "execute-demotion", "--run-dir", str(run_dir),
+            "--id", "T01", "--agent", "methods-1",
+        )
+
+        #    (c) Edit merged r2_id + both split parent r1_id and split child results_split_child
+        r2_p = self.section_path(run_dir, r2_id)
+        r2_p.write_text(
+            r2_p.read_text(encoding="utf-8").replace(
+                "Tail swaps accounted for 61.5%", "Tail swaps explained 61.5%",
+            ),
+            encoding="utf-8",
+        )
+        r1_p = self.section_path(run_dir, r1_id)
+        r1_p.write_text(
+            r1_p.read_text(encoding="utf-8").replace(
+                "describes baseline clustering", "quantifies baseline clustering",
+            ),
+            encoding="utf-8",
+        )
+        r1c_p = self.section_path(run_dir, "results_split_child")
+        r1c_p.write_text(
+            r1c_p.read_text(encoding="utf-8").replace(
+                "describes split-target validation", "quantifies split-target validation",
+            ),
+            encoding="utf-8",
+        )
+
+        # Both defect_register.py check-scope AND assemble_manuscript.py --check-scope PASS!
+        sc_ok = self.run_json(PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir), "--json")
+        self.assertEqual(sc_ok["verdict"], "PASS")
+        self.assertEqual(sc_ok["run_mode"], "architecture")
+        self.assertEqual(sc_ok["violations"], [])
+        self.assertGreater(sc_ok["untouched_blocks"], 0)
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--check-scope")
+
+        # 5. Unauthorized edit to KEEP section (intro) caught by BOTH check-scope & assemble_manuscript.py --check-scope
+        intro_p = self.section_path(run_dir, "intro")
+        intro_orig = intro_p.read_text(encoding="utf-8")
+        intro_p.write_text(
+            intro_orig.replace("must remain byte-identical", "was silently rewritten out of scope"),
+            encoding="utf-8",
+        )
+        sc_keep_fail = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir), "--json", fail=True,
+        )
+        self.assertEqual(sc_keep_fail["verdict"], "FAIL")
+        self.assertTrue(
+            any(v["code"] == "SCOPE-CREEP" and v["section_id"] == "intro" for v in sc_keep_fail["violations"]),
+            msg=f"Expected KEEP intro SCOPE-CREEP violation, got: {sc_keep_fail['violations']}",
+        )
+        self.run_fail(
+            PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--check-scope",
+            expect_rc=1, expect_in="SCOPE-CREEP",
+        )
+        intro_p.write_text(intro_orig, encoding="utf-8")
+
+        # 6. Unauthorized edit to unapproved paragraph ¶2 inside defect-scoped discussion ALSO caught!
+        disc_p.write_text(
+            disc_valid.replace(
+                "Second Discussion paragraph NOT covered by any defect and must stay untouched.",
+                "Second Discussion paragraph modified without an approved D-ID.",
+            ),
+            encoding="utf-8",
+        )
+        sc_p2_fail = self.run_json(
+            PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir), "--json", fail=True,
+        )
+        self.assertTrue(
+            any(v["code"] == "SCOPE-CREEP" and v["section_id"] == "discussion" for v in sc_p2_fail["violations"]),
+            msg=f"Expected discussion ¶2 SCOPE-CREEP violation, got: {sc_p2_fail['violations']}",
+        )
+        disc_p.write_text(disc_valid, encoding="utf-8")
+
+        # Clean again -> PASS
+        self.run_ok(PA_SCRIPTS / "defect_register.py", "check-scope", "--run-dir", str(run_dir))
+        self.run_ok(PA_SCRIPTS / "assemble_manuscript.py", "--run-dir", str(run_dir), "--check-scope")
 
 
 if __name__ == "__main__":

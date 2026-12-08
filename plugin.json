@@ -2,9 +2,9 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "paper-architect",
   "displayName": "Paper Architect",
-  "version": "1.6.2",
+  "version": "2.0.0",
   "license": "MIT",
-  "description": "Two-stage scientific manuscript suite bundling /paper-architect (multi-agent restructuring, Transfer Ledger & lossless density control) and /paper-polish (3-pass zero-number-mutation phrasing & voice polish).",
+  "description": "Scientific manuscript suite bundling /paper-architect (audit-only, scope-locked holistic surgical & multi-agent architecture modes with hard-invariant verification and lossless conservation) and /paper-polish (defect-anchored phrasing & voice polish).",
   "author": {
     "name": "Dennis Grishin",
     "url": "https://github.com/dengrish"
@@ -13,9 +13,9 @@
   "repository": "https://github.com/dengrish/paper-architect",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Restructure and optimize the presentation of my manuscript draft and supplement with /paper-architect",
-    "Audit section structure, figure alignment, and statistical density across my paper",
-    "Reorganize Results and Supplement sections so the main narrative highlights the core findings",
-    "Polish prose clarity, rhythm, and natural scientific voice with /paper-polish under a strict zero-number-mutation lock"
+    "Run /paper-architect in surgical mode on my manuscript draft with deterministic scope-locked defect fixes",
+    "Run a read-only /paper-architect audit-only review of my manuscript, supplement, and figure consistency",
+    "Restructure and rebalance Results and Supplement sections with /paper-architect in architecture mode",
+    "Polish prose clarity and natural scientific voice with /paper-polish under a strict zero-number-mutation lock"
   ]
 }

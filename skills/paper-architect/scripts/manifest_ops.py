@@ -58,6 +58,19 @@ def _load_manifest_or_err(run_dir: Path) -> dict | None:
         return None
 
 
+def _require_architecture_mode(manifest: dict, subcmd: str) -> bool:
+    """Reject section-mutation subcommands when manifest run_mode is not 'architecture'."""
+    run_mode = manifest.get("run_mode", "architecture")
+    if run_mode != "architecture":
+        print(
+            f"ERROR: `manifest_ops.py {subcmd}` is only supported in 'architecture' mode "
+            f"(current run_mode='{run_mode}'; section-level manifest mutations are disabled outside 'architecture' mode).",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
 def _existing_section_files(run_dir: Path, secs: list[dict]) -> set[str]:
     existing = {Path(s["file"]).name for s in secs}
     sec_dir = run_dir / "sections"
@@ -103,7 +116,7 @@ def cmd_reorder(run_dir: Path, source_id: str, ordered_ids: list[str]) -> int:
         return 1
     with _manifest_lock(run_dir):
         manifest = _load_manifest_or_err(run_dir)
-        if manifest is None:
+        if manifest is None or not _require_architecture_mode(manifest, "reorder"):
             return 1
         secs = manifest["sections"]
         if len(ordered_ids) != len(set(ordered_ids)):
@@ -434,7 +447,7 @@ def cmd_add_section(
         return 1
     with _manifest_lock(run_dir):
         manifest = _load_manifest_or_err(run_dir)
-        if manifest is None:
+        if manifest is None or not _require_architecture_mode(manifest, "add-section"):
             return 1
         src_by_id = {s["id"]: s for s in manifest["sources"]}
         if source_id not in src_by_id:
@@ -519,7 +532,7 @@ def cmd_add_section(
 def cmd_add_source(run_dir: Path, kind: str, target_path: Path, title: str | None) -> int:
     with _manifest_lock(run_dir):
         manifest = _load_manifest_or_err(run_dir)
-        if manifest is None:
+        if manifest is None or not _require_architecture_mode(manifest, "add-source"):
             return 1
         resolved = target_path.resolve()
         if any(Path(s["original_path"]).resolve() == resolved for s in manifest["sources"]):
@@ -664,7 +677,7 @@ def cmd_set_editable(
 
     with _manifest_lock(run_dir):
         manifest = _load_manifest_or_err(run_dir)
-        if manifest is None:
+        if manifest is None or not _require_architecture_mode(manifest, "set-editable"):
             return 1
         secs = manifest.get("sections", [])
         by_id = {s["id"]: s for s in secs}
@@ -706,7 +719,7 @@ def cmd_revert_section(run_dir: Path, sec_id: str, force: bool = False) -> int:
     """
     with _manifest_lock(run_dir):
         manifest = _load_manifest_or_err(run_dir)
-        if manifest is None:
+        if manifest is None or not _require_architecture_mode(manifest, "revert-section"):
             return 1
         sec = next((s for s in manifest.get("sections", []) if s["id"] == sec_id), None)
         if sec is None:
@@ -878,7 +891,7 @@ def cmd_merge_sections(
 
     with _manifest_lock(run_dir):
         manifest = _load_manifest_or_err(run_dir)
-        if manifest is None:
+        if manifest is None or not _require_architecture_mode(manifest, "merge-sections"):
             return 1
 
         secs = manifest.get("sections", [])
@@ -1144,7 +1157,7 @@ def cmd_split_section(
 
     with _manifest_lock(run_dir):
         manifest = _load_manifest_or_err(run_dir)
-        if manifest is None:
+        if manifest is None or not _require_architecture_mode(manifest, "split-section"):
             return 1
 
         secs = manifest.get("sections", [])

@@ -100,20 +100,139 @@ def _join_sections_clean(chunks: list[bytes], eol: bytes) -> bytes:
     return (b"\xef\xbb\xbf" + joined) if has_bom else joined
 
 
+def _reject_audit_only(manifest: dict, action: str) -> tuple[bool, list[str]] | None:
+    """Refuse staging/assembly/export/hash/apply operations in read-only 'audit-only' mode."""
+    if manifest.get("run_mode", "architecture") == "audit-only":
+        return False, [
+            f"ABORT: {action} is forbidden in 'audit-only' mode (read-only diagnostic run; no staged/ or assembled/ files exist). "
+            f"Re-initialize with `split_manuscript.py --mode surgical` (or `--mode architecture`) to edit files."
+        ]
+    return None
+
+
+def _staged_rel_path(src: dict) -> str | None:
+    return src.get("staged_file") or src.get("assembled_file")
+
+
+def _passport_renumbered(run_dir: Path) -> bool:
+    pp_p = run_dir / "passport.json"
+    if not pp_p.is_file():
+        return False
+    try:
+        return bool(ps.load_json(pp_p).get("renumbered"))
+    except Exception:
+        return False
+
+
+def _run_scope_check(run_dir: Path) -> tuple[bool, dict, list[str]]:
+    import defect_register as dr
+    return dr.check_scope(run_dir, allow_unregistered_renumber=_passport_renumbered(run_dir))
+
+
 def assemble_and_verify(
     run_dir: Path,
     verify_roundtrip: bool = False,
     check_ledger: bool = False,
+    check_scope: bool = False,
 ) -> tuple[bool, list[str]]:
     manifest_path = run_dir / "manifest.json"
     if not manifest_path.is_file():
         return False, [f"ERROR: manifest.json not found in {run_dir}"]
 
     manifest = ps.load_json(manifest_path)
-    asm_dir = run_dir / "assembled"
-    asm_dir.mkdir(parents=True, exist_ok=True)
+    rejected = _reject_audit_only(manifest, "assemble_manuscript.py")
+    if rejected is not None:
+        return rejected
+
+    run_mode = manifest.get("run_mode", "architecture")
     msgs: list[str] = []
     all_ok = True
+
+    if run_mode == "surgical":
+        draft_staged_path: Path | None = None
+        for src in manifest["sources"]:
+            src_id = src["id"]
+            st_rel = _staged_rel_path(src)
+            if not st_rel:
+                return False, [f"ERROR: source '{src_id}' missing staged_file in manifest.json"]
+            st_path = run_dir / st_rel
+            if not st_path.is_file():
+                return False, [f"ERROR: staged file missing for {src_id}: {st_path}"]
+            st_bytes = st_path.read_bytes()
+            st_sha = ps.sha256_bytes(st_bytes)
+            if src.get("kind") == "draft":
+                draft_staged_path = st_path
+
+            if verify_roundtrip:
+                expected_sha = src.get("baseline_sha256")
+                if src.get("is_new"):
+                    msgs.append(f"ROUNDTRIP SKIP [{src_id}]: new file {src['basename']}")
+                elif st_sha == expected_sha:
+                    msgs.append(f"ROUNDTRIP OK [{src_id}]: {src['basename']} (sha256={st_sha[:12]}...)")
+                else:
+                    all_ok = False
+                    msgs.append(
+                        f"ROUNDTRIP FAIL [{src_id}]: {src['basename']} "
+                        f"(expected {str(expected_sha)[:12]}..., got {st_sha[:12]}...)"
+                    )
+            else:
+                msgs.append(f"STAGED [{src_id}]: {st_path} ({len(st_bytes):,} bytes)")
+
+        if not verify_roundtrip:
+            try:
+                import split_manuscript as sm
+                ctx_dir = run_dir / "context"
+                ctx_dir.mkdir(parents=True, exist_ok=True)
+                if draft_staged_path is not None:
+                    cur_ro = sm.extract_reverse_outline_from_file(draft_staged_path)
+                    ps.atomic_write_bytes(ctx_dir / "reverse_outline_assembled.md", cur_ro.encode("utf-8"))
+                    base_ro_p = ctx_dir / "reverse_outline_baseline.md"
+                    if base_ro_p.is_file():
+                        base_ro = ps.read_utf8_exact(base_ro_p)
+                        diff_lines = list(
+                            difflib.unified_diff(
+                                base_ro.splitlines(keepends=True),
+                                cur_ro.splitlines(keepends=True),
+                                fromfile="reverse_outline_baseline.md",
+                                tofile="reverse_outline_assembled.md",
+                                n=2,
+                            )
+                        )
+                        diff_md = (
+                            "# Reverse Outline Diff (Baseline -> Staged)\n\n"
+                            + ("_No paragraph-opening changes detected._\n" if not diff_lines else "```diff\n" + "".join(diff_lines) + "```\n")
+                        )
+                        ps.atomic_write_bytes(ctx_dir / "reverse_outline_diff.md", diff_md.encode("utf-8"))
+            except Exception as exc:
+                msgs.append(f"WARNING: failed to refresh reverse outline diff: {exc}")
+
+            try:
+                p3_path = write_phase3_word_diff(run_dir, manifest)
+                if p3_path is not None:
+                    msgs.append(f"PHASE3 WORD DIFF WRITTEN: {p3_path}")
+            except Exception as exc:
+                msgs.append(f"WARNING: failed to emit context/phase3_word_diff.md: {exc}")
+
+        if check_ledger:
+            if (run_dir / "transfer_ledger.json").is_file():
+                import transfer_ledger as tl
+                l_ok, l_msgs = tl.verify_ledger(run_dir, use_assembled=True)
+                msgs.extend(l_msgs)
+                if not l_ok:
+                    all_ok = False
+            else:
+                msgs.append("NOTE: transfer_ledger.json not present in surgical mode (skipped).")
+
+        if check_scope:
+            s_ok, _s_rep, s_msgs = _run_scope_check(run_dir)
+            msgs.extend(s_msgs)
+            if not s_ok:
+                all_ok = False
+
+        return all_ok, msgs
+
+    asm_dir = run_dir / "assembled"
+    asm_dir.mkdir(parents=True, exist_ok=True)
 
     known_src_ids = {s["id"] for s in manifest["sources"]}
     sections_by_src: dict[str, list[dict]] = {}
@@ -204,6 +323,12 @@ def assemble_and_verify(
         l_ok, l_msgs = tl.verify_ledger(run_dir, use_assembled=True)
         msgs.extend(l_msgs)
         if not l_ok:
+            all_ok = False
+
+    if check_scope:
+        s_ok, _s_rep, s_msgs = _run_scope_check(run_dir)
+        msgs.extend(s_msgs)
+        if not s_ok:
             all_ok = False
 
     return all_ok, msgs
@@ -710,6 +835,10 @@ def write_phase3_word_diff(run_dir: Path, manifest: dict | None = None) -> Path 
     for sec in manifest.get("sections", []):
         secs_by_src.setdefault(sec.get("source_id", ""), []).append(sec)
 
+    is_surgical = manifest.get("run_mode", "architecture") == "surgical"
+    target_dir_lbl = "staged" if is_surgical else "assembled"
+    unit_lbl = "file(s)" if is_surgical else "section(s)"
+
     blocks: list[tuple[str, str]] = []
     modified_secs = 0
     unchanged_secs = 0
@@ -717,7 +846,10 @@ def write_phase3_word_diff(run_dir: Path, manifest: dict | None = None) -> Path 
 
     for src in manifest.get("sources", []):
         src_id = src["id"]
-        asm_p = run_dir / src["assembled_file"]
+        st_rel = _staged_rel_path(src)
+        if not st_rel:
+            continue
+        asm_p = run_dir / st_rel
         base_p = run_dir / src["baseline_file"]
         if not asm_p.is_file():
             continue
@@ -725,7 +857,7 @@ def write_phase3_word_diff(run_dir: Path, manifest: dict | None = None) -> Path 
         new_bytes = asm_p.read_bytes()
         src_secs = secs_by_src.get(src_id, [])
 
-        if base_sec_dir.is_dir() and _can_section_diff_source(run_dir, src, src_secs, new_bytes):
+        if (not is_surgical) and base_sec_dir.is_dir() and _can_section_diff_source(run_dir, src, src_secs, new_bytes):
             _, _, _, entries = _iter_source_diff_entries(
                 run_dir, src, src_secs, "assembled",
                 _compact_word_diff, _compact_word_diff_bytes, preview_cap=30,
@@ -757,25 +889,26 @@ def write_phase3_word_diff(run_dir: Path, manifest: dict | None = None) -> Path 
                 body_lines = new_bytes.decode("utf-8", errors="replace").splitlines()
                 preview_lines = body_lines[:30]
                 tail_note = [f"... (+{len(body_lines) - 30} more lines)"] if len(body_lines) > 30 else []
-                diff_txt = f"--- /dev/null\n+++ assembled/{src['basename']} (NEW)\n" + "\n".join(
+                diff_txt = f"--- /dev/null\n+++ {target_dir_lbl}/{src['basename']} (NEW)\n" + "\n".join(
                     [*(f"+{ln}" for ln in preview_lines), *tail_note]
                 )
                 blocks.append((f"`{src_id}` — `{src['basename']}` (NEW)", diff_txt))
             else:
                 modified_secs += 1
-                d_txt = _compact_word_diff(base_p, asm_p, f"baseline/{src['basename']}", f"assembled/{src['basename']}")
+                d_txt = _compact_word_diff(base_p, asm_p, f"baseline/{src['basename']}", f"{target_dir_lbl}/{src['basename']}")
                 if d_txt.strip():
                     blocks.append((f"`{src_id}` — `{src['basename']}`", d_txt.rstrip()))
 
+    hdr_target = "Staged" if is_surgical else "Assembled"
     md_lines: list[str] = [
-        "# Phase 3 Word-Level Diff (Baseline -> Assembled)",
+        f"# Phase 3 Word-Level Diff (Baseline -> {hdr_target})",
         "",
-        "_Auto-generated compact sentence-cropped word diff for `chief-editor` semantic-preservation audit before sign-off._",
-        f"_Summary: {modified_secs} modified section(s), {new_secs} new section(s), {unchanged_secs} unchanged section(s) omitted._",
+        "_Auto-generated compact sentence-cropped word diff for semantic-preservation audit before sign-off._",
+        f"_Summary: {modified_secs} modified {unit_lbl}, {new_secs} new {unit_lbl}, {unchanged_secs} unchanged {unit_lbl} omitted._",
         "",
     ]
     if not blocks:
-        md_lines.append("_No textual differences detected between baseline and assembled outputs._")
+        md_lines.append(f"_No textual differences detected between baseline and {target_dir_lbl} outputs._")
     else:
         for title, body in blocks:
             md_lines.extend([f"## {title}", "", "````diff", body.rstrip(), "````", ""])
@@ -809,11 +942,17 @@ def _word_or_unified_diff(old_path: Path, new_path: Path, old_label: str | None 
 
 
 def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bool, list[str]]:
-    """Emit a coauthor-friendly REVISION_DIFF.md with section-scoped windowed word diffs, Reverse Outline diff, and Companion Sync Check."""
+    """Emit a coauthor-friendly REVISION_DIFF.md with section-scoped windowed word diffs, Defect Register & untouched-block stats, Reverse Outline diff, and Companion Sync Check."""
     manifest_p = run_dir / "manifest.json"
     if not manifest_p.is_file():
         return False, [f"ERROR: manifest.json not found in {run_dir}"]
     manifest = ps.load_json(manifest_p)
+    rejected = _reject_audit_only(manifest, "--write-revision-diff")
+    if rejected is not None:
+        return rejected
+
+    run_mode = manifest.get("run_mode", "architecture")
+    is_surgical = run_mode == "surgical"
     dest = out_path if out_path is not None else (run_dir / "REVISION_DIFF.md")
     dest.parent.mkdir(parents=True, exist_ok=True)
     warn_msgs: list[str] = []
@@ -848,10 +987,11 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         fr_body = re.sub(r"^#\s+[^\n]+\n+", "", fr_body)
         if fr_body:
             lines.extend(["## Final Editorial Improvement Review (Before -> After)", "", fr_body, ""])
+    target_hdr = "Staged" if is_surgical else "Assembled"
     lines.extend([
-        "## File Summary (Baseline -> Assembled)",
+        f"## File Summary (Baseline -> {target_hdr})",
         "",
-        "| Source | File | Status | Baseline Words | Assembled Words | Delta |",
+        f"| Source | File | Status | Baseline Words | {target_hdr} Words | Delta |",
         "|---|---|---|---:|---:|---:|",
     ])
     file_diffs: list[tuple[str, str]] = []
@@ -860,7 +1000,10 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         secs_by_src.setdefault(sec.get("source_id", ""), []).append(sec)
 
     for src in manifest.get("sources", []):
-        asm_p = run_dir / src["assembled_file"]
+        st_rel = _staged_rel_path(src)
+        if not st_rel:
+            return False, [f"ERROR: source '{src['id']}' missing staged/assembled file in manifest.json"]
+        asm_p = run_dir / st_rel
         base_p = run_dir / src["baseline_file"]
         if not asm_p.is_file():
             return False, [f"ERROR: staged assembled file missing: {asm_p}"]
@@ -878,7 +1021,7 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         # Prefer per-section diffs (`baseline_sections/*` vs `sections/*`) when `assembled/` matches joined `sections/`
         # so paragraph splits & heading renames never misalign across section boundaries!
         src_secs = secs_by_src.get(src["id"], [])
-        if _can_section_diff_source(run_dir, src, src_secs, new_bytes):
+        if (not is_surgical) and _can_section_diff_source(run_dir, src, src_secs, new_bytes):
             reordered, _, _, entries = _iter_source_diff_entries(
                 run_dir, src, src_secs, "final",
                 _word_or_unified_diff, _word_or_unified_diff_bytes, preview_cap=None,
@@ -893,67 +1036,91 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
         else:
             file_diffs.append((f"{src['basename']} (`{src['id']}`)", _word_or_unified_diff(base_p, asm_p, f"baseline/{src['basename']}", f"final/{src['basename']}")))
 
-    lines.extend([
-        "",
-        "## Section Architecture & Density Delta (Baseline -> Final)",
-        "",
-        "| ID | Role | Words | ¶s | Max ¶w | Nums/Sent | Parens/Sent | >60w | Crowded |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---|",
-    ])
-    import split_manuscript as sm
-    unchanged_cnt = 0
-    for sec in manifest.get("sections", []):
-        if not sec.get("editable") and sec.get("role") not in ("abstract", "intro", "results", "discussion"):
-            continue
-        sec_p = run_dir / sec["file"]
-        if not sec_p.is_file():
-            continue
-        b_rel = sec.get("baseline_section_file")
-        is_merged = bool(sec.get("merged_from") or sec.get("merged_from_files"))
-        if not sec.get("is_new") and not is_merged and b_rel and (run_dir / b_rel).is_file():
-            if (run_dir / b_rel).read_bytes() == sec_p.read_bytes():
-                unchanged_cnt += 1
+    if (run_dir / "defect_register.json").is_file():
+        lines.extend(["", "## Defect Register & Untouched-Block Conservation", ""])
+        try:
+            import defect_register as dr
+            sc_ok, sc_rep, _sc_msgs = _run_scope_check(run_dir)
+            tot_b = sc_rep.get("total_blocks", 0)
+            mod_b = sc_rep.get("modified_blocks", 0)
+            unt_b = sc_rep.get("untouched_blocks", max(0, tot_b - mod_b))
+            unt_pct = sc_rep.get("untouched_pct", (100.0 * unt_b / tot_b) if tot_b else 100.0)
+            viol_n = len(sc_rep.get("violations") or [])
+            sc_status = "PASS" if sc_ok else f"FAIL ({viol_n} scope violation(s))"
+            lines.append(
+                f"- **Untouched-block conservation:** {unt_b}/{tot_b} blocks untouched ({unt_pct:.1f}%) | "
+                f"{mod_b} modified block(s) | Scope lock: **{sc_status}**"
+            )
+            lines.append("")
+            dr_md = dr.render_markdown(run_dir).rstrip()
+            dr_md = re.sub(r"^#\s+[^\n]+\n+", "", dr_md)
+            if dr_md:
+                lines.append(dr_md)
+        except Exception as exc:
+            lines.append(f"_Failed to render defect register / scope stats: {exc}_")
+
+    if not is_surgical:
+        lines.extend([
+            "",
+            "## Section Architecture & Density Delta (Baseline -> Final)",
+            "",
+            "| ID | Role | Words | ¶s | Max ¶w | Nums/Sent | Parens/Sent | >60w | Crowded |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---|",
+        ])
+        import split_manuscript as sm
+        unchanged_cnt = 0
+        for sec in manifest.get("sections", []):
+            if not sec.get("editable") and sec.get("role") not in ("abstract", "intro", "results", "discussion"):
                 continue
-        if not sec.get("is_new"):
-            comp_b = _collect_composite_baseline_bytes(run_dir, sec) if is_merged else None
-            if comp_b is not None:
-                old_m = sm.section_metrics(comp_b.decode("utf-8", errors="replace"), sec["role"])
-            elif b_rel and (run_dir / b_rel).is_file():
-                old_m = sm.section_metrics(ps.read_utf8_exact(run_dir / b_rel), sec["role"])
+            sec_p = run_dir / sec["file"]
+            if not sec_p.is_file():
+                continue
+            b_rel = sec.get("baseline_section_file")
+            is_merged = bool(sec.get("merged_from") or sec.get("merged_from_files"))
+            if not sec.get("is_new") and not is_merged and b_rel and (run_dir / b_rel).is_file():
+                if (run_dir / b_rel).read_bytes() == sec_p.read_bytes():
+                    unchanged_cnt += 1
+                    continue
+            if not sec.get("is_new"):
+                comp_b = _collect_composite_baseline_bytes(run_dir, sec) if is_merged else None
+                if comp_b is not None:
+                    old_m = sm.section_metrics(comp_b.decode("utf-8", errors="replace"), sec["role"])
+                elif b_rel and (run_dir / b_rel).is_file():
+                    old_m = sm.section_metrics(ps.read_utf8_exact(run_dir / b_rel), sec["role"])
+                else:
+                    old_m = sec.get("metrics") or {}
             else:
                 old_m = sec.get("metrics") or {}
-        else:
-            old_m = sec.get("metrics") or {}
-        new_m = sm.section_metrics(ps.read_utf8_exact(sec_p), sec["role"])
-        ow, nw = old_m.get("words", 0), new_m.get("words", 0)
-        if sec.get("is_new"):
-            w_col = f"NEW -> {nw}"
-        elif ow == nw:
-            w_col = f"{nw}"
-        else:
-            w_col = f"{ow} -> {nw} ({nw - ow:+d})"
-        op, np_ = old_m.get("paragraphs", 0), new_m.get("paragraphs", 0)
-        p_col = "—" if (op == 0 and np_ == 0) else (f"{np_}" if op == np_ else f"{op} -> {np_}")
-        omp, nmp = old_m.get("max_paragraph_words", 0), new_m.get("max_paragraph_words", 0)
-        mp_col = "—" if (omp == 0 and nmp == 0) else (f"{nmp}" if omp == nmp else f"{omp} -> {nmp}")
-        onps, nnps = old_m.get("numbers_per_sentence", 0.0), new_m.get("numbers_per_sentence", 0.0)
-        nps_col = f"{nnps:.2f}" if onps == nnps else f"{onps:.2f} -> {nnps:.2f}"
-        opps, npps = old_m.get("parens_per_sentence"), new_m.get("parens_per_sentence")
-        if opps is None and npps is None:
-            pps_col = "—"
-        elif opps is None or npps is None:
-            pps_col = f"{'—' if opps is None else f'{opps:.2f}'} -> {'—' if npps is None else f'{npps:.2f}'}"
-        else:
-            pps_col = f"{npps:.2f}" if opps == npps else f"{opps:.2f} -> {npps:.2f}"
-        ogt, ngt = old_m.get("sentences_gt_60w", 0), new_m.get("sentences_gt_60w", 0)
-        gt_col = f"{ngt}" if ogt == ngt else f"{ogt} -> {ngt}"
-        oc, nc = ("YES" if old_m.get("crowded") else "no"), ("YES" if new_m.get("crowded") else "no")
-        cr_col = nc if oc == nc else f"{oc} -> {nc}"
-        lines.append(
-            f"| `{sec['id']}` | {sec['role']} | {w_col} | {p_col} | {mp_col} | {nps_col} | {pps_col} | {gt_col} | {cr_col} |"
-        )
-    if unchanged_cnt:
-        lines.extend(["", f"_({unchanged_cnt} unchanged editable section(s) omitted from delta table.)_"])
+            new_m = sm.section_metrics(ps.read_utf8_exact(sec_p), sec["role"])
+            ow, nw = old_m.get("words", 0), new_m.get("words", 0)
+            if sec.get("is_new"):
+                w_col = f"NEW -> {nw}"
+            elif ow == nw:
+                w_col = f"{nw}"
+            else:
+                w_col = f"{ow} -> {nw} ({nw - ow:+d})"
+            op, np_ = old_m.get("paragraphs", 0), new_m.get("paragraphs", 0)
+            p_col = "—" if (op == 0 and np_ == 0) else (f"{np_}" if op == np_ else f"{op} -> {np_}")
+            omp, nmp = old_m.get("max_paragraph_words", 0), new_m.get("max_paragraph_words", 0)
+            mp_col = "—" if (omp == 0 and nmp == 0) else (f"{nmp}" if omp == nmp else f"{omp} -> {nmp}")
+            onps, nnps = old_m.get("numbers_per_sentence", 0.0), new_m.get("numbers_per_sentence", 0.0)
+            nps_col = f"{nnps:.2f}" if onps == nnps else f"{onps:.2f} -> {nnps:.2f}"
+            opps, npps = old_m.get("parens_per_sentence"), new_m.get("parens_per_sentence")
+            if opps is None and npps is None:
+                pps_col = "—"
+            elif opps is None or npps is None:
+                pps_col = f"{'—' if opps is None else f'{opps:.2f}'} -> {'—' if npps is None else f'{npps:.2f}'}"
+            else:
+                pps_col = f"{npps:.2f}" if opps == npps else f"{opps:.2f} -> {npps:.2f}"
+            ogt, ngt = old_m.get("sentences_gt_60w", 0), new_m.get("sentences_gt_60w", 0)
+            gt_col = f"{ngt}" if ogt == ngt else f"{ogt} -> {ngt}"
+            oc, nc = ("YES" if old_m.get("crowded") else "no"), ("YES" if new_m.get("crowded") else "no")
+            cr_col = nc if oc == nc else f"{oc} -> {nc}"
+            lines.append(
+                f"| `{sec['id']}` | {sec['role']} | {w_col} | {p_col} | {mp_col} | {nps_col} | {pps_col} | {gt_col} | {cr_col} |"
+            )
+        if unchanged_cnt:
+            lines.extend(["", f"_({unchanged_cnt} unchanged editable section(s) omitted from delta table.)_"])
 
     lines.extend(["", "## Reverse Outline Comparison (Before -> After)", ""])
     ro_diff_p = run_dir / "context/reverse_outline_diff.md"
@@ -964,9 +1131,10 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
     else:
         lines.append("_Reverse outline diff not generated._")
 
-    lines.extend(["", "## Cross-Section Transfer Ledger", ""])
-    import transfer_ledger as tl
-    lines.append(tl.render_markdown(run_dir).rstrip())
+    if (not is_surgical) or (run_dir / "transfer_ledger.json").is_file():
+        lines.extend(["", "## Cross-Section Transfer Ledger", ""])
+        import transfer_ledger as tl
+        lines.append(tl.render_markdown(run_dir).rstrip())
 
     # Deterministic read-only Companion Sync Check (COVER_LETTER.md & FIGURE_SPEC.md)
     comp_notes = _companion_sync_check(run_dir, manifest)
@@ -976,7 +1144,7 @@ def write_revision_diff(run_dir: Path, out_path: Path | None = None) -> tuple[bo
 
     lines.extend(["", "## Per-File Word Diffs", ""])
     if not file_diffs:
-        lines.append("_No file text differences between baseline and assembled outputs._")
+        lines.append(f"_No file text differences between baseline and {target_hdr.lower()} outputs._")
     else:
         for title, d_txt in file_diffs:
             lines.extend([f"### {title}", "", "````diff", d_txt.rstrip(), "````", ""])
@@ -1177,7 +1345,10 @@ def _companion_sync_check(run_dir: Path, manifest: dict) -> list[str]:
         return []
     draft_orig = Path(draft_src["original_path"])
     draft_dir = draft_orig.parent
-    asm_p = run_dir / draft_src["assembled_file"]
+    draft_st_rel = _staged_rel_path(draft_src)
+    if not draft_st_rel:
+        return []
+    asm_p = run_dir / draft_st_rel
     base_p = run_dir / draft_src["baseline_file"]
     if not asm_p.is_file():
         return []
@@ -1269,8 +1440,11 @@ def _collect_unlocked_title_changes(
     draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
     if not draft_src:
         return None, {}
+    draft_st_rel = _staged_rel_path(draft_src)
+    if not draft_st_rel:
+        return None, {}
     base_p = run_dir / draft_src["baseline_file"]
-    asm_p = run_dir / draft_src["assembled_file"]
+    asm_p = run_dir / draft_st_rel
     if not base_p.is_file() or not asm_p.is_file():
         return None, {}
 
@@ -1564,6 +1738,9 @@ def stage_verify_shadow(
     if not manifest_p.is_file():
         return False, [f"ERROR: manifest.json not found in {run_dir}"]
     manifest = ps.load_json(manifest_p)
+    rejected = _reject_audit_only(manifest, "--stage-verify-shadow")
+    if rejected is not None:
+        return rejected
     draft_src = next((s for s in manifest.get("sources", []) if s.get("kind") == "draft"), None)
     if not draft_src:
         return False, ["ERROR: draft source missing in manifest.json"]
@@ -1659,7 +1836,10 @@ def stage_verify_shadow(
     overlaid: list[str] = []
     claimed: set[Path] = set(companion_targets)
     for src, orig_p in in_tree_srcs:
-        asm_p = run_dir / src["assembled_file"]
+        st_rel = _staged_rel_path(src)
+        if not st_rel:
+            return False, [f"ERROR: source '{src['id']}' missing staged/assembled file for verify_shadow"]
+        asm_p = run_dir / st_rel
         if not asm_p.is_file():
             return False, [f"ERROR: staged assembled file missing for verify_shadow: {asm_p}"]
         rel_p = orig_p.relative_to(draft_parent)
@@ -1670,7 +1850,10 @@ def stage_verify_shadow(
         overlaid.append(rel_p.as_posix())
 
     for src, orig_p in ext_srcs:
-        asm_p = run_dir / src["assembled_file"]
+        st_rel = _staged_rel_path(src)
+        if not st_rel:
+            return False, [f"ERROR: source '{src['id']}' missing staged/assembled file for verify_shadow"]
+        asm_p = run_dir / st_rel
         if not asm_p.is_file():
             return False, [f"ERROR: staged assembled file missing for verify_shadow: {asm_p}"]
         mirrored = False
@@ -1705,20 +1888,39 @@ def stage_verify_shadow(
     ]
 
 
-def write_audit_hashes(run_dir: Path) -> tuple[bool, list[str]]:
+def write_audit_hashes(run_dir: Path, force: bool = False, _scope_checked: bool = False) -> tuple[bool, list[str]]:
     manifest_p = run_dir / "manifest.json"
     if not manifest_p.is_file():
         return False, [f"ERROR: manifest.json not found in {run_dir}"]
     manifest = ps.load_json(manifest_p)
+    rejected = _reject_audit_only(manifest, "--write-audit-hashes")
+    if rejected is not None:
+        return rejected
+
+    msgs: list[str] = []
+    if manifest.get("run_mode", "architecture") == "surgical" and not force and not _scope_checked:
+        s_ok, _s_rep, s_msgs = _run_scope_check(run_dir)
+        msgs.extend(s_msgs)
+        if not s_ok:
+            msgs.append(
+                "ABORT: defect_register scope check failed; refusing --write-audit-hashes "
+                "(fix out-of-scope edits, register/approve defects, or pass --force)."
+            )
+            return False, msgs
+
     hashes: dict[str, str] = {}
     for src in manifest["sources"]:
-        asm_path = run_dir / src["assembled_file"]
+        st_rel = _staged_rel_path(src)
+        if not st_rel:
+            return False, msgs + [f"ERROR: source '{src['id']}' missing staged/assembled file in manifest.json"]
+        asm_path = run_dir / st_rel
         if not asm_path.is_file():
-            return False, [f"ERROR: cannot record audit hash; staged file missing: {asm_path}"]
+            return False, msgs + [f"ERROR: cannot record audit hash; staged file missing: {asm_path}"]
         hashes[src["id"]] = ps.sha256_file(asm_path)
     out_p = run_dir / AUDIT_HASH_FILENAME
     ps.save_json_atomic(out_p, {"hashes": hashes})
-    return True, [f"AUDIT HASHES RECORDED: {out_p} ({len(hashes)} file(s))"]
+    msgs.append(f"AUDIT HASHES RECORDED: {out_p} ({len(hashes)} file(s))")
+    return True, msgs
 
 
 def _verify_audit_hashes_if_present(run_dir: Path, manifest: dict, force: bool) -> tuple[bool, str | None]:
@@ -1728,19 +1930,22 @@ def _verify_audit_hashes_if_present(run_dir: Path, manifest: dict, force: bool) 
     rec = ps.load_json(hash_p).get("hashes", {})
     for src in manifest["sources"]:
         sid = src["id"]
-        asm_path = run_dir / src["assembled_file"]
+        st_rel = _staged_rel_path(src)
+        if not st_rel:
+            return False, f"ERROR: source '{sid}' has no staged/assembled file in manifest.json"
+        asm_path = run_dir / st_rel
         if not asm_path.is_file():
             return False, f"ERROR: staged file missing: {asm_path}"
         expected = rec.get(sid)
         if not expected:
             return False, (
-                f"ABORT: source '{sid}' ('{src['assembled_file']}') is missing from {AUDIT_HASH_FILENAME}. "
+                f"ABORT: source '{sid}' ('{st_rel}') is missing from {AUDIT_HASH_FILENAME}. "
                 f"Re-run --write-audit-hashes and Phase 4 audit or pass --force."
             )
         actual = ps.sha256_file(asm_path)
         if actual != expected:
             return False, (
-                f"ABORT: staged file '{src['assembled_file']}' changed after audit hash was recorded "
+                f"ABORT: staged file '{st_rel}' changed after audit hash was recorded "
                 f"(audited {expected[:12]}..., current {actual[:12]}...). Re-run Phase 4 audit or pass --force."
             )
     return True, None
@@ -2046,16 +2251,30 @@ def apply_staged(
     sync_companion_titles: bool = False,
     figure_spec_path: Path | None = None,
     cover_letter_path: Path | None = None,
+    _scope_checked: bool = False,
 ) -> tuple[bool, list[str]]:
     manifest_p = run_dir / "manifest.json"
     if not manifest_p.is_file():
         return False, [f"ERROR: manifest.json not found in {run_dir}"]
     manifest = ps.load_json(manifest_p)
+    rejected = _reject_audit_only(manifest, "--apply-staged")
+    if rejected is not None:
+        return rejected
     msgs: list[str] = []
+
+    if manifest.get("run_mode", "architecture") == "surgical" and not force and not _scope_checked:
+        s_ok, _s_rep, s_msgs = _run_scope_check(run_dir)
+        msgs.extend(s_msgs)
+        if not s_ok:
+            msgs.append(
+                "ABORT: defect_register scope check failed; refusing --apply-staged "
+                "(fix out-of-scope edits, register/approve defects, or pass --force)."
+            )
+            return False, msgs
 
     g_ok, g_err = _check_staged_audit_gate(run_dir, manifest, force=force)
     if not g_ok:
-        return False, [g_err or "ERROR: staged audit check failed"]
+        return False, msgs + [g_err or "ERROR: staged audit check failed"]
 
     # Pre-flight verification across ALL target files BEFORE writing ANY file
     writes: list[tuple[Path, bytes]] = []
@@ -2063,7 +2282,10 @@ def apply_staged(
     managed_targets: set[Path] = set()
     for src in manifest["sources"]:
         target = Path(src["original_path"]).resolve()
-        asm_path = run_dir / src["assembled_file"]
+        st_rel = _staged_rel_path(src)
+        if not st_rel:
+            return False, [f"ERROR: source '{src['id']}' missing staged/assembled file in manifest.json"]
+        asm_path = run_dir / st_rel
         if not asm_path.is_file():
             return False, [f"ERROR: staged assembled file missing: {asm_path} (run assemble first)"]
         if target.exists() and not target.is_file():
@@ -2212,14 +2434,34 @@ def apply_staged(
     return True, msgs
 
 
-def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple[bool, list[str]]:
+def export_staged(
+    run_dir: Path,
+    export_dir: Path,
+    force: bool = False,
+    _scope_checked: bool = False,
+) -> tuple[bool, list[str]]:
     manifest_p = run_dir / "manifest.json"
     if not manifest_p.is_file():
         return False, [f"ERROR: manifest.json not found in {run_dir}"]
     manifest = ps.load_json(manifest_p)
+    rejected = _reject_audit_only(manifest, "--export-staged")
+    if rejected is not None:
+        return rejected
+
+    msgs: list[str] = []
+    if manifest.get("run_mode", "architecture") == "surgical" and not force and not _scope_checked:
+        s_ok, _s_rep, s_msgs = _run_scope_check(run_dir)
+        msgs.extend(s_msgs)
+        if not s_ok:
+            msgs.append(
+                "ABORT: defect_register scope check failed; refusing --export-staged "
+                "(fix out-of-scope edits, register/approve defects, or pass --force)."
+            )
+            return False, msgs
+
     g_ok, g_err = _check_staged_audit_gate(run_dir, manifest, force=force)
     if not g_ok:
-        return False, [g_err or "ERROR: staged audit check failed"]
+        return False, msgs + [g_err or "ERROR: staged audit check failed"]
 
     exp_res = export_dir.resolve()
     run_root = run_dir.resolve()
@@ -2241,7 +2483,10 @@ def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple
         b = src["basename"]
         basename_counts[b] = basename_counts.get(b, 0) + 1
     for src in manifest["sources"]:
-        asm_path = run_dir / src["assembled_file"]
+        st_rel = _staged_rel_path(src)
+        if not st_rel:
+            return False, [f"ERROR: source '{src['id']}' missing staged/assembled file in manifest.json"]
+        asm_path = run_dir / st_rel
         if not asm_path.is_file():
             return False, [f"ERROR: staged assembled file missing: {asm_path}"]
         b = src["basename"]
@@ -2249,7 +2494,6 @@ def export_staged(run_dir: Path, export_dir: Path, force: bool = False) -> tuple
         planned.append((src["id"], asm_path, exp_res / out_name))
 
     exp_res.mkdir(parents=True, exist_ok=True)
-    msgs: list[str] = []
     for sid, asm_path, dest in planned:
         shutil.copy2(asm_path, dest)
         msgs.append(f"EXPORTED [{sid}]: {dest}")
@@ -2263,15 +2507,16 @@ def main() -> int:
     ap.add_argument("--run-dir", default=None, help="Run directory created by split_manuscript.py (required except with --restore-backup)")
     ap.add_argument("--verify-roundtrip", action="store_true", help="Verify byte-exact SHA-256 identity with baseline")
     ap.add_argument("--check-ledger", action="store_true", help="Verify transfer_ledger.json completeness and numeric arrival")
-    ap.add_argument("--write-audit-hashes", action="store_true", help="Record SHA-256 hashes of current staged assembled/ files for Phase 4 -> apply lock")
-    ap.add_argument("--apply-staged", action="store_true", help="Apply ALREADY-STAGED assembled/ files back to live paths WITHOUT re-assembling (writes a persistent pre-apply backup first unless --no-backup)")
+    ap.add_argument("--check-scope", action="store_true", help="Verify defect_register.py scope lock (no out-of-scope paragraph edits; auto-enforced in surgical mode on --write-audit-hashes / --export-staged / --apply-staged unless --force)")
+    ap.add_argument("--write-audit-hashes", action="store_true", help="Record SHA-256 hashes of current staged assembled/ or staged/ files for Phase 4 -> apply lock")
+    ap.add_argument("--apply-staged", action="store_true", help="Apply ALREADY-STAGED assembled/ or staged/ files back to live paths WITHOUT re-assembling (writes a persistent pre-apply backup first unless --no-backup)")
     ap.add_argument("--backup-dir", default=None, help="With --apply-staged, custom directory for the pre-apply backup snapshot (default: ~/.paper_architect_backups/<study>_<ts>_<hash>)")
     ap.add_argument("--no-backup", action="store_true", help="With --apply-staged, skip creating a persistent pre-apply backup snapshot")
     ap.add_argument("--restore-backup", default=None, help="Standalone restore from a pre-apply backup directory created by --apply-staged (no --run-dir required)")
     ap.add_argument("--remove-created", action="store_true", help="With --restore-backup, also delete unmodified newly created files recorded in backup_manifest.json")
-    ap.add_argument("--force", action="store_true", help="With --apply-staged / --export-staged / --restore-backup, bypass external modification or audit-hash checks")
-    ap.add_argument("--export-staged", default=None, help="Export ALREADY-STAGED assembled/ files to a directory without re-assembling")
-    ap.add_argument("--stage-verify-shadow", nargs="?", const="__DEFAULT__", default=None, help="Stage verify_shadow/<study_dir>/ with companions + exact staged assembled/ files (no re-assembly)")
+    ap.add_argument("--force", action="store_true", help="With --write-audit-hashes / --apply-staged / --export-staged / --restore-backup, bypass scope, external modification, or audit-hash checks")
+    ap.add_argument("--export-staged", default=None, help="Export ALREADY-STAGED assembled/ or staged/ files to a directory without re-assembling")
+    ap.add_argument("--stage-verify-shadow", nargs="?", const="__DEFAULT__", default=None, help="Stage verify_shadow/<study_dir>/ with companions + exact staged files (no re-assembly)")
     ap.add_argument("--shadow-subdir", default=None, help="With --stage-verify-shadow, relative subdirectory path under verify_shadow/ (or custom shadow root) for multi-study verifier layouts (e.g. study_a or docs/study_a)")
     ap.add_argument("--sync-companion-titles", action="store_true", help="With --apply-staged, sync changed unlocked manuscript/figure titles into --figure-spec and --cover-letter inside the same backup & rollback envelope, plus run a non-destructive advisory scan of nearby render_figures.py / Source_Data_*.xlsx")
     ap.add_argument("--figure-spec", default=None, help="With --sync-companion-titles, explicit path to FIGURE_SPEC.md (default: manifest figure_spec_path or sibling FIGURE_SPEC.md)")
@@ -2289,6 +2534,7 @@ def main() -> int:
             or args.write_audit_hashes
             or args.verify_roundtrip
             or args.check_ledger
+            or args.check_scope
             or args.stage_verify_shadow is not None
             or args.shadow_subdir is not None
             or args.sync_companion_titles
@@ -2348,6 +2594,19 @@ def main() -> int:
 
     run_dir = Path(args.run_dir).resolve()
 
+    # Early fail-closed rejection for read-only 'audit-only' mode
+    manifest_p = run_dir / "manifest.json"
+    if manifest_p.is_file():
+        try:
+            m_peek = ps.load_json(manifest_p)
+            rej = _reject_audit_only(m_peek, "assemble_manuscript.py")
+            if rej is not None:
+                for m in rej[1]:
+                    print(m, file=sys.stderr)
+                return 1
+        except Exception:
+            pass
+
     # Pure staged operations NEVER re-assemble over audited/renumbered assembled/ files!
     pure_staged_only = bool(
         args.apply_staged
@@ -2362,6 +2621,7 @@ def main() -> int:
             run_dir,
             verify_roundtrip=args.verify_roundtrip,
             check_ledger=args.check_ledger,
+            check_scope=args.check_scope,
         )
         for m in msgs:
             print(m)
@@ -2374,8 +2634,16 @@ def main() -> int:
             print(m)
         if not l_ok:
             return 1
+    scope_already_checked = False
+    if args.check_scope:
+        sc_ok, _sc_rep, sc_msgs = _run_scope_check(run_dir)
+        for m in sc_msgs:
+            print(m)
+        if not sc_ok:
+            return 1
+        scope_already_checked = True
     if args.write_audit_hashes:
-        h_ok, h_msgs = write_audit_hashes(run_dir)
+        h_ok, h_msgs = write_audit_hashes(run_dir, force=args.force, _scope_checked=scope_already_checked)
         for m in h_msgs:
             print(m)
         if not h_ok:
@@ -2388,7 +2656,12 @@ def main() -> int:
         if not s_ok:
             return 1
     if args.export_staged is not None:
-        e_ok, e_msgs = export_staged(run_dir, Path(args.export_staged).expanduser().resolve(), force=args.force)
+        e_ok, e_msgs = export_staged(
+            run_dir,
+            Path(args.export_staged).expanduser().resolve(),
+            force=args.force,
+            _scope_checked=scope_already_checked,
+        )
         for m in e_msgs:
             print(m)
         if not e_ok:
@@ -2405,6 +2678,7 @@ def main() -> int:
             sync_companion_titles=args.sync_companion_titles,
             figure_spec_path=fs_opt,
             cover_letter_path=cl_opt,
+            _scope_checked=scope_already_checked,
         )
         for m in a_msgs:
             print(m)

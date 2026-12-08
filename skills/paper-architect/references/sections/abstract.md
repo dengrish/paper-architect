@@ -1,6 +1,6 @@
 # Rubric: Title & Abstract / Summary Paragraph
 
-The Title and Abstract must deliver a **complete, self-contained miniature story** accessible outside the narrow subspecialty, honoring the active venue cap and altitude pasted into `MASTER_BLUEPRINT.md` §1.
+The Title and Abstract must deliver a **complete, self-contained miniature story** accessible outside the narrow subspecialty, honoring the active venue cap (`check_integrity.py --max-abstract-words <N>`, `0` = off) and altitude pasted into `MASTER_BLUEPRINT.md` §1 (or Gate-2-approved `D-ID` scope in `surgical` mode; leave already-clean sentences untouched).
 
 > **Frontmatter Lock:** On `00_frontmatter.md`, edit **ONLY** the Title (`# Title` and matching YAML `title:`) and any Gate-2-approved Companion Frontmatter blocks (`Running Title`, `Highlights`, `eTOC blurb`, `One-sentence summary`, `Author Summary`) in `MASTER_BLUEPRINT.md` (and any assigned `06_other_*` `## Highlights` / `## Author Summary` section)—never author names, affiliations, footnotes, or other YAML fields.
 

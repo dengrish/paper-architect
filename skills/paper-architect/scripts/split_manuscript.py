@@ -37,6 +37,9 @@ import check_integrity as ci
 H2_RE = re.compile(r"^##\s+(.+?)\s*$")
 H3_RE = re.compile(r"^###\s+(.+?)\s*$")
 
+VALID_MODES = ("architecture", "surgical", "audit-only", "auto")
+AUTO_SURGICAL_MAX_WORDS = 4500
+
 # Matches Main/ED Figure and Extended Data Table starts inside legend blocks
 # Supports: ### / #### heading (with optional bold/italic), **bold**, ***bold-italic***, *italic*, __bold__, ![img](...), or plain
 LEGEND_ITEM_START_RE = re.compile(
@@ -1115,7 +1118,352 @@ def build_figure_pairing(sections: list[dict], figspec_map: dict[str, str]) -> t
     return pairing, unassigned
 
 
+def _has_inline_figure_marker(text: str) -> bool:
+    for _, _, clean in ps.iter_markdown_lines(text.splitlines(), ci._fence_toggle, skip_yaml=True):
+        cs = clean.strip()
+        if (
+            re.search(r"!\[[^\]]*(?:Fig|Figure)\b", clean, re.IGNORECASE)
+            or ps.STRUCTURAL_PLACEHOLDER_RE.fullmatch(cs)
+            or ps.INLINE_CAPTION_LINE_RE.match(cs)
+        ):
+            return True
+    return False
+
+
+def _make_heading_index_entry(
+    source_id: str,
+    file_ref: str,
+    level: int,
+    role: str,
+    heading: str,
+    start_idx: int,
+    end_idx: int,
+    chunk_text: str,
+    extra: dict | None = None,
+) -> dict:
+    m = section_metrics(chunk_text, role)
+    paras = _extract_prose_paragraphs(chunk_text)
+    para_count = m["paragraphs"] if m.get("paragraphs") else len(paras)
+    max_para_w = m["max_paragraph_words"] if m.get("max_paragraph_words") else max((ci.count_words(p) for p in paras), default=0)
+    entry = {
+        "source_id": source_id,
+        "file": file_ref,
+        "level": level,
+        "role": role,
+        "heading": heading,
+        "start_line": start_idx + 1,
+        "end_line": end_idx,
+        "words": m["words"],
+        "ws_words": m["ws_words"],
+        "paragraphs": para_count,
+        "max_paragraph_words": max_para_w,
+        "sentences": m["sentences"],
+        "numbers_per_sentence": m["numbers_per_sentence"],
+        "parens_per_sentence": m["parens_per_sentence"],
+        "sentences_gt_60w": m["sentences_gt_60w"],
+        "ws_sentences_gt_60w": m["ws_sentences_gt_60w"],
+        "crowded": m["crowded"],
+        "template_tokens": m["template_tokens"],
+        "xrefs": m["xrefs"],
+        "preview": first_prose_preview(chunk_text),
+    }
+    if extra:
+        entry.update(extra)
+    return entry
+
+
+def _build_draft_heading_index(
+    draft_text: str,
+    draft_stem: str,
+    file_ref: str,
+) -> tuple[list[dict], int, int, bool]:
+    """
+    Build a lightweight heading/line/word/paragraph index for the main draft WITHOUT writing
+    any section files. Returns `(entries, main_prose_words, main_ws_words, inline_figs_in_results)`.
+    """
+    lines = draft_text.splitlines(keepends=True)
+    h2s = scan_headings(lines, level=2, skip_yaml=True)
+    entries: list[dict] = []
+    inline_figs = False
+
+    def add_idx(level: int, role: str, heading: str, st: int, en: int, extra: dict | None = None) -> None:
+        chunk = "".join(lines[st:en])
+        entries.append(_make_heading_index_entry("draft", file_ref, level, role, heading, st, en, chunk, extra=extra))
+
+    if not h2s:
+        title = _extract_h1_title(draft_text) or draft_stem
+        add_idx(1, "other", title, 0, len(lines))
+        return entries, entries[0]["words"], entries[0]["ws_words"], False
+
+    if h2s[0][0] > 0:
+        first_h1 = _extract_h1_title("".join(lines[: h2s[0][0]])) or "Frontmatter"
+        add_idx(1, "frontmatter", first_h1, 0, h2s[0][0])
+
+    for i, (h2_idx, h2_title) in enumerate(h2s):
+        block_end = h2s[i + 1][0] if i + 1 < len(h2s) else len(lines)
+        role = classify_h2(h2_title)
+        block_lines = lines[h2_idx:block_end]
+
+        if role in ("results", "methods"):
+            is_results = role == "results"
+            is_combined = is_results and bool(re.search(r"results\s+(?:and|&)\s+discussion", h2_title, re.IGNORECASE))
+            extra_flag = {"combined_results_discussion": True} if is_combined else None
+            if is_results and not inline_figs and _has_inline_figure_marker("".join(block_lines)):
+                inline_figs = True
+            h3s = scan_headings(block_lines, level=3)
+            if not h3s:
+                add_idx(2, role, h2_title, h2_idx, block_end, extra=extra_flag)
+            else:
+                if _has_prose_lines(block_lines[: h3s[0][0]]):
+                    add_idx(2, role, f"{h2_title} (header)", h2_idx, h2_idx + h3s[0][0], extra=extra_flag)
+                for k, (h3_rel, h3_title) in enumerate(h3s, start=1):
+                    h3_end_rel = h3s[k][0] if k < len(h3s) else len(block_lines)
+                    tbl_info = _match_inline_table_h3(h3_title)
+                    if tbl_info is not None:
+                        t_role = "tables_ed" if tbl_info[0] else "tables"
+                        add_idx(3, t_role, h3_title, h2_idx + h3_rel, h2_idx + h3_end_rel, extra={"table_key": tbl_info[2]})
+                        continue
+                    if not is_results and classify_h2(h3_title) == "backmatter":
+                        add_idx(3, "backmatter", h3_title, h2_idx + h3_rel, h2_idx + h3_end_rel)
+                        continue
+                    add_idx(3, role, h3_title, h2_idx + h3_rel, h2_idx + h3_end_rel, extra=extra_flag)
+        elif role in ("intro", "discussion"):
+            h3s = scan_headings(block_lines, level=3)
+            tbl_h3s = [
+                (idx_i, h3_rel, h3_title, tbl_info)
+                for idx_i, (h3_rel, h3_title) in enumerate(h3s)
+                if (tbl_info := _match_inline_table_h3(h3_title)) is not None
+            ]
+            if not tbl_h3s:
+                add_idx(2, role, h2_title, h2_idx, block_end)
+            else:
+                cursor = 0
+                first_chunk = True
+                for idx_i, h3_rel, h3_title, tbl_info in tbl_h3s:
+                    if h3_rel > cursor:
+                        cont_h = h2_title if first_chunk else next((t for r, t in h3s if r == cursor), h2_title)
+                        add_idx(2 if first_chunk else 3, role, cont_h, h2_idx + cursor, h2_idx + h3_rel)
+                        first_chunk = False
+                    t_end_rel = h3s[idx_i + 1][0] if idx_i + 1 < len(h3s) else len(block_lines)
+                    t_role = "tables_ed" if tbl_info[0] else "tables"
+                    add_idx(3, t_role, h3_title, h2_idx + h3_rel, h2_idx + t_end_rel, extra={"table_key": tbl_info[2]})
+                    cursor = t_end_rel
+                if cursor < len(block_lines):
+                    cont_h = h2_title if first_chunk else next((t for r, t in h3s if r == cursor), h2_title)
+                    add_idx(2 if first_chunk else 3, role, cont_h, h2_idx + cursor, block_end)
+        else:
+            add_idx(2, role, h2_title, h2_idx, block_end)
+
+    has_intro = any(e["role"] == "intro" for e in entries)
+    for e in entries:
+        if e["role"] == "abstract" and not has_intro:
+            abs_chunk = "".join(lines[e["start_line"] - 1 : e["end_line"]])
+            paras = _extract_prose_paragraphs(abs_chunk)
+            if len(paras) >= 2:
+                intro_tail = " ".join(paras[1:])
+                e["has_unheaded_intro"] = True
+                e["unheaded_intro_words"] = ci.count_words(intro_tail)
+                e["unheaded_intro_ws_words"] = len(ci.HTML_INLINE_TAG_RE.sub("", intro_tail).split())
+
+    main_prose_w = sum(e["words"] for e in entries if e["role"] in ("intro", "results", "discussion"))
+    main_ws_w = sum(e["ws_words"] for e in entries if e["role"] in ("intro", "results", "discussion"))
+    for e in entries:
+        if e["role"] == "abstract" and e.get("has_unheaded_intro"):
+            main_prose_w += e.get("unheaded_intro_words", 0)
+            main_ws_w += e.get("unheaded_intro_ws_words", e.get("unheaded_intro_words", 0))
+    if main_prose_w == 0 and not any(e["role"] in ("abstract", "intro", "results", "discussion") for e in entries):
+        main_prose_w = sum(e["words"] for e in entries if e["role"] == "other")
+        main_ws_w = sum(e["ws_words"] for e in entries if e["role"] == "other")
+    return entries, main_prose_w, main_ws_w, inline_figs
+
+
+def _build_supp_heading_index(supp_text: str, supp_idx: int, supp_name: str, file_ref: str) -> list[dict]:
+    lines = supp_text.splitlines(keepends=True)
+    h2s = scan_headings(lines, level=2, skip_yaml=True)
+    src_id = f"supp_{supp_idx:02d}"
+    entries: list[dict] = []
+
+    if not h2s:
+        entries.append(_make_heading_index_entry(src_id, file_ref, 1, "supplement", Path(supp_name).stem, 0, len(lines), supp_text))
+        return entries
+
+    if h2s[0][0] > 0:
+        entries.append(
+            _make_heading_index_entry(
+                src_id, file_ref, 1, "supplement_preamble", f"{supp_name} (preamble/TOC)",
+                0, h2s[0][0], "".join(lines[: h2s[0][0]]),
+            )
+        )
+    for k, (h2_idx, h2_title) in enumerate(h2s, start=1):
+        end_idx = h2s[k][0] if k < len(h2s) else len(lines)
+        block_lines = lines[h2_idx:end_idx]
+        supp_kind, supp_label = _parse_supp_label(h2_title)
+        h3s = scan_headings(block_lines, level=3) if (supp_label is None and SUPP_CONTAINER_H2_RE.match(ci._clean_heading_text(h2_title))) else []
+        matching_h3s = [h for h in h3s if _parse_supp_label(h[1])[1] is not None]
+        if matching_h3s:
+            for j, (h3_rel, h3_title) in enumerate(h3s):
+                h3_end_rel = h3s[j + 1][0] if j + 1 < len(h3s) else len(block_lines)
+                ckind, clabel = _parse_supp_label(h3_title)
+                entries.append(
+                    _make_heading_index_entry(
+                        src_id, file_ref, 3, "supplement", h3_title,
+                        h2_idx + h3_rel, h2_idx + h3_end_rel, "".join(block_lines[h3_rel:h3_end_rel]),
+                        extra={"supp_kind": ckind, "supp_label": clabel},
+                    )
+                )
+        else:
+            entries.append(
+                _make_heading_index_entry(
+                    src_id, file_ref, 2, "supplement", h2_title,
+                    h2_idx, end_idx, "".join(block_lines),
+                    extra={"supp_kind": supp_kind, "supp_label": supp_label},
+                )
+            )
+    return entries
+
+
+def _build_archive_heading_index(arch_text: str, src_id: str, arch_name: str, file_ref: str) -> list[dict]:
+    lines = arch_text.splitlines(keepends=True)
+    h2s = scan_headings(lines, level=2, skip_yaml=True)
+    entries: list[dict] = []
+    if not h2s:
+        entries.append(
+            _make_heading_index_entry(
+                src_id, file_ref, 1, "archive_preamble", f"{arch_name} (cut/reserved archive)",
+                0, len(lines), arch_text,
+            )
+        )
+        return entries
+    if h2s[0][0] > 0:
+        entries.append(
+            _make_heading_index_entry(
+                src_id, file_ref, 1, "archive_preamble", f"{arch_name} (cut/reserved archive)",
+                0, h2s[0][0], "".join(lines[: h2s[0][0]]),
+            )
+        )
+    for hi, (st, h_title) in enumerate(h2s):
+        en = h2s[hi + 1][0] if hi + 1 < len(h2s) else len(lines)
+        entries.append(_make_heading_index_entry(src_id, file_ref, 2, "archive", h_title, st, en, "".join(lines[st:en])))
+    return entries
+
+
+def _render_non_architecture_map(manifest: dict, run_mode: str) -> str:
+    lines: list[str] = [
+        "# Manuscript Architectural Map (Shared Orientation)",
+        "",
+        "## Run Mode",
+        f"- **Run mode:** `{run_mode}` (requested: `{manifest.get('requested_mode', run_mode)}`) — {manifest.get('mode_reason', 'explicit')}",
+    ]
+    if run_mode == "surgical":
+        lines.append(
+            "- **Workflow:** Holistic whole-file surgical editing in `staged/` (ZERO section shattering). "
+            "Every edit MUST trace to an approved `D-ID` in `defect_register.json` (enforced by `defect_register.py check-scope` & `assemble_manuscript.py --check-scope`)."
+        )
+    else:
+        lines.append(
+            "- **Workflow:** Strictly read-only audit (`baseline/` only; NO `staged/`, NO `sections/`, zero file modifications). "
+            "Log diagnostic findings in `defect_register.json`."
+        )
+    lines.extend(["", "## Source Bundle"])
+    for src in manifest["sources"]:
+        sha_disp = f"{src['baseline_sha256'][:12]}..." if src.get("baseline_sha256") else "NEW"
+        work_ref = src.get("staged_file") or src.get("baseline_file")
+        work_lbl = "staged" if src.get("staged_file") else "baseline (read-only)"
+        lines.append(f"- `{src['id']}`: `{src['original_path']}` (sha256: `{sha_disp}`) -> {work_lbl}: `{work_ref}`")
+    if manifest.get("figure_spec_path"):
+        lines.append(f"- `figure_spec` (read-only): `{manifest['figure_spec_path']}`")
+    if manifest.get("detected_template_source"):
+        lines.append(
+            f"- **WARNING — Template source detected:** `{manifest['detected_template_source']}` "
+            f"(confirm at Gate 1 whether to run `/paper-architect` on the `.template.md` source instead of the rendered draft!)"
+        )
+    if manifest.get("detected_archive_source"):
+        lines.append(
+            f"- **NOTICE — Pre-existing archive detected:** `{manifest['detected_archive_source']}` "
+            f"(pass `--archive \"{manifest['detected_archive_source']}\"` to `split_manuscript.py` if adding cuts or restoring findings!)"
+        )
+    lines.append("")
+
+    hidx = manifest.get("heading_index", [])
+    main_prose_w = manifest.get("main_prose_words", 0)
+    main_ws_w = sum(e.get("ws_words", e.get("words", 0)) for e in hidx if e.get("source_id") == "draft" and e.get("role") in ("intro", "results", "discussion"))
+    for e in hidx:
+        if e.get("source_id") == "draft" and e.get("role") == "abstract" and e.get("has_unheaded_intro"):
+            main_ws_w += e.get("unheaded_intro_ws_words", e.get("unheaded_intro_words", 0))
+    crowded = [e["heading"] for e in hidx if e.get("crowded")]
+    monoliths = [e["heading"] for e in hidx if e.get("max_paragraph_words", 0) > 200]
+    flags = manifest.get("layout_flags", {})
+    flag_notes = []
+    if flags.get("has_unheaded_intro"):
+        flag_notes.append("unheaded Intro inside `## Abstract` (apply Abstract rubric to ¶1, CARS Intro rubric to ¶2..N)")
+    if flags.get("combined_results_discussion"):
+        flag_notes.append("combined `## Results and Discussion` (no separate Discussion section)")
+    if flags.get("inline_figures_in_results"):
+        flag_notes.append("inline figures/captions (`![Fig. ...]` / `{{compfig:...}}` / `**Fig. K | ...**`) inside Results (preserve image links, template macros & captions)")
+    if flags.get("has_template_tokens"):
+        flag_notes.append("template placeholders (`{{key}}`) active — 100% zero-drop/zero-typo conservation enforced by `check_integrity.py`")
+
+    lines.append(
+        f"**Headings indexed:** {len(hidx)} across {len(manifest['sources'])} file(s) | "
+        f"**Main body (Intro+Res+Disc):** {main_prose_w:,} prose w ({main_ws_w:,} whitespace w) | "
+        f"**Crowded (>4.5 nums/sent, human-only diagnostic):** {', '.join(crowded[:6]) if crowded else 'none'} | "
+        f"**Monolith ¶ (>200w):** {', '.join(monoliths[:6]) if monoliths else 'none'}"
+    )
+    if flag_notes:
+        lines.append(f"**Layout flags:** {'; '.join(flag_notes)}")
+    one_offs = manifest.get("one_off_acronyms", [])
+    if one_offs:
+        oo_s = ", ".join(f"{x['acronym']} ({x['uses']}x)" for x in one_offs[:12])
+        if len(one_offs) > 12:
+            oo_s += f" (+{len(one_offs) - 12} more)"
+        lines.append(f"**One-off/rare defined acronyms (<3 uses):** {oo_s}")
+    undef_acrs = manifest.get("undefined_acronyms", [])
+    if undef_acrs:
+        ud_s = ", ".join(f"{x['acronym']} ({x['uses']}x)" for x in undef_acrs[:12])
+        if len(undef_acrs) > 12:
+            ud_s += f" (+{len(undef_acrs) - 12} more)"
+        lines.append(f"**Undefined bare uppercase acronyms (advisory):** {ud_s}")
+
+    lines.extend([
+        "",
+        "## Heading Index & Density Telemetry (Human-Only Diagnostics)",
+        "",
+        "| Source | Role | Heading | Lines | Words | ¶s | Max ¶w | Nums/Sent | >60w | File |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---|",
+    ])
+    for e in hidx:
+        h_short = str(e.get("heading", "")).replace("|", "\\|")[:55]
+        l_range = f"L{e.get('start_line', 1)}-L{e.get('end_line', 1)}"
+        p_disp = str(e["paragraphs"]) if e.get("paragraphs") else "—"
+        mp_disp = str(e["max_paragraph_words"]) if e.get("max_paragraph_words") else "—"
+        gt60_cw = e.get("sentences_gt_60w", 0)
+        gt60_ws = e.get("ws_sentences_gt_60w", gt60_cw)
+        gt60_disp = f"{gt60_cw} (ws:{gt60_ws})" if gt60_ws > gt60_cw else str(gt60_cw)
+        lines.append(
+            f"| `{e['source_id']}` | {e['role']} | {h_short} | {l_range} | {e.get('words', 0)} | {p_disp} | {mp_disp} | "
+            f"{e.get('numbers_per_sentence', 0.0):.2f} | {gt60_disp} | `{e['file']}` |"
+        )
+
+    lines.extend(["", "## Core Narrative Previews", ""])
+    for e in hidx:
+        if e.get("source_id") == "draft" and e.get("role") in ("frontmatter", "abstract", "intro", "results", "discussion"):
+            lines.append(f"- **`{e['heading']}` (L{e['start_line']}-L{e['end_line']}):** {e.get('preview', '')}")
+
+    supp_entries = [e for e in hidx if e.get("role") == "supplement"]
+    if supp_entries:
+        lines.extend(["", "## Supplementary Sections Index", ""])
+        for e in supp_entries:
+            lines.append(f"- **`{e['source_id']}` (L{e['start_line']}-L{e['end_line']}, {e.get('words', 0)}w):** {e['heading']}")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
 def render_manuscript_map(manifest: dict) -> str:
+    run_mode = manifest.get("run_mode", "architecture")
+    if run_mode != "architecture":
+        return _render_non_architecture_map(manifest, run_mode)
+
     lines: list[str] = [
         "# Manuscript Architectural Map (Shared Orientation)",
         "",
@@ -1304,6 +1652,139 @@ def _extract_first_heading(text: str) -> str | None:
     return None
 
 
+def _format_outline_blocks(blocks: list[tuple[str, str]]) -> list[str]:
+    """Render `(kind, text)` blocks from `_extract_outline_blocks` into reverse-outline bullet lines."""
+    if not blocks:
+        return ["- _(no body prose paragraphs)_"]
+    out: list[str] = []
+    p_idx = 0
+    for kind, body in blocks:
+        w = ci.count_words(body)
+        if kind == "blockquote":
+            prev = (body[:177].rstrip() + "...") if len(body) > 180 else body
+            out.append(f"- _[Blockquote / Note, {w}w]_ {prev}")
+            continue
+        p_idx += 1
+        cleaned_for_sents = ci.BARE_URL_RE.sub(" ", ci.MD_LINK_TEXT_RE.sub(r"\1", body))
+        body_lines = [ln.strip() for ln in cleaned_for_sents.splitlines() if ln.strip()]
+        if len(body_lines) >= 2 and sum(1 for ln in body_lines if ci.LIST_ITEM_RE.match(ln)) >= 2:
+            sents = []
+            for bln in body_lines:
+                lm = re.match(r"^((?:[-*+]|\d+\.)\s+)", bln)
+                sub_b = bln[len(lm.group(1)):] if lm else bln
+                sents.extend(x.strip() for x in ci.split_sentences(sub_b) if ci.count_words(x) > 0)
+            n_s = len(sents)
+            opening = re.sub(r"\s+", " ", " ".join(body_lines)).strip()
+        else:
+            list_prefix_m = re.match(r"^((?:[-*+]|\d+\.)\s+)", cleaned_for_sents)
+            list_prefix = list_prefix_m.group(1) if list_prefix_m else ""
+            body_for_sents = cleaned_for_sents[len(list_prefix):]
+            sents = [x.strip() for x in ci.split_sentences(body_for_sents) if ci.count_words(x) > 0]
+            n_s = len(sents)
+            opening = (list_prefix + sents[0]) if sents else body
+            opening = re.sub(r"\s+", " ", opening).strip()
+        if len(opening) > 220:
+            opening = opening[:217].rstrip() + "..."
+        flags: list[str] = []
+        if w > 200 or n_s >= 9:
+            flags.append("MONOLITH >200w" if w > 200 else f"MONOLITH {n_s}s")
+        elif n_s == 1 and w > 50:
+            flags.append("1-SENT WALL")
+        flag_s = f" — {', '.join(flags)}" if flags else ""
+        out.append(f"- **[¶{p_idx}, {w}w, {n_s}s{flag_s}]** {opening}")
+    return out
+
+
+def extract_reverse_outline_from_file(draft_path: Path) -> str:
+    """
+    Build a paragraph-level Reverse Outline directly from a whole-file draft (used in
+    `surgical` and `audit-only` modes without section splitting).
+    """
+    out: list[str] = [
+        "# Paragraph-Level Reverse Outline",
+        "",
+        "_Auto-extracted topic sentences and paragraph sizes across main narrative sections. "
+        "Use to audit logical progression, one-message-per-paragraph discipline, and narrative arc._",
+        "",
+    ]
+    if not draft_path.is_file():
+        return "\n".join(out)
+    raw_text = ps.read_utf8_exact(draft_path)
+    lines = raw_text.splitlines(keepends=True)
+    title = _extract_h1_title(raw_text)
+    if title:
+        out.append(f"**Title:** {title}")
+        out.append("")
+
+    h2s = scan_headings(lines, level=2, skip_yaml=True)
+    if not h2s:
+        blocks = _extract_outline_blocks(raw_text)
+        n_paras = sum(1 for k, _ in blocks if k == "para")
+        out.append(f"## `draft` — {title or draft_path.stem} ({n_paras} ¶)")
+        out.extend(_format_outline_blocks(blocks))
+        out.append("")
+        return "\n".join(out)
+
+    for i, (h2_idx, h2_title) in enumerate(h2s):
+        role = classify_h2(h2_title)
+        if role not in ("abstract", "intro", "results", "discussion"):
+            continue
+        block_end = h2s[i + 1][0] if i + 1 < len(h2s) else len(lines)
+        block_lines = lines[h2_idx:block_end]
+        if role == "results":
+            h3s = scan_headings(block_lines, level=3)
+            if not h3s:
+                blocks = _extract_outline_blocks("".join(block_lines))
+                n_paras = sum(1 for k, _ in blocks if k == "para")
+                out.append(f"## `{role}` — {h2_title} ({n_paras} ¶)")
+                out.extend(_format_outline_blocks(blocks))
+                out.append("")
+            else:
+                pre_lines = block_lines[: h3s[0][0]]
+                if _has_prose_lines(pre_lines):
+                    blocks = _extract_outline_blocks("".join(pre_lines))
+                    n_paras = sum(1 for k, _ in blocks if k == "para")
+                    out.append(f"## `{role}` — {h2_title} (header) ({n_paras} ¶)")
+                    out.extend(_format_outline_blocks(blocks))
+                    out.append("")
+                for k, (h3_rel, h3_title) in enumerate(h3s, start=1):
+                    if _match_inline_table_h3(h3_title) is not None:
+                        continue
+                    h3_end_rel = h3s[k][0] if k < len(h3s) else len(block_lines)
+                    blocks = _extract_outline_blocks("".join(block_lines[h3_rel:h3_end_rel]))
+                    n_paras = sum(1 for k_b, _ in blocks if k_b == "para")
+                    out.append(f"## `{role}` — {h3_title} ({n_paras} ¶)")
+                    out.extend(_format_outline_blocks(blocks))
+                    out.append("")
+        else:
+            # Strip inline table H3 sub-blocks cleanly if present inside intro/discussion
+            if role in ("intro", "discussion"):
+                h3s = scan_headings(block_lines, level=3)
+                tbl_ranges: list[tuple[int, int]] = []
+                for idx_i, (h3_rel, h3_title) in enumerate(h3s):
+                    if _match_inline_table_h3(h3_title) is not None:
+                        t_end_rel = h3s[idx_i + 1][0] if idx_i + 1 < len(h3s) else len(block_lines)
+                        tbl_ranges.append((h3_rel, t_end_rel))
+                if tbl_ranges:
+                    kept_lines: list[str] = []
+                    cur = 0
+                    for ts, te in tbl_ranges:
+                        kept_lines.extend(block_lines[cur:ts])
+                        cur = te
+                    kept_lines.extend(block_lines[cur:])
+                    chunk_txt = "".join(kept_lines)
+                else:
+                    chunk_txt = "".join(block_lines)
+            else:
+                chunk_txt = "".join(block_lines)
+            blocks = _extract_outline_blocks(chunk_txt)
+            n_paras = sum(1 for k_b, _ in blocks if k_b == "para")
+            out.append(f"## `{role}` — {h2_title} ({n_paras} ¶)")
+            out.extend(_format_outline_blocks(blocks))
+            out.append("")
+    return "\n".join(out)
+
+
 def extract_reverse_outline(sections: list[dict], run_dir: Path) -> str:
     """
     Build a paragraph-level Reverse Outline across the main narrative sections
@@ -1341,44 +1822,7 @@ def extract_reverse_outline(sections: list[dict], run_dir: Path) -> str:
         n_paras = sum(1 for k, _ in blocks if k == "para")
         live_heading = s["heading"] if is_full_draft else (_extract_first_heading(txt) or s["heading"])
         out.append(f"## `{s['id']}` — {live_heading} ({n_paras} ¶)")
-        if not blocks:
-            out.append("- _(no body prose paragraphs)_")
-        else:
-            p_idx = 0
-            for kind, body in blocks:
-                w = ci.count_words(body)
-                if kind == "blockquote":
-                    prev = (body[:177].rstrip() + "...") if len(body) > 180 else body
-                    out.append(f"- _[Blockquote / Note, {w}w]_ {prev}")
-                    continue
-                p_idx += 1
-                cleaned_for_sents = ci.BARE_URL_RE.sub(" ", ci.MD_LINK_TEXT_RE.sub(r"\1", body))
-                body_lines = [ln.strip() for ln in cleaned_for_sents.splitlines() if ln.strip()]
-                if len(body_lines) >= 2 and sum(1 for ln in body_lines if ci.LIST_ITEM_RE.match(ln)) >= 2:
-                    sents = []
-                    for bln in body_lines:
-                        lm = re.match(r"^((?:[-*+]|\d+\.)\s+)", bln)
-                        sub_b = bln[len(lm.group(1)):] if lm else bln
-                        sents.extend(x.strip() for x in ci.split_sentences(sub_b) if ci.count_words(x) > 0)
-                    n_s = len(sents)
-                    opening = re.sub(r"\s+", " ", " ".join(body_lines)).strip()
-                else:
-                    list_prefix_m = re.match(r"^((?:[-*+]|\d+\.)\s+)", cleaned_for_sents)
-                    list_prefix = list_prefix_m.group(1) if list_prefix_m else ""
-                    body_for_sents = cleaned_for_sents[len(list_prefix):]
-                    sents = [x.strip() for x in ci.split_sentences(body_for_sents) if ci.count_words(x) > 0]
-                    n_s = len(sents)
-                    opening = (list_prefix + sents[0]) if sents else body
-                    opening = re.sub(r"\s+", " ", opening).strip()
-                if len(opening) > 220:
-                    opening = opening[:217].rstrip() + "..."
-                flags: list[str] = []
-                if w > 200 or n_s >= 9:
-                    flags.append("MONOLITH >200w" if w > 200 else f"MONOLITH {n_s}s")
-                elif n_s == 1 and w > 50:
-                    flags.append("1-SENT WALL")
-                flag_s = f" — {', '.join(flags)}" if flags else ""
-                out.append(f"- **[¶{p_idx}, {w}w, {n_s}s{flag_s}]** {opening}")
+        out.extend(_format_outline_blocks(blocks))
         out.append("")
     return "\n".join(out)
 
@@ -1392,6 +1836,17 @@ def main() -> int:
     ap.add_argument("--archive", action="append", default=[], help="Optional existing non-submitted cut/reserved findings archive file(s) (e.g. CUT_FINDINGS.md)")
     ap.add_argument("--figure-spec", default=None, help="Optional read-only FIGURE_SPEC.md file")
     ap.add_argument("--out", required=True, help="Output run directory (created if missing)")
+    ap.add_argument(
+        "--mode",
+        default="architecture",
+        choices=VALID_MODES,
+        help=(
+            "Workflow run mode: architecture (default; full section split), "
+            "surgical (whole-file staged/ with zero section shattering), "
+            "audit-only (strictly read-only baseline + diagnostics), "
+            "or auto (surgical if main_prose_words <= 4500 else architecture)"
+        ),
+    )
     ap.add_argument("--overwrite", action="store_true", help="Clean and overwrite an existing run directory containing manifest.json")
     ap.add_argument(
         "--lock-backmatter",
@@ -1467,13 +1922,15 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        for sub in ("baseline", "baseline_sections", "sections", "assembled", "context", "verify_shadow"):
+        for sub in ("baseline", "baseline_sections", "sections", "assembled", "staged", "context", "verify_shadow"):
             sp_sub = out_dir / sub
             if sp_sub.is_dir():
                 shutil.rmtree(sp_sub)
         for stale_f in (
             "manifest.json",
             "transfer_ledger.json",
+            "defect_register.json",
+            ".defect_register.lock",
             "passport.json",
             "assembled_audit.sha256.json",
             "FINAL_REVIEW.md",
@@ -1481,11 +1938,177 @@ def main() -> int:
             "MASTER_BLUEPRINT.md",
         ):
             (out_dir / stale_f).unlink(missing_ok=True)
+
+    draft_full_text = ps.read_utf8_exact(draft_path)
+    requested_mode = args.mode
+    preview_draft_idx, draft_main_prose_w, _draft_main_ws_w, preview_inline_figs = _build_draft_heading_index(
+        draft_full_text, draft_path.stem, f"baseline/00_{draft_path.name}"
+    )
+    if requested_mode == "auto":
+        if draft_main_prose_w <= AUTO_SURGICAL_MAX_WORDS:
+            run_mode = "surgical"
+            mode_reason = f"auto: main_prose_words={draft_main_prose_w} <= {AUTO_SURGICAL_MAX_WORDS}"
+        else:
+            run_mode = "architecture"
+            mode_reason = f"auto: main_prose_words={draft_main_prose_w} > {AUTO_SURGICAL_MAX_WORDS}"
+    else:
+        run_mode = requested_mode
+        mode_reason = f"explicit --mode {requested_mode}"
+
     base_dir = out_dir / "baseline"
-    sec_dir = out_dir / "sections"
     ctx_dir = out_dir / "context"
-    for d in (base_dir, sec_dir, ctx_dir):
-        d.mkdir(parents=True, exist_ok=True)
+    base_dir.mkdir(parents=True, exist_ok=True)
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+
+    detected_template_src = _detect_sibling_template(draft_path)
+    detected_archive_src = _detect_sibling_archive(draft_path, archive_paths)
+    draft_defs = ci.extract_defined_acronyms(draft_full_text)
+    one_off_acronyms = ci.extract_one_off_acronyms(draft_full_text, draft_defs)
+    undefined_acronyms = ci.extract_undefined_acronyms(draft_full_text, draft_defs)
+
+    if run_mode in ("surgical", "audit-only"):
+        is_surgical = run_mode == "surgical"
+        staged_dir = out_dir / "staged"
+        if is_surgical:
+            staged_dir.mkdir(parents=True, exist_ok=True)
+
+        sources: list[dict] = []
+        heading_index: list[dict] = []
+
+        def _register_whole_source(src_id: str, kind: str, src_path: Path, pref_name: str) -> tuple[str, str | None]:
+            base_p = base_dir / pref_name
+            shutil.copy2(src_path, base_p)
+            st_rel: str | None = None
+            if is_surgical:
+                shutil.copy2(src_path, staged_dir / pref_name)
+                st_rel = f"staged/{pref_name}"
+            sources.append({
+                "id": src_id,
+                "kind": kind,
+                "original_path": str(src_path),
+                "basename": src_path.name,
+                "baseline_file": f"baseline/{pref_name}",
+                "staged_file": st_rel,
+                "assembled_file": st_rel,
+                "baseline_sha256": ps.sha256_file(src_path),
+                "is_new": False,
+            })
+            return f"baseline/{pref_name}", st_rel
+
+        # 1. Draft
+        draft_base_rel, draft_st_rel = _register_whole_source("draft", "draft", draft_path, f"00_{draft_path.name}")
+        draft_work_ref = draft_st_rel or draft_base_rel
+        for entry in preview_draft_idx:
+            e_copy = dict(entry)
+            e_copy["file"] = draft_work_ref
+            heading_index.append(e_copy)
+
+        # 2. Supplements
+        for idx, supp_path in enumerate(supp_paths, start=1):
+            s_base_rel, s_st_rel = _register_whole_source(f"supp_{idx:02d}", "supplement", supp_path, f"{idx:02d}_{supp_path.name}")
+            s_work_ref = s_st_rel or s_base_rel
+            heading_index.extend(
+                _build_supp_heading_index(ps.read_utf8_exact(supp_path), idx, supp_path.name, s_work_ref)
+            )
+
+        # 3. External References
+        if refs_path is not None:
+            r_base_rel, r_st_rel = _register_whole_source("refs", "references", refs_path, f"99_{refs_path.name}")
+            r_work_ref = r_st_rel or r_base_rel
+            refs_text = ps.read_utf8_exact(refs_path)
+            heading_index.append(
+                _make_heading_index_entry(
+                    "refs", r_work_ref, 1, "references", refs_path.name,
+                    0, len(refs_text.splitlines()), refs_text,
+                )
+            )
+
+        # 3b. Existing Cut/Reserved Findings Archive(s)
+        for a_idx, arch_path in enumerate(archive_paths, start=1):
+            arch_src_id = "archive" if a_idx == 1 else f"archive_{a_idx:02d}"
+            arch_pref = f"98_{arch_path.name}" if a_idx == 1 else f"98_{a_idx:02d}_{arch_path.name}"
+            a_base_rel, a_st_rel = _register_whole_source(arch_src_id, "archive", arch_path, arch_pref)
+            a_work_ref = a_st_rel or a_base_rel
+            heading_index.extend(
+                _build_archive_heading_index(ps.read_utf8_exact(arch_path), arch_src_id, arch_path.name, a_work_ref)
+            )
+
+        # 4. Read-only FIGURE_SPEC slicing
+        figspec_map: dict[str, str] = {}
+        figspec_resolved = None
+        if figspec_path is not None:
+            figspec_resolved = str(figspec_path)
+            figspec_map = slice_figure_spec(figspec_path, ctx_dir)
+
+        layout_flags = {
+            "has_unheaded_intro": any(e.get("has_unheaded_intro") for e in heading_index if e["source_id"] == "draft"),
+            "has_separate_discussion": any(e["role"] == "discussion" for e in heading_index if e["source_id"] == "draft"),
+            "combined_results_discussion": any(e.get("combined_results_discussion") for e in heading_index if e["source_id"] == "draft"),
+            "inline_figures_in_results": preview_inline_figs,
+            "has_template_tokens": any(e.get("template_tokens", 0) > 0 for e in heading_index),
+        }
+
+        manifest = {
+            "version": 3,
+            "run_dir": str(out_dir),
+            "requested_mode": requested_mode,
+            "run_mode": run_mode,
+            "mode_reason": mode_reason,
+            "main_prose_words": draft_main_prose_w,
+            "layout_flags": layout_flags,
+            "detected_template_source": detected_template_src,
+            "detected_archive_source": detected_archive_src,
+            "sources": sources,
+            "figure_spec_path": figspec_resolved,
+            "figure_spec_slices": figspec_map,
+            "figure_pairing": {},
+            "unassigned_legends": [],
+            "one_off_acronyms": one_off_acronyms,
+            "undefined_acronyms": undefined_acronyms,
+            "heading_index": heading_index,
+            "sections": [],
+        }
+        ps.save_json_atomic(out_dir / "manifest.json", manifest)
+        ps.write_utf8_exact(ctx_dir / "manuscript_map.md", render_manuscript_map(manifest))
+        ps.write_utf8_exact(
+            ctx_dir / "reverse_outline_baseline.md",
+            extract_reverse_outline_from_file(out_dir / draft_base_rel),
+        )
+
+        import defect_register as dr
+        dr.init_register(out_dir, overwrite=args.overwrite)
+
+        passport_path = out_dir / "passport.json"
+        if args.overwrite or not passport_path.exists():
+            import passport as pp
+            pp.init_passport(out_dir, overwrite=args.overwrite, run_mode=run_mode)
+
+        if is_surgical and not args.no_verify:
+            import assemble_manuscript as am
+            ok, msgs = am.assemble_and_verify(out_dir, verify_roundtrip=True, check_ledger=False)
+            for m in msgs:
+                print(m)
+            if not ok:
+                print("ERROR: surgical baseline/staged byte verification FAILED!", file=sys.stderr)
+                return 1
+
+        print(
+            f"Initialized {run_mode} workspace ({mode_reason}): "
+            f"{len(heading_index)} heading(s) indexed across {len(sources)} source file(s)."
+        )
+        print(f"Manifest:        {out_dir / 'manifest.json'}")
+        print(f"Map:             {ctx_dir / 'manuscript_map.md'}")
+        print(f"Reverse outline: {ctx_dir / 'reverse_outline_baseline.md'}")
+        print(f"Defect register: {out_dir / 'defect_register.json'}")
+        print(f"Passport:        {passport_path}")
+        if detected_template_src:
+            print(f"WARNING: sibling template source detected: {detected_template_src}")
+        if detected_archive_src:
+            print(f"NOTICE: pre-existing archive detected (pass --archive if editing/restoring): {detected_archive_src}")
+        return 0
+
+    sec_dir = out_dir / "sections"
+    sec_dir.mkdir(parents=True, exist_ok=True)
 
     alloc = _UniqueAllocator()
     sources: list[dict] = []
@@ -1613,13 +2236,7 @@ def main() -> int:
         if inline_figs:
             break
 
-    draft_full_text = ps.read_utf8_exact(draft_path)
     has_template_tokens = any(s["metrics"].get("template_tokens", 0) > 0 for s in all_sections)
-    detected_template_src = _detect_sibling_template(draft_path)
-    detected_archive_src = _detect_sibling_archive(draft_path, archive_paths)
-    draft_defs = ci.extract_defined_acronyms(draft_full_text)
-    one_off_acronyms = ci.extract_one_off_acronyms(draft_full_text, draft_defs)
-    undefined_acronyms = ci.extract_undefined_acronyms(draft_full_text, draft_defs)
 
     layout_flags = {
         "has_unheaded_intro": any(s.get("has_unheaded_intro") for s in all_sections),
@@ -1630,8 +2247,12 @@ def main() -> int:
     }
 
     manifest = {
-        "version": 2,
+        "version": 3,
         "run_dir": str(out_dir),
+        "requested_mode": requested_mode,
+        "run_mode": run_mode,
+        "mode_reason": mode_reason,
+        "main_prose_words": draft_main_prose_w,
         "layout_flags": layout_flags,
         "detected_template_source": detected_template_src,
         "detected_archive_source": detected_archive_src,
@@ -1652,10 +2273,13 @@ def main() -> int:
     if not ledger_path.exists():
         ps.save_json_atomic(ledger_path, {"version": 2, "transfers": []})
 
+    import defect_register as dr
+    dr.init_register(out_dir, overwrite=args.overwrite)
+
     passport_path = out_dir / "passport.json"
-    if not passport_path.exists():
+    if args.overwrite or not passport_path.exists():
         import passport as pp
-        pp.init_passport(out_dir)
+        pp.init_passport(out_dir, overwrite=args.overwrite, run_mode=run_mode)
 
     if not args.no_verify:
         import assemble_manuscript as am

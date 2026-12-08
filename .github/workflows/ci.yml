@@ -48,7 +48,7 @@ jobs:
           import glob, py_compile
           for path in sorted(glob.glob("skills/paper-architect/scripts/*.py") + glob.glob("skills/paper-architect/tests/*.py")):
               py_compile.compile(path, doraise=True)
-      - name: Verify standalone verifier isolation (without _pa_shared.py)
+      - name: Verify standalone verifier isolation (without _pa_shared.py or defect_register.py)
         shell: python
         run: |
           import shutil, subprocess, sys, tempfile
@@ -69,14 +69,65 @@ jobs:
                   [sys.executable, str(tdir / "audit_numbers.py"), "--show-all", "--strict-no-add", "--old", str(d_old), "--new", str(d_new)],
                   [sys.executable, str(tdir / "check_integrity.py"), "--preflight", "--show-all", "--new", str(d_old)],
                   [sys.executable, str(tdir / "check_integrity.py"), "--section-check", "--max-legend-words", "350", "--new", str(d_sec)],
+                  [sys.executable, str(tdir / "check_integrity.py"), "--hard-only", "--old", str(d_old), "--new", str(d_new), "--max-main-words", "500", "--max-abstract-words", "200", "--max-legend-words", "350"],
                   [sys.executable, str(tdir / "check_integrity.py"), "--word-diff", "--old", str(d_old), "--new", str(d_new)],
                   [sys.executable, str(tdir / "check_integrity.py"), "--old", str(d_old), "--new", str(d_new), "--max-legend-words", "350"],
               ):
                   r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                   assert r.returncode == 0, f"Standalone execution failed ({cmd[1]}): {r.stdout}\n{r.stderr}"
+      - name: CLI --help and defect_register.py subcommand smoke check
+        shell: python
+        run: |
+          import json, subprocess, sys, tempfile
+          from pathlib import Path
+          sdir = Path("skills/paper-architect/scripts")
+          help_cmds = [
+              [sys.executable, str(sdir / "defect_register.py"), "--help"],
+              *[
+                  [sys.executable, str(sdir / "defect_register.py"), sub, "--help"]
+                  for sub in ("init", "add", "decide", "render", "check-scope", "verify")
+              ],
+          ]
+          for cmd in help_cmds:
+              r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+              assert r.returncode == 0, f"CLI --help failed ({cmd}): {r.stdout}\n{r.stderr}"
+          with tempfile.TemporaryDirectory() as td:
+              tdir = Path(td)
+              draft = tdir / "draft.md"
+              surg_dir = tdir / "surg_run"
+              draft.write_text(
+                  "# Study α–β\n\n## Results\n\n"
+                  "First paragraph score ρ = 0.91 (−0.84) [1].\n\n"
+                  "Second clean paragraph stays verbatim (n = 48) [1].\n\n"
+                  "## References\n\n1. Alpha, A. Study. Nature 600, 1-5 (2024).\n",
+                  encoding="utf-8",
+              )
+              for cmd in (
+                  [sys.executable, str(sdir / "split_manuscript.py"), "--mode", "surgical", "--draft", str(draft), "--out", str(surg_dir)],
+                  [sys.executable, str(sdir / "defect_register.py"), "init", "--run-dir", str(surg_dir), "--overwrite"],
+                  [sys.executable, str(sdir / "defect_register.py"), "add", "--run-dir", str(surg_dir), "--id", "D-01", "--severity", "MAJOR", "--category", "clarity", "--file", "draft", "--anchor-regex", "First paragraph score", "--summary", "Clarify α–β wording", "--proposed-fix", "Tighten phrasing"],
+                  [sys.executable, str(sdir / "defect_register.py"), "decide", "--run-dir", str(surg_dir), "--id", "D-01", "--status", "approved"],
+                  [sys.executable, str(sdir / "defect_register.py"), "render", "--run-dir", str(surg_dir)],
+              ):
+                  r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                  assert r.returncode == 0, f"defect_register.py smoke failed ({cmd}): {r.stdout}\n{r.stderr}"
+              manifest = json.loads((surg_dir / "manifest.json").read_text(encoding="utf-8"))
+              staged_draft = surg_dir / manifest["sources"][0]["staged_file"]
+              staged_draft.write_text(
+                  staged_draft.read_text(encoding="utf-8").replace("First paragraph score", "First paragraph clarity score", 1),
+                  encoding="utf-8",
+              )
+              for cmd in (
+                  [sys.executable, str(sdir / "defect_register.py"), "decide", "--run-dir", str(surg_dir), "--id", "D-01", "--status", "fixed", "--agent", "surgical-editor"],
+                  [sys.executable, str(sdir / "defect_register.py"), "check-scope", "--run-dir", str(surg_dir)],
+                  [sys.executable, str(sdir / "defect_register.py"), "verify", "--run-dir", str(surg_dir), "--mark-verified"],
+                  [sys.executable, str(sdir / "assemble_manuscript.py"), "--run-dir", str(surg_dir), "--check-scope"],
+              ):
+                  r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                  assert r.returncode == 0, f"defect_register.py verify smoke failed ({cmd}): {r.stdout}\n{r.stderr}"
       - name: Run regression test suite
         run: python -m unittest discover -s skills/paper-architect/tests -v
-      - name: Windows Unicode smoke test without PYTHONUTF8=1 (all 8 CLIs)
+      - name: Windows Unicode smoke test without PYTHONUTF8=1 (all 9 CLIs)
         if: matrix.os == 'windows-latest'
         shell: python
         run: |
@@ -114,6 +165,7 @@ jobs:
               reg.write_text(json.dumps({"core": {"old": 0.91, "new": 0.92}}), encoding="utf-8")
               ic.write_text(json.dumps([{"id": "IC-1", "registry_key": "core.new", "old": "0.91", "new": "0.92"}]), encoding="utf-8")
               run_dir = tdir / "run"
+              surg_dir = tdir / "surg_run"
               for cmd in (
                   [sys.executable, str(sdir / "split_manuscript.py"), "--draft", str(draft), "--figure-spec", str(figspec), "--out", str(run_dir)],
                   [sys.executable, str(sdir / "manifest_ops.py"), "add-section", "--run-dir", str(run_dir), "--source", "draft", "--id", "results_02", "--role", "results", "--heading", "Secondary α–β"],
@@ -126,10 +178,34 @@ jobs:
                   [sys.executable, str(sdir / "assemble_manuscript.py"), "--run-dir", str(run_dir)],
                   [sys.executable, str(sdir / "renumber_manuscript.py"), "--draft", str(draft), "--allow-no-supp-file", "--renumber-citations", "--renumber-supp-notes", "--dry-run"],
                   [sys.executable, str(sdir / "passport.py"), "status", "--run-dir", str(run_dir)],
+                  [sys.executable, str(sdir / "split_manuscript.py"), "--mode", "surgical", "--draft", str(draft), "--out", str(surg_dir)],
+                  [sys.executable, str(sdir / "defect_register.py"), "--help"],
+                  *[
+                      [sys.executable, str(sdir / "defect_register.py"), sub, "--help"]
+                      for sub in ("init", "add", "decide", "render", "check-scope", "verify")
+                  ],
+                  [sys.executable, str(sdir / "defect_register.py"), "add", "--run-dir", str(surg_dir), "--id", "D-01", "--severity", "MAJOR", "--category", "clarity", "--file", "draft", "--anchor-regex", "First paragraph score", "--summary", "Clarify α–β wording", "--proposed-fix", "Tighten phrasing"],
+                  [sys.executable, str(sdir / "defect_register.py"), "decide", "--run-dir", str(surg_dir), "--id", "D-01", "--status", "approved"],
+                  [sys.executable, str(sdir / "defect_register.py"), "render", "--run-dir", str(surg_dir)],
                   [sys.executable, str(sdir / "audit_numbers.py"), "--show-all", "--strict-architect", "--old", str(draft), "--new", str(draft_new), "--figure-spec", str(figspec), "--ic-resolutions", str(ic), "--numbers-registry", str(reg)],
                   [sys.executable, str(sdir / "check_integrity.py"), "--preflight", "--show-all", "--new", str(draft)],
+                  [sys.executable, str(sdir / "check_integrity.py"), "--hard-only", "--old", str(draft), "--new", str(draft)],
                   [sys.executable, str(sdir / "check_integrity.py"), "--word-diff", "--old", str(draft), "--new", str(draft_new)],
                   [sys.executable, str(sdir / "check_integrity.py"), "--show-all", "--old", str(draft), "--new", str(draft)],
               ):
                   r = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
                   assert r.returncode == 0, f"Windows no-PYTHONUTF8 smoke failed ({cmd[1]}): {r.stdout}\n{r.stderr}"
+              surg_manifest = json.loads((surg_dir / "manifest.json").read_text(encoding="utf-8"))
+              staged_draft = surg_dir / surg_manifest["sources"][0]["staged_file"]
+              staged_draft.write_text(
+                  staged_draft.read_text(encoding="utf-8").replace("First paragraph score", "First paragraph α–β score", 1),
+                  encoding="utf-8",
+              )
+              for cmd in (
+                  [sys.executable, str(sdir / "defect_register.py"), "decide", "--run-dir", str(surg_dir), "--id", "D-01", "--status", "fixed", "--agent", "surgical-editor"],
+                  [sys.executable, str(sdir / "defect_register.py"), "check-scope", "--run-dir", str(surg_dir)],
+                  [sys.executable, str(sdir / "defect_register.py"), "verify", "--run-dir", str(surg_dir), "--mark-verified"],
+                  [sys.executable, str(sdir / "assemble_manuscript.py"), "--run-dir", str(surg_dir), "--check-scope"],
+              ):
+                  r = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                  assert r.returncode == 0, f"Windows no-PYTHONUTF8 surgical scope check failed ({cmd[1]}): {r.stdout}\n{r.stderr}"

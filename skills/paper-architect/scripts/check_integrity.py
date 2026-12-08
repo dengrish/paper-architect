@@ -3841,6 +3841,207 @@ def _find_author_advisory_leaks(text: str) -> list[dict]:
     ]
 
 
+def _classify_wordcap_heading(raw_heading: str) -> str:
+    """Classify a Markdown heading for hard word-cap accounting (`abstract`, `intro`, `results`, `discussion`, `non_body`, `other`)."""
+    h = _clean_heading_text(raw_heading)
+    h = re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", h).strip()
+    hl = h.lower()
+    if re.match(r"^(?:abstract|lay\s+summary|executive\s+summary|summary(?:\s+paragraph)?(?:\s*$|\s*[:—–-]))", hl):
+        return "abstract"
+    if re.match(r"^(?:introduction|background)\b", hl):
+        return "intro"
+    if re.match(r"^(?:results(?:\s+(?:and|&)\s+discussion)?|findings)\b", hl):
+        return "results"
+    if re.match(r"^(?:discussion(?:\s+(?:and|&)\s+conclusions?)?|conclusions?|summary\s+(?:and|&)\s+conclusions?)\b", hl):
+        return "discussion"
+    if (
+        NON_BODY_HEADING_RE.match(h)
+        or _EXACT_NON_BODY_SECTION_RE.match(h)
+        or _DISPLAY_HEADING_RE.match(h)
+        or re.match(r"^(?:experimental\s+procedures|key\s+resources\s+table)\b", hl)
+    ):
+        return "non_body"
+    return "other"
+
+
+def compute_section_word_counts(text: str) -> dict:
+    """
+    Compute prose word counts (`count_words` and whitespace `ws_words`) for:
+    - `main_body`: Introduction + Results + Discussion prose (including unheaded *Nature* Intro ¶2..N inside Abstract)
+    - `abstract`: Abstract/Summary prose (¶1 only when unheaded *Nature* Intro exists)
+    """
+    clean = strip_yaml_frontmatter(text)
+    paras = iter_paragraphs(text, body_only=True, section_check=False)
+
+    raw_headings: list[tuple[int, int, str, str]] = []
+    fence_char: str | None = None
+    for idx, ln in enumerate(clean.splitlines(), 1):
+        is_fence, fence_char = _fence_toggle(ln, fence_char)
+        if is_fence or fence_char is not None:
+            continue
+        m = re.match(r"^[ \t]{0,3}(#{1,3})\s+(.+?)\s*$", ln)
+        if m:
+            lvl = len(m.group(1))
+            title = _clean_heading_text(m.group(2))
+            raw_headings.append((idx, lvl, title, _classify_wordcap_heading(title)))
+
+    has_h2 = any(lvl == 2 for _, lvl, _, _ in raw_headings)
+    has_recognized_h1 = any(
+        lvl == 1 and role in ("abstract", "intro", "results", "discussion", "non_body")
+        for _, lvl, _, role in raw_headings
+    )
+    default_role = "frontmatter" if (has_h2 or has_recognized_h1) else "other"
+
+    timeline: list[tuple[int, str]] = []
+    seen_roles: set[str] = set()
+    cur_sec_level: int | None = None
+    cur_sec_role: str = default_role
+
+    for line_no, lvl, title, role in raw_headings:
+        if lvl == 1:
+            if role in ("abstract", "intro", "results", "discussion", "non_body"):
+                cur_sec_level = 1
+                cur_sec_role = role
+                seen_roles.add(role)
+                timeline.append((line_no, role))
+            else:
+                cur_sec_level = None
+                cur_sec_role = default_role
+                timeline.append((line_no, cur_sec_role))
+        elif lvl == 2:
+            if cur_sec_level == 1 and _DISPLAY_HEADING_RE.match(title):
+                timeline.append((line_no, "non_body"))
+            elif cur_sec_level == 1 and role == "other":
+                timeline.append((line_no, cur_sec_role))
+            else:
+                cur_sec_level = 2
+                cur_sec_role = role
+                seen_roles.add(role)
+                timeline.append((line_no, role))
+        else:  # lvl == 3
+            if _DISPLAY_HEADING_RE.match(title) or _EXACT_NON_BODY_SECTION_RE.match(title):
+                timeline.append((line_no, "non_body"))
+            elif cur_sec_level is not None:
+                timeline.append((line_no, cur_sec_role))
+            elif role == "non_body":
+                # Standalone prose subsection (e.g. `### Methods comparison of embeddings`)
+                timeline.append((line_no, "other"))
+            else:
+                if role in ("abstract", "intro", "results", "discussion"):
+                    seen_roles.add(role)
+                timeline.append((line_no, role))
+
+    abstract_paras: list[str] = []
+    main_paras: list[str] = []
+    other_paras: list[str] = []
+
+    t_idx = 0
+    for line_no, para in paras:
+        while t_idx + 1 < len(timeline) and timeline[t_idx + 1][0] <= line_no:
+            t_idx += 1
+        p_role = timeline[t_idx][1] if (timeline and timeline[t_idx][0] <= line_no) else default_role
+        if p_role == "abstract":
+            abstract_paras.append(para)
+        elif p_role in ("intro", "results", "discussion"):
+            main_paras.append(para)
+        elif p_role == "other":
+            other_paras.append(para)
+
+    has_intro = "intro" in seen_roles
+    has_unheaded_intro = False
+    if abstract_paras and not has_intro and len(abstract_paras) >= 2:
+        has_unheaded_intro = True
+        eff_abstract = [abstract_paras[0]]
+        eff_main = abstract_paras[1:] + main_paras
+    else:
+        eff_abstract = abstract_paras
+        eff_main = main_paras
+
+    if not eff_main and not any(r in ("abstract", "intro", "results", "discussion") for r in seen_roles):
+        eff_main = other_paras
+
+    def _sum_counts(plist: list[str]) -> tuple[int, int]:
+        cw = 0
+        ws = 0
+        for p in plist:
+            clean_p = BARE_URL_RE.sub(" ", MD_LINK_TEXT_RE.sub(r"\1", p))
+            cw += count_words(clean_p)
+            ws += len(HTML_INLINE_TAG_RE.sub("", p).split())
+        return cw, ws
+
+    main_words, main_ws_words = _sum_counts(eff_main)
+    abs_words, abs_ws_words = _sum_counts(eff_abstract)
+    return {
+        "main_words": main_words,
+        "main_ws_words": main_ws_words,
+        "abstract_words": abs_words,
+        "abstract_ws_words": abs_ws_words,
+        "has_unheaded_intro": has_unheaded_intro,
+    }
+
+
+def _build_word_caps(
+    old_text: str,
+    new_text: str,
+    *,
+    is_single_file_mode: bool,
+    max_main_words: int,
+    max_abstract_words: int,
+    main_legends: dict,
+    ed_legends: dict,
+) -> dict:
+    """Build structured hard word-cap status for Main body, Abstract, Main legends, and ED legends."""
+    new_wc = compute_section_word_counts(new_text)
+    old_wc = new_wc if is_single_file_mode else compute_section_word_counts(old_text)
+
+    def _cap_entry(new_w: int, new_ws: int, old_w: int, cap: int, extra: dict | None = None) -> dict:
+        over = bool(cap > 0 and new_w > cap)
+        if not over:
+            new_over = False
+        elif is_single_file_mode:
+            new_over = True
+        else:
+            new_over = bool(old_w <= cap or new_w > old_w)
+        out: dict = {
+            "words": new_w,
+            "ws_words": new_ws,
+            "cap": cap,
+            "over_cap": over,
+            "old_words": old_w,
+            "new_over_cap": new_over,
+        }
+        if extra:
+            out.update(extra)
+        return out
+
+    return {
+        "main_body": _cap_entry(
+            new_wc["main_words"],
+            new_wc["main_ws_words"],
+            old_wc["main_words"],
+            max_main_words,
+            {"has_unheaded_intro": new_wc["has_unheaded_intro"]},
+        ),
+        "abstract": _cap_entry(
+            new_wc["abstract_words"],
+            new_wc["abstract_ws_words"],
+            old_wc["abstract_words"],
+            max_abstract_words,
+            {"has_unheaded_intro": new_wc["has_unheaded_intro"]},
+        ),
+        "main_legends": {
+            "cap": main_legends.get("hard_cap", main_legends.get("max_legend_words", 0)),
+            "over_cap": main_legends.get("over_cap", main_legends.get("over_300w", [])),
+            "new_over_cap": main_legends.get("new_over_cap", main_legends.get("new_over_300w", [])),
+        },
+        "ed_legends": {
+            "cap": ed_legends.get("hard_cap", ed_legends.get("max_legend_words", 0)),
+            "over_cap": ed_legends.get("over_cap", ed_legends.get("over_300w", [])),
+            "new_over_cap": ed_legends.get("new_over_cap", ed_legends.get("new_over_300w", [])),
+        },
+    }
+
+
 def check_hygiene(
     old_text: str,
     new_text: str,
@@ -4142,9 +4343,38 @@ def main() -> int:
         default=None,
         help="Optional hard word-count cap for Extended Data figure legends (default: advisory-only >300w, or inherits explicit --max-legend-words on standalone ED legend files under --section-check; soft warning triggers above cap - 25; set 0 for advisory-only >300w)",
     )
+    ap.add_argument(
+        "--max-main-words",
+        type=int,
+        default=0,
+        help="Optional hard word-count cap for Main body prose (Introduction + Results + Discussion, including unheaded Nature Intro; 0 = off)",
+    )
+    ap.add_argument(
+        "--max-abstract-words",
+        type=int,
+        default=0,
+        help="Optional hard word-count cap for Abstract/Summary prose (paragraph 1 only when unheaded Intro exists; 0 = off)",
+    )
+    ap.add_argument(
+        "--hard-only",
+        action="store_true",
+        help="Compute and report Hard Invariants only (suppress human-only style diagnostics)",
+    )
+    ap.add_argument(
+        "--include-style-diagnostics",
+        action="store_true",
+        help="Include human-only style diagnostics (density, cadence, legend soft-warn, AI tells, em-dashes) even in --section-check mode",
+    )
     ap.add_argument("--show-all", action="store_true", help="Print all dense trigger sentences and warnings without truncation")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     args = ap.parse_args()
+
+    if args.hard_only and args.include_style_diagnostics:
+        ap.error("--hard-only and --include-style-diagnostics are mutually exclusive")
+    if args.max_main_words < 0:
+        ap.error("--max-main-words must be >= 0")
+    if args.max_abstract_words < 0:
+        ap.error("--max-abstract-words must be >= 0")
 
     max_legend_explicit = args.max_legend_words is not None
     eff_main_legend_words = args.max_legend_words if max_legend_explicit else 300
@@ -4157,6 +4387,7 @@ def main() -> int:
         if args.max_ed_legend_words is not None
         else (eff_main_legend_words if (args.section_check and max_legend_explicit) else 0)
     )
+    include_style = bool(args.include_style_diagnostics) if args.section_check else (not args.hard_only)
 
     if args.word_diff:
         if not args.old:
@@ -4250,48 +4481,58 @@ def main() -> int:
     arch_baseline_files = (old_archive_files or []) + [("old_draft", old_text)] + (old_supp_source or [])
     archive_chk = check_supp_integrity(arch_baseline_files, archive_files) if archive_files else None
     recs = preflight_recommendations(hyg, has_supp=bool(args.supp), first_heading=first_heading)
+    word_caps = _build_word_caps(
+        old_text,
+        new_text,
+        is_single_file_mode=is_single_file_mode,
+        max_main_words=args.max_main_words,
+        max_abstract_words=args.max_abstract_words,
+        main_legends=hyg.get("main_figure_legends", {}),
+        ed_legends=hyg.get("extended_data_figure_legends", {}),
+    )
 
-    blockers = []
-    preexisting = []
-    warnings = []
+    hard_blockers: list[str] = []
+    hard_preexisting: list[str] = []
+    hard_warnings: list[str] = []
+    style_advisories: list[str] = []
 
     if cites["dropped_from_old"]:
-        blockers.append(f"Dropped citations vs baseline: {cites['dropped_from_old']}")
+        hard_blockers.append(f"Dropped citations vs baseline: {cites['dropped_from_old']}")
     if cites.get("archived_in_cut"):
-        warnings.append(f"Citations moved to --archive (non-blocking): {cites['archived_in_cut']}")
+        hard_warnings.append(f"Citations moved to --archive (non-blocking): {cites['archived_in_cut']}")
 
     if not is_single_file_mode and tpl_chk["dropped_tokens"]:
-        blockers.append(f"Dropped template placeholder(s) vs baseline: {tpl_chk['dropped_tokens']}")
+        hard_blockers.append(f"Dropped template placeholder(s) vs baseline: {tpl_chk['dropped_tokens']}")
     if not is_single_file_mode and tpl_chk.get("partial_dropped_tokens"):
         pd_toks = tpl_chk["partial_dropped_tokens"]
         if old_supp_source is None and not is_brand_new_supp:
-            blockers.append(f"Reduced template placeholder occurrence count(s) vs baseline: {pd_toks}")
+            hard_blockers.append(f"Reduced template placeholder occurrence count(s) vs baseline: {pd_toks}")
         else:
-            warnings.append(f"Reduced template placeholder occurrence count(s) (advisory — verify in Layer B): {pd_toks}")
+            hard_warnings.append(f"Reduced template placeholder occurrence count(s) (advisory — verify in Layer B): {pd_toks}")
     if not is_single_file_mode and tpl_chk.get("archived_in_cut"):
-        warnings.append(f"Template placeholder(s) moved to --archive (non-blocking): {tpl_chk['archived_in_cut']}")
+        hard_warnings.append(f"Template placeholder(s) moved to --archive (non-blocking): {tpl_chk['archived_in_cut']}")
     if not is_single_file_mode and tpl_chk["novel_tokens"]:
-        blockers.append(f"Unknown/mutated template placeholder(s) not in baseline: {tpl_chk['novel_tokens']}")
+        hard_blockers.append(f"Unknown/mutated template placeholder(s) not in baseline: {tpl_chk['novel_tokens']}")
 
     if cites["out_of_order_first_appearance"] and not args.section_check:
         old_ooo_cited = set(cites["old_out_of_order_cited"])
         new_ooo_only = [x for x in cites["out_of_order_first_appearance"] if x["cited"] not in old_ooo_cited]
         if is_single_file_mode or not new_ooo_only:
             ooo_slice = cites["out_of_order_first_appearance"] if args.show_all else cites["out_of_order_first_appearance"][:5]
-            warnings.append(f"Out-of-order first-appearance citations (pre-existing): {ooo_slice}")
+            hard_warnings.append(f"Out-of-order first-appearance citations (pre-existing): {ooo_slice}")
         else:
             ooo_slice = new_ooo_only if args.show_all else new_ooo_only[:5]
-            warnings.append(f"Out-of-order first-appearance citations (advisory — verify in Layer B): {ooo_slice}")
+            hard_warnings.append(f"Out-of-order first-appearance citations (advisory — verify in Layer B): {ooo_slice}")
 
     def _record_regression(all_items: list, new_items: list, label: str, preex_label: str | None = None) -> None:
         if not all_items:
             return
         if args.section_check:
-            blockers.append(f"{label}: {all_items}")
+            hard_blockers.append(f"{label}: {all_items}")
         elif args.preflight or not new_items:
-            preexisting.append(f"{preex_label or label} (pre-existing): {all_items}")
+            hard_preexisting.append(f"{preex_label or label} (pre-existing): {all_items}")
         else:
-            blockers.append(f"{label}: {new_items}")
+            hard_blockers.append(f"{label}: {new_items}")
 
     _record_regression(
         cites["unresolved_cites"],
@@ -4300,13 +4541,13 @@ def main() -> int:
         "Unresolved citation numbers",
     )
 
-    if cites["uncited_refs"]:
-        warnings.append(f"Uncited entries in REFERENCES: {cites['uncited_refs']}")
+    if cites["uncited_refs"] and not args.section_check:
+        hard_warnings.append(f"Uncited entries in REFERENCES: {cites['uncited_refs']}")
 
     if xrefs["dropped_figure_or_supp_refs"]:
-        blockers.append(f"Dropped Figure/Supplementary cross-refs: {xrefs['dropped_figure_or_supp_refs']}")
+        hard_blockers.append(f"Dropped Figure/Supplementary cross-refs: {xrefs['dropped_figure_or_supp_refs']}")
     if xrefs.get("archived_in_cut"):
-        warnings.append(f"Figure/Supplementary cross-refs moved to --archive (non-blocking): {xrefs['archived_in_cut']}")
+        hard_warnings.append(f"Figure/Supplementary cross-refs moved to --archive (non-blocking): {xrefs['archived_in_cut']}")
 
     _record_regression(
         xrefs["missing_supp_targets"],
@@ -4322,9 +4563,9 @@ def main() -> int:
         }
         new_ooo_xrefs = {k: v for k, v in new_ooo_xrefs.items() if v}
         if is_single_file_mode or not new_ooo_xrefs:
-            warnings.append(f"Out-of-order display-item first appearances (pre-existing): {xrefs['out_of_order_xrefs']}")
+            hard_warnings.append(f"Out-of-order display-item first appearances (pre-existing): {xrefs['out_of_order_xrefs']}")
         else:
-            warnings.append(f"Out-of-order display-item first appearances (advisory — verify in Layer B): {new_ooo_xrefs}")
+            hard_warnings.append(f"Out-of-order display-item first appearances (advisory — verify in Layer B): {new_ooo_xrefs}")
 
     struct_unbal = [x for x in hyg["markup_unbalanced"] if not _is_emphasis_markup_issue(x)]
     new_struct_unbal = [x for x in hyg["new_markup_unbalanced"] if not _is_emphasis_markup_issue(x)]
@@ -4333,9 +4574,9 @@ def main() -> int:
     _record_regression(struct_unbal, new_struct_unbal, "Unbalanced structural delimiters on lines", "Unbalanced structural delimiters")
     if emph_unbal:
         if is_single_file_mode or not new_emph_unbal:
-            warnings.append(f"Potential unbalanced emphasis markers (* / **, pre-existing): {emph_unbal}")
+            hard_warnings.append(f"Potential unbalanced emphasis markers (* / **, pre-existing): {emph_unbal}")
         else:
-            warnings.append(f"Potential unbalanced emphasis markers (* / **; advisory — verify in Layer B): {new_emph_unbal}")
+            hard_warnings.append(f"Potential unbalanced emphasis markers (* / **; advisory — verify in Layer B): {new_emph_unbal}")
 
     _record_regression(hyg["malformed_tables"], hyg["new_malformed_tables"], "Malformed Markdown table rows on lines", "Malformed Markdown table rows")
 
@@ -4346,26 +4587,26 @@ def main() -> int:
         c_new_emph = [x for x in chk["new_markup_unbalanced"] if _is_emphasis_markup_issue(x)]
         if c_struct:
             if not args.preflight and c_new_struct:
-                blockers.append(f"New unbalanced structural delimiters in {label}: {c_new_struct}")
+                hard_blockers.append(f"New unbalanced structural delimiters in {label}: {c_new_struct}")
             else:
-                preexisting.append(f"Unbalanced structural delimiters in {label} (pre-existing): {c_struct}")
+                hard_preexisting.append(f"Unbalanced structural delimiters in {label} (pre-existing): {c_struct}")
         if c_emph and not strict_new_only:
             if not args.preflight and c_new_emph:
-                warnings.append(f"Potential unbalanced emphasis markers in {label} (* / **; advisory — verify in Layer B): {c_new_emph}")
+                hard_warnings.append(f"Potential unbalanced emphasis markers in {label} (* / **; advisory — verify in Layer B): {c_new_emph}")
             else:
-                warnings.append(f"Potential unbalanced emphasis markers in {label} (* / **, pre-existing): {c_emph}")
+                hard_warnings.append(f"Potential unbalanced emphasis markers in {label} (* / **, pre-existing): {c_emph}")
         if chk["malformed_tables"]:
             if not args.preflight and chk["new_malformed_tables"]:
-                blockers.append(f"Malformed Markdown table rows in {label}: {chk['new_malformed_tables']}")
+                hard_blockers.append(f"Malformed Markdown table rows in {label}: {chk['new_malformed_tables']}")
             else:
-                preexisting.append(f"Malformed Markdown table rows in {label} (pre-existing): {chk['malformed_tables']}")
+                hard_preexisting.append(f"Malformed Markdown table rows in {label} (pre-existing): {chk['malformed_tables']}")
 
     _report_companion_integrity(supp_chk, "--supp", strict_new_only=False)
     if archive_chk is not None:
         _report_companion_integrity(archive_chk, "--archive", strict_new_only=True)
 
     if acros["lost_definitions_still_used"]:
-        warnings.append(f"Acronyms defined in baseline but possibly undefined in final (advisory — verify in Layer B): {acros['lost_definitions_still_used']}")
+        hard_warnings.append(f"Acronyms defined in baseline but possibly undefined in final (advisory — verify in Layer B): {acros['lost_definitions_still_used']}")
 
     if acros["used_before_defined"]:
         old_ubd_acrs = {x["acronym"] for x in acros.get("old_used_before_defined", [])}
@@ -4373,48 +4614,35 @@ def main() -> int:
         if is_single_file_mode or not new_ubd_only:
             ubd = acros["used_before_defined"] if args.show_all else acros["used_before_defined"][:8]
             tag = "" if is_single_file_mode else " (pre-existing)"
-            warnings.append(f"Acronyms used bare before earliest definition{tag}: {ubd}")
+            hard_warnings.append(f"Acronyms used bare before earliest definition{tag}: {ubd}")
         else:
             ubd = new_ubd_only if args.show_all else new_ubd_only[:8]
-            warnings.append(f"Acronyms used bare before earliest definition (advisory — verify in Layer B): {ubd}")
-    if acros.get("one_off_acronyms") and not args.section_check:
-        oo_slice = acros["one_off_acronyms"] if args.show_all else acros["one_off_acronyms"][:10]
-        warnings.append(
-            f"One-off/rare defined acronyms (<3 uses; consider spelling out to reduce cognitive load): {oo_slice}"
-        )
-    if acros.get("undefined_acronyms") and not args.section_check:
-        ud_slice = acros["undefined_acronyms"] if args.show_all else acros["undefined_acronyms"][:10]
-        warnings.append(
-            f"Bare uppercase acronyms without parenthetical definition in body prose (advisory): {ud_slice}"
-        )
-    if hyg["em_dashes_new"] > 0 or hyg["em_dashes_body_new"] > 0:
-        em_tot = max(hyg["em_dashes_new"], hyg["em_dashes_body_new"])
-        non_body_em = max(0, em_tot - hyg["em_dashes_body_new"])
-        em_detail = f"{em_tot} total; {hyg['em_dashes_body_new']} body, {non_body_em} Methods/Legends" if non_body_em > 0 else f"{em_tot}"
-        em_lines = hyg["em_dash_lines"] or hyg.get("em_dash_body_lines", [])
-        warnings.append(f"Em-dashes remaining ({em_detail}) on lines: {em_lines}")
-    if hyg["spaced_en_dashes_body"] > 0:
-        warnings.append(f"Spaced en-dashes (' – ') in body prose ({hyg['spaced_en_dashes_body']}) on lines: {hyg['spaced_en_dash_body_lines']}")
-    if hyg["body_sentences_gt_60w"]:
-        gt60_locs = [f"L{x['line']}({x['words']}w)" for x in hyg["body_sentences_gt_60w"]]
-        gt60_slice = gt60_locs if args.show_all else gt60_locs[:10]
-        suffix = "" if len(gt60_slice) == len(gt60_locs) else ", ..."
-        warnings.append(
-            f"Body sentences >60 words ({len(gt60_locs)}; max {hyg['body_max_sentence_words']}w): "
-            f"{', '.join(gt60_slice)}{suffix}"
-        )
+            hard_warnings.append(f"Acronyms used bare before earliest definition (advisory — verify in Layer B): {ubd}")
     if hyg["mixed_uk_us_spelling"]:
-        warnings.append(f"Mixed UK/US spelling pairs: {hyg['mixed_uk_us_spelling']}")
-    if hyg["ai_tell_hits"]:
-        ai_slice = hyg["ai_tell_hits"] if args.show_all else hyg["ai_tell_hits"][:8]
-        warnings.append(f"Potential AI tells/rules ({len(hyg['ai_tell_hits'])}): {ai_slice}")
-
+        hard_warnings.append(f"Mixed UK/US spelling pairs: {hyg['mixed_uk_us_spelling']}")
     if hyg.get("author_advisory_leaks"):
         adv_locs = [f"L{x['line']}: {x['snippet']}" for x in hyg["author_advisory_leaks"]]
-        warnings.append(
+        hard_warnings.append(
             f"Literal [AUTHOR ADVISORY] note(s) left in manuscript text ({len(adv_locs)}; keep advisories in reports, not prose): "
             f"{adv_locs if args.show_all else adv_locs[:5]}"
         )
+
+    def _report_prose_word_cap(cap_dict: dict, label: str, flag: str) -> None:
+        cap_w = cap_dict["cap"]
+        if cap_w <= 0 or not cap_dict["over_cap"]:
+            return
+        w_new = cap_dict["words"]
+        ws_new = cap_dict["ws_words"]
+        w_old = cap_dict["old_words"]
+        if args.section_check or args.preflight:
+            hard_blockers.append(f"{label} exceeds {flag} {cap_w}w hard cap: {w_new}w (whitespace: {ws_new}w)")
+        elif cap_dict["new_over_cap"]:
+            hard_blockers.append(f"{label} exceeds {flag} {cap_w}w hard cap: {w_old}w -> {w_new}w (whitespace: {ws_new}w)")
+        else:
+            hard_preexisting.append(f"{label} exceeds {flag} {cap_w}w hard cap (pre-existing): {w_new}w (whitespace: {ws_new}w)")
+
+    _report_prose_word_cap(word_caps["main_body"], "Main body prose", "--max-main-words")
+    _report_prose_word_cap(word_caps["abstract"], "Abstract prose", "--max-abstract-words")
 
     def _report_legend_limits(leg_dict: dict, label: str, default_cap: int, adv_flag: str) -> None:
         cap_w = leg_dict.get("hard_cap", leg_dict.get("max_legend_words", default_cap))
@@ -4425,18 +4653,18 @@ def main() -> int:
         if over_items and cap_w > 0:
             over_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in over_items)
             if args.section_check or args.preflight:
-                blockers.append(f"{label} exceed {cap_w}w hard cap: {over_fmt}")
+                hard_blockers.append(f"{label} exceed {cap_w}w hard cap: {over_fmt}")
             elif new_over:
                 new_over_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in new_over)
-                blockers.append(f"{label} exceed {cap_w}w hard cap: {new_over_fmt}")
+                hard_blockers.append(f"{label} exceed {cap_w}w hard cap: {new_over_fmt}")
             else:
-                preexisting.append(f"{label} exceed {cap_w}w hard cap (pre-existing): {over_fmt}")
-        if crowded_items:
+                hard_preexisting.append(f"{label} exceed {cap_w}w hard cap (pre-existing): {over_fmt}")
+        if include_style and crowded_items:
             crowd_fmt = ", ".join(f"{x['figure']} (L{x['line']}: {x['words']}w)" for x in crowded_items)
             if cap_w == 0:
-                warnings.append(f"{label} >300w (advisory only; {adv_flag} 0): {crowd_fmt}")
+                style_advisories.append(f"{label} >300w (advisory only; {adv_flag} 0): {crowd_fmt}")
             else:
-                warnings.append(f"{label} crowded ({soft_w + 1}–{cap_w}w; >{soft_w}w warning, {cap_w}w hard cap): {crowd_fmt}")
+                style_advisories.append(f"{label} crowded ({soft_w + 1}–{cap_w}w; >{soft_w}w warning, {cap_w}w hard cap): {crowd_fmt}")
 
     _report_legend_limits(
         hyg.get("main_figure_legends", {}),
@@ -4451,11 +4679,117 @@ def main() -> int:
         "--max-ed-legend-words",
     )
 
+    if include_style:
+        if acros.get("one_off_acronyms") and not args.section_check:
+            oo_slice = acros["one_off_acronyms"] if args.show_all else acros["one_off_acronyms"][:10]
+            style_advisories.append(
+                f"One-off/rare defined acronyms (<3 uses; consider spelling out to reduce cognitive load): {oo_slice}"
+            )
+        if acros.get("undefined_acronyms") and not args.section_check:
+            ud_slice = acros["undefined_acronyms"] if args.show_all else acros["undefined_acronyms"][:10]
+            style_advisories.append(
+                f"Bare uppercase acronyms without parenthetical definition in body prose (advisory): {ud_slice}"
+            )
+        if hyg["em_dashes_new"] > 0 or hyg["em_dashes_body_new"] > 0:
+            em_tot = max(hyg["em_dashes_new"], hyg["em_dashes_body_new"])
+            non_body_em = max(0, em_tot - hyg["em_dashes_body_new"])
+            em_detail = f"{em_tot} total; {hyg['em_dashes_body_new']} body, {non_body_em} Methods/Legends" if non_body_em > 0 else f"{em_tot}"
+            em_lines = hyg["em_dash_lines"] or hyg.get("em_dash_body_lines", [])
+            style_advisories.append(f"Em-dashes remaining ({em_detail}) on lines: {em_lines}")
+        if hyg["spaced_en_dashes_body"] > 0:
+            style_advisories.append(f"Spaced en-dashes (' – ') in body prose ({hyg['spaced_en_dashes_body']}) on lines: {hyg['spaced_en_dash_body_lines']}")
+        if hyg["body_sentences_gt_60w"]:
+            gt60_locs = [f"L{x['line']}({x['words']}w)" for x in hyg["body_sentences_gt_60w"]]
+            gt60_slice = gt60_locs if args.show_all else gt60_locs[:10]
+            suffix = "" if len(gt60_slice) == len(gt60_locs) else ", ..."
+            style_advisories.append(
+                f"Body sentences >60 words ({len(gt60_locs)}; max {hyg['body_max_sentence_words']}w): "
+                f"{', '.join(gt60_slice)}{suffix}"
+            )
+        if hyg["ai_tell_hits"]:
+            ai_slice = hyg["ai_tell_hits"] if args.show_all else hyg["ai_tell_hits"][:8]
+            style_advisories.append(f"Potential AI tells/rules ({len(hyg['ai_tell_hits'])}): {ai_slice}")
+
+    d = hyg["density"]
+    od = hyg["old_density"]
+    hard_verdict = (
+        "FAIL"
+        if hard_blockers
+        else ("PASS_WITH_WARNINGS" if (hard_warnings or hard_preexisting) else "PASS")
+    )
+    hard_invariants = {
+        "verdict": hard_verdict,
+        "blockers": hard_blockers,
+        "preexisting": hard_preexisting,
+        "warnings": hard_warnings,
+        "word_caps": word_caps,
+    }
+    if include_style:
+        style_diagnostics: dict | None = {
+            "advisories": style_advisories,
+            "density": {
+                "body_words": d["body_words"],
+                "body_sentences": d["body_sentences"],
+                "body_numbers": d["body_numbers"],
+                "numbers_per_sentence": d["numbers_per_sentence"],
+                "crowded_sections": d["crowded_sections"],
+                "total_parens": d["total_parens"],
+                "content_parens": d["content_parens"],
+                "parens_per_sentence": d["parens_per_sentence"],
+                "sents_3plus_parens": d["sents_3plus_parens"],
+                "sents_4plus_parens": d["sents_4plus_parens"],
+                "heavy_total_paren_sents": d["heavy_total_paren_sents"],
+                "sents_3plus_pvals": d["sents_3plus_pvals"],
+                "max_pvals_in_sentence": d["max_pvals_in_sentence"],
+                "dense_trigger_sentences": d["dense_trigger_sentences"],
+            },
+            "cadence": {
+                "mean_sentence_words": d["mean_sentence_words"],
+                "body_max_sentence_words": d["body_max_sentence_words"],
+                "body_sentences_gt_60w": d["body_sentences_gt_60w"],
+                "pct_short_le20": d["pct_short_le20"],
+                "short_le14_count": d["short_le14_count"],
+                "choppy_le18_triplets": d["choppy_le18_triplets"],
+                "uniform_runs": d["uniform_runs"],
+                "cadence_restore_advisory": recs.get("cadence_restore_advisory"),
+            },
+            "legend_soft_warnings": {
+                "main": list(hyg.get("main_figure_legends", {}).get("crowded", [])),
+                "ed": list(hyg.get("extended_data_figure_legends", {}).get("crowded", [])),
+            },
+            "em_dashes": {
+                "old": hyg["em_dashes_old"],
+                "new": hyg["em_dashes_new"],
+                "lines": hyg["em_dash_lines"],
+                "body_old": hyg["em_dashes_body_old"],
+                "body_new": hyg["em_dashes_body_new"],
+                "body_lines": hyg["em_dash_body_lines"],
+            },
+            "spaced_en_dashes": {
+                "body": hyg["spaced_en_dashes_body"],
+                "body_lines": hyg["spaced_en_dash_body_lines"],
+            },
+            "ai_tell_hits": hyg["ai_tell_hits"],
+            "one_off_acronyms": acros.get("one_off_acronyms", []),
+            "undefined_acronyms": acros.get("undefined_acronyms", []),
+            "recommendations": recs,
+        }
+    else:
+        style_diagnostics = None
+
+    blockers = list(hard_blockers)
+    preexisting = list(hard_preexisting)
+    warnings = hard_warnings + (style_advisories if include_style else [])
     verdict = "FAIL" if blockers else ("PASS_WITH_WARNINGS" if (warnings or preexisting) else "PASS")
     report = {
+        "schema_version": 2,
         "mode": "section_check" if args.section_check else ("preflight" if args.preflight else "audit"),
+        "include_style_diagnostics": include_style,
         "verdict": verdict,
-        "preflight_recommendations": recs,
+        "preflight_recommendations": recs if include_style else None,
+        "word_caps": word_caps,
+        "hard_invariants": hard_invariants,
+        "style_diagnostics": style_diagnostics,
         "blockers": blockers,
         "preexisting": preexisting,
         "warnings": warnings,
@@ -4471,32 +4805,27 @@ def main() -> int:
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        d = hyg["density"]
-        od = hyg["old_density"]
         hdr = (
             f"Section Check Verdict: {verdict}"
             if args.section_check
             else ("Pre-Flight Readiness" if args.preflight else f"Layer-A Integrity Verdict: {verdict}")
         )
         print(f"=== {hdr} ===")
+        print("\n=== HARD INVARIANTS ===")
+        mb_cap = word_caps["main_body"]
+        ab_cap = word_caps["abstract"]
+        mb_cap_s = f" / cap {mb_cap['cap']:,}w" if mb_cap["cap"] > 0 else ""
+        ab_cap_s = f" / cap {ab_cap['cap']:,}w" if ab_cap["cap"] > 0 else ""
+        unheaded_note = " [unheaded Intro]" if mb_cap.get("has_unheaded_intro") else ""
         if is_single_file_mode:
-            print(f"Density:    {d['body_words']:,} body words | {d['body_sentences']} sents (mean {d['mean_sentence_words']}w, max {d['body_max_sentence_words']}w, >60w: {len(d['body_sentences_gt_60w'])}) | {d['body_numbers']} nums ({d['numbers_per_sentence']}/sent; >4.5 secs: {len(d['crowded_sections'])})")
-            print(f"            {d['content_parens']} content parens ({d['parens_per_sentence']}/sent; >=3: {d['sents_3plus_parens']}, >=4: {d['sents_4plus_parens']}; {d['total_parens']} total, >=3 total: {d['heavy_total_paren_sents']}) | >=3 P-vals: {d['sents_3plus_pvals']} (max {d['max_pvals_in_sentence']})")
-            print(f"Cadence:    <=20w: {d['pct_short_le20']}% | <=14w: {d['short_le14_count']} | choppy <=18w triplets: {d['choppy_le18_triplets']} | uniform runs: {d['uniform_runs']}")
+            print(
+                f"Words:      main={mb_cap['words']:,}w (ws={mb_cap['ws_words']:,}w{mb_cap_s})"
+                f" | abstract={ab_cap['words']:,}w (ws={ab_cap['ws_words']:,}w{ab_cap_s}){unheaded_note}"
+            )
         else:
             print(
-                f"Density:    {od['body_words']:,} -> {d['body_words']:,} body words ({d['body_words'] - od['body_words']:+,}) | "
-                f"{od['body_sentences']} -> {d['body_sentences']} sents (mean {od['mean_sentence_words']}w -> {d['mean_sentence_words']}w, max {od['body_max_sentence_words']}w -> {d['body_max_sentence_words']}w, >60w: {len(od['body_sentences_gt_60w'])} -> {len(d['body_sentences_gt_60w'])})"
-            )
-            print(
-                f"            nums/sent {od['numbers_per_sentence']} -> {d['numbers_per_sentence']} (>4.5 secs: {len(od['crowded_sections'])} -> {len(d['crowded_sections'])}) | "
-                f"content parens {od['content_parens']} ({od['parens_per_sentence']}/sent) -> {d['content_parens']} ({d['parens_per_sentence']}/sent; >=4: {d['sents_4plus_parens']}; >=3 total: {d['heavy_total_paren_sents']}) | >=3 P-vals: {d['sents_3plus_pvals']}"
-            )
-            print(
-                f"Cadence:    <=20w: {od['pct_short_le20']}% -> {d['pct_short_le20']}% | "
-                f"<=14w: {od['short_le14_count']} -> {d['short_le14_count']} | "
-                f"choppy <=18w triplets: {od['choppy_le18_triplets']} -> {d['choppy_le18_triplets']} | "
-                f"uniform runs: {od['uniform_runs']} -> {d['uniform_runs']}"
+                f"Words:      main={mb_cap['old_words']:,} -> {mb_cap['words']:,}w (ws={mb_cap['ws_words']:,}w{mb_cap_s})"
+                f" | abstract={ab_cap['old_words']:,} -> {ab_cap['words']:,}w (ws={ab_cap['ws_words']:,}w{ab_cap_s}){unheaded_note}"
             )
         print(f"Citations:  {cites['old_unique']} -> {cites['new_unique']} unique ({cites['new_total_mentions']} mentions)"
               + (f" | refs={cites['refs_total']}" if cites["refs_total"] is not None else ""))
@@ -4512,63 +4841,96 @@ def main() -> int:
                   f" | used_before_def={len(acros['used_before_defined'])}")
         else:
             print(f"Acronyms:   {acros['new_defined_count']} defined | used_before_def={len(acros['used_before_defined'])}")
-        em_body_note = (
-            f" (body {hyg['em_dashes_body_old']} -> {hyg['em_dashes_body_new']})"
-            if (hyg["em_dashes_body_old"] != hyg["em_dashes_old"] or hyg["em_dashes_body_new"] != hyg["em_dashes_new"])
-            else ""
+        print(
+            f"Structure:  unbalanced={len(hyg['markup_unbalanced'])}"
+            f" | malformed_tables={len(hyg['malformed_tables'])}"
+            f" | mixed_UK_US={len(hyg['mixed_uk_us_spelling'])}"
+            f" | advisory_leaks={len(hyg.get('author_advisory_leaks', []))}"
         )
-        spaced_en_note = f" | spaced en-dashes={hyg['spaced_en_dashes_body']}" if hyg["spaced_en_dashes_body"] > 0 else ""
-        print(f"Hygiene:    em-dashes {hyg['em_dashes_old']} -> {hyg['em_dashes_new']}{em_body_note}"
-              f"{spaced_en_note}"
-              f" | mixed UK/US={len(hyg['mixed_uk_us_spelling'])}"
-              f" | AI tells={len(hyg['ai_tell_hits'])}"
-              f" | unbalanced={len(hyg['markup_unbalanced'])}")
-        def _print_density_hotspots(prefix_label: str, trigger_label: str, default_limit: int) -> None:
-            if d.get("crowded_sections"):
-                print(f"\n{prefix_label} (>4.5 nums/sent; {len(d['crowded_sections'])} total):")
-                for sec in d["crowded_sections"]:
-                    print(
-                        f"  - L{sec['line']:3d} {sec['heading'][:55]}: "
-                        f"{sec['words']}w, {sec['sentences']} sents, {sec['numbers']} nums "
-                        f"({sec['numbers_per_sentence']}/sent), {sec['parens_per_sentence']} parens/sent"
-                    )
-            if d["dense_trigger_sentences"]:
-                limit = None if args.show_all else default_limit
-                shown = d["dense_trigger_sentences"][:limit]
-                suffix = "" if len(shown) == len(d["dense_trigger_sentences"]) else f", showing {len(shown)} (pass --show-all for all)"
-                print(f"\n{trigger_label} ({len(d['dense_trigger_sentences'])} total{suffix}):")
-                for s in shown:
-                    print(f"  - L{s['line']:3d} ({s['words']:2d}w, {s['parens']} parens, {s['pvals']} P): {s['preview']}")
-
-        if args.preflight and not args.section_check:
-            print("\nRecommended Pass Scope:")
-            print(f"  Pass 1 (sciwrite):   {recs['pass1_sciwrite']}")
-            print(f"  Pass 2 (humanizer):  {recs['pass2_humanizer']}")
-            if recs.get("structure_density_advisory"):
-                print(f"  Structure / density: {recs['structure_density_advisory']}")
-            if recs.get("cadence_restore_advisory"):
-                print(f"  Cadence restore:     {recs['cadence_restore_advisory']}")
-            _print_density_hotspots("High Numeric-Density Sections", "Dense Trigger Sentences", 20)
-        elif not args.section_check and recs.get("cadence_restore_advisory"):
-            print(f"Cadence restore: {recs['cadence_restore_advisory']}")
-        if blockers:
-            print("\nBLOCKERS (NEW REGRESSIONS):")
-            for b in blockers:
+        if hard_blockers:
+            print("\nBLOCKERS (HARD INVARIANTS):")
+            for b in hard_blockers:
                 print(f"  [!] {b}")
-        if preexisting:
-            print("\nPRE-EXISTING BASELINE ISSUES (not introduced by polish):")
-            for p in preexisting:
+        if hard_preexisting:
+            print("\nPRE-EXISTING BASELINE ISSUES (hard invariants; not introduced by edit):")
+            for p in hard_preexisting:
                 print(f"  [~] {p}")
-        if warnings:
-            print("\nWARNINGS:")
-            for w in warnings:
+        if hard_warnings:
+            print("\nWARNINGS (HARD INVARIANTS):")
+            for w in hard_warnings:
                 print(f"  [*] {w}")
-        if not args.preflight:
-            _print_density_hotspots(
-                "Remaining High Numeric-Density Sections",
-                "Dense Trigger Sentences (>60w, >=4 parens, or >=3 P-vals)",
-                15,
+
+        if include_style:
+            print("\n=== STYLE DIAGNOSTICS (HUMAN-ONLY; NON-BLOCKING) ===")
+            if is_single_file_mode:
+                print(f"Density:    {d['body_words']:,} body words | {d['body_sentences']} sents (mean {d['mean_sentence_words']}w, max {d['body_max_sentence_words']}w, >60w: {len(d['body_sentences_gt_60w'])}) | {d['body_numbers']} nums ({d['numbers_per_sentence']}/sent; >4.5 secs: {len(d['crowded_sections'])})")
+                print(f"            {d['content_parens']} content parens ({d['parens_per_sentence']}/sent; >=3: {d['sents_3plus_parens']}, >=4: {d['sents_4plus_parens']}; {d['total_parens']} total, >=3 total: {d['heavy_total_paren_sents']}) | >=3 P-vals: {d['sents_3plus_pvals']} (max {d['max_pvals_in_sentence']})")
+                print(f"Cadence:    <=20w: {d['pct_short_le20']}% | <=14w: {d['short_le14_count']} | choppy <=18w triplets: {d['choppy_le18_triplets']} | uniform runs: {d['uniform_runs']}")
+            else:
+                print(
+                    f"Density:    {od['body_words']:,} -> {d['body_words']:,} body words ({d['body_words'] - od['body_words']:+,}) | "
+                    f"{od['body_sentences']} -> {d['body_sentences']} sents (mean {od['mean_sentence_words']}w -> {d['mean_sentence_words']}w, max {od['body_max_sentence_words']}w -> {d['body_max_sentence_words']}w, >60w: {len(od['body_sentences_gt_60w'])} -> {len(d['body_sentences_gt_60w'])})"
+                )
+                print(
+                    f"            nums/sent {od['numbers_per_sentence']} -> {d['numbers_per_sentence']} (>4.5 secs: {len(od['crowded_sections'])} -> {len(d['crowded_sections'])}) | "
+                    f"content parens {od['content_parens']} ({od['parens_per_sentence']}/sent) -> {d['content_parens']} ({d['parens_per_sentence']}/sent; >=4: {d['sents_4plus_parens']}; >=3 total: {d['heavy_total_paren_sents']}) | >=3 P-vals: {d['sents_3plus_pvals']}"
+                )
+                print(
+                    f"Cadence:    <=20w: {od['pct_short_le20']}% -> {d['pct_short_le20']}% | "
+                    f"<=14w: {od['short_le14_count']} -> {d['short_le14_count']} | "
+                    f"choppy <=18w triplets: {od['choppy_le18_triplets']} -> {d['choppy_le18_triplets']} | "
+                    f"uniform runs: {od['uniform_runs']} -> {d['uniform_runs']}"
+                )
+            em_body_note = (
+                f" (body {hyg['em_dashes_body_old']} -> {hyg['em_dashes_body_new']})"
+                if (hyg["em_dashes_body_old"] != hyg["em_dashes_old"] or hyg["em_dashes_body_new"] != hyg["em_dashes_new"])
+                else ""
             )
+            spaced_en_note = f" | spaced en-dashes={hyg['spaced_en_dashes_body']}" if hyg["spaced_en_dashes_body"] > 0 else ""
+            print(
+                f"Style:      em-dashes {hyg['em_dashes_old']} -> {hyg['em_dashes_new']}{em_body_note}"
+                f"{spaced_en_note}"
+                f" | AI tells={len(hyg['ai_tell_hits'])}"
+            )
+
+            def _print_density_hotspots(prefix_label: str, trigger_label: str, default_limit: int) -> None:
+                if d.get("crowded_sections"):
+                    print(f"\n{prefix_label} (>4.5 nums/sent; {len(d['crowded_sections'])} total):")
+                    for sec in d["crowded_sections"]:
+                        print(
+                            f"  - L{sec['line']:3d} {sec['heading'][:55]}: "
+                            f"{sec['words']}w, {sec['sentences']} sents, {sec['numbers']} nums "
+                            f"({sec['numbers_per_sentence']}/sent), {sec['parens_per_sentence']} parens/sent"
+                        )
+                if d["dense_trigger_sentences"]:
+                    limit = None if args.show_all else default_limit
+                    shown = d["dense_trigger_sentences"][:limit]
+                    suffix = "" if len(shown) == len(d["dense_trigger_sentences"]) else f", showing {len(shown)} (pass --show-all for all)"
+                    print(f"\n{trigger_label} ({len(d['dense_trigger_sentences'])} total{suffix}):")
+                    for s in shown:
+                        print(f"  - L{s['line']:3d} ({s['words']:2d}w, {s['parens']} parens, {s['pvals']} P): {s['preview']}")
+
+            if args.preflight and not args.section_check:
+                print("\nRecommended Pass Scope:")
+                print(f"  Pass 1 (sciwrite):   {recs['pass1_sciwrite']}")
+                print(f"  Pass 2 (humanizer):  {recs['pass2_humanizer']}")
+                if recs.get("structure_density_advisory"):
+                    print(f"  Structure / density: {recs['structure_density_advisory']}")
+                if recs.get("cadence_restore_advisory"):
+                    print(f"  Cadence restore:     {recs['cadence_restore_advisory']}")
+                _print_density_hotspots("High Numeric-Density Sections", "Dense Trigger Sentences", 20)
+            elif not args.section_check and recs.get("cadence_restore_advisory"):
+                print(f"Cadence restore: {recs['cadence_restore_advisory']}")
+            if style_advisories:
+                print("\nSTYLE ADVISORIES (NON-BLOCKING):")
+                for adv in style_advisories:
+                    print(f"  [*] {adv}")
+            if not args.preflight:
+                _print_density_hotspots(
+                    "Remaining High Numeric-Density Sections",
+                    "Dense Trigger Sentences (>60w, >=4 parens, or >=3 P-vals)",
+                    15,
+                )
 
     return (1 if blockers else 0) if (not args.preflight or args.section_check) else 0
 
